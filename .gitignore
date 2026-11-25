@@ -1,3 +1,9 @@
 /target
 *.h264
 *.log
+
+# How sessions work in this repository lives on the git-workflow-rules branch, not here.
+# A copy checked out for local use must never be committed to main or a development branch.
+CLAUDE.md
+CLAUDE.local.md
+.claude/
