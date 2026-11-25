@@ -11,15 +11,17 @@ use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, ICodecAPI, IMFActivate, IMFAttributes,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
+    MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
-    MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, MFSTARTUP_FULL,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NO_EVENTS_AVAILABLE,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT,
@@ -49,6 +51,24 @@ pub struct Output {
     pub timestamp_us: u64,
 }
 
+/// One reference on the process-wide Media Foundation platform, given back when dropped.
+struct MediaFoundation;
+
+impl MediaFoundation {
+    fn start() -> Result<Self> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MediaFoundation {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
+
 pub struct Encoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
@@ -67,11 +87,18 @@ pub struct Encoder {
     have_output: u32,
     /// SPS/PPS as Annex B, for encoders that only publish them on the media type.
     sequence_header: Vec<u8>,
+    /// The object that created `transform`. It keeps the transform alive until it is told to shut
+    /// the transform down, so it has to stay around for that.
+    activate: IMFActivate,
+    // Declared last on purpose: fields drop in order, and the platform must outlive every
+    // Media Foundation object above.
+    _platform: MediaFoundation,
 }
 
 impl Encoder {
     pub fn new(device: &Device, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.context("MFStartup")?;
+        // Covers the enumeration below; an encoder that opens takes a reference of its own.
+        let _platform = MediaFoundation::start()?;
 
         let mut reset_token = 0u32;
         let mut manager = None;
@@ -110,6 +137,7 @@ impl Encoder {
         fps: u32,
         bitrate: u32,
     ) -> Result<Self> {
+        let platform = MediaFoundation::start()?;
         let transform: IMFTransform = unsafe { activate.ActivateObject() }.context("ActivateObject")?;
 
         let attributes: IMFAttributes = unsafe { transform.GetAttributes() }.context("GetAttributes")?;
@@ -200,6 +228,8 @@ impl Encoder {
             need_input: 0,
             have_output: 0,
             sequence_header: Vec::new(),
+            activate: activate.clone(),
+            _platform: platform,
         };
         encoder.refresh_sequence_header();
         Ok(encoder)
@@ -352,10 +382,19 @@ impl Encoder {
 }
 
 impl Drop for Encoder {
+    /// Releasing the last reference does not free a hardware encoder. It is an asynchronous
+    /// transform: its worker threads, its event queue and the object that activated it all hold
+    /// references to it, so it stays alive (with its frame buffers and its Direct3D device) until
+    /// it is shut down explicitly. Without this every session leaked about 130 MB.
     fn drop(&mut self) {
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
+            let _ = self.activate.ShutdownObject();
         }
     }
 }
