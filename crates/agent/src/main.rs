@@ -1,0 +1,165 @@
+//! lampodesk-agent: the background half of lampodesk.
+//!
+//! It owns the configuration and the host session and stays up whether or not this machine is
+//! being shared. The controller app, and the `ctl` commands below, drive it over the local
+//! control channel.
+
+mod agent;
+mod backend;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use lampodesk_control::{AgentState, Client, Handler, SettingsPatch, Status};
+use lampodesk_core::config::{format_device_id, Config};
+
+#[derive(Parser)]
+#[command(name = "lampodesk-agent", version, about = "lampodesk background agent")]
+struct Cli {
+    /// Configuration file. Defaults to the per-user config directory.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Where the control channel lives. Defaults to a per-user location.
+    #[arg(long, global = true)]
+    endpoint: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the agent (the default when no command is given).
+    Run,
+    /// Talk to the running agent.
+    Ctl {
+        #[command(subcommand)]
+        action: Ctl,
+    },
+}
+
+#[derive(Subcommand)]
+enum Ctl {
+    /// Show whether this machine is shared and who is connected.
+    Status,
+    /// Start accepting viewers.
+    On,
+    /// Stop accepting viewers and end every session.
+    Off,
+    /// Show the settings. Secrets are never shown.
+    Settings,
+    /// Point the agent at a signaling server.
+    SetSignalUrl { url: String },
+    /// Replace the access password with one typed at a prompt.
+    SetPassword,
+    /// Replace the access password with a generated one, shown once.
+    NewPassword,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    lampodesk_core::logging::init(None);
+    let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
+    match cli.command.unwrap_or(Command::Run) {
+        Command::Run => {
+            let config_path = cli.config.unwrap_or_else(Config::default_path);
+            runtime.block_on(run(config_path, endpoint))
+        }
+        Command::Ctl { action } => runtime.block_on(ctl(endpoint, action)),
+    }
+}
+
+async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
+    let agent = agent::Agent::open(&config_path, Box::new(backend::Unsupported))?;
+    let status = agent.status();
+    log::info!("agent for {} ({})", format_device_id(&status.device_id), config_path.display());
+    if !status.host_supported {
+        log::warn!("this build cannot share this machine's screen; the agent only answers controllers");
+    }
+    let handler: Arc<dyn Handler> = agent;
+    tokio::select! {
+        result = lampodesk_control::serve(&endpoint, handler) => result,
+        _ = tokio::signal::ctrl_c() => {
+            log::info!("stopping");
+            Ok(())
+        }
+    }
+}
+
+fn state_text(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Off => "off",
+        AgentState::Connecting => "connecting to the signaling server",
+        AgentState::Waiting => "waiting for a viewer",
+        AgentState::InSession => "in a session",
+        AgentState::Error => "cannot share",
+    }
+}
+
+fn print_status(status: &Status) {
+    println!("ID:       {}", format_device_id(&status.device_id));
+    match &status.detail {
+        Some(detail) => println!("State:    {} ({detail})", state_text(status.state)),
+        None => println!("State:    {}", state_text(status.state)),
+    }
+    println!("Server:   {}", status.signal_url);
+    if !status.host_supported {
+        println!("Sharing:  not available in this build");
+    }
+    for session in &status.sessions {
+        println!("Viewer:   {} (session {})", session.address, session.session);
+    }
+}
+
+/// Reads a new password without echoing it, or from piped input.
+fn read_new_password() -> Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        let first = rpassword::prompt_password("New password: ").context("reading the password")?;
+        let second = rpassword::prompt_password("Again: ").context("reading the password")?;
+        anyhow::ensure!(first == second, "the two entries differ");
+        Ok(first)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).context("reading the password")?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+}
+
+async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
+    let client: Client = lampodesk_control::connect(&endpoint).await.context("is the agent running?")?;
+    match action {
+        Ctl::Status => print_status(&client.status().await?),
+        Ctl::On => {
+            client.set_sharing(true).await?;
+            print_status(&client.status().await?);
+        }
+        Ctl::Off => {
+            client.set_sharing(false).await?;
+            print_status(&client.status().await?);
+        }
+        Ctl::Settings => {
+            let settings = client.settings().await?;
+            println!("Server:          {}", settings.signal_url);
+            println!("Input:           {}", if settings.allow_input { "allowed" } else { "not allowed" });
+            println!("Clipboard:       {}", if settings.allow_clipboard { "allowed" } else { "not allowed" });
+            println!("Receiving files: {}", if settings.allow_file_transfer { "allowed" } else { "not allowed" });
+        }
+        Ctl::SetSignalUrl { url } => {
+            let settings = client.set_settings(SettingsPatch { signal_url: Some(url), ..Default::default() }).await?;
+            println!("Server:   {}", settings.signal_url);
+        }
+        Ctl::SetPassword => {
+            client.set_password(Some(read_new_password()?)).await?;
+            println!("The access password was changed. Connected viewers were disconnected.");
+        }
+        Ctl::NewPassword => {
+            let reply = client.set_password(None).await?;
+            println!("Password: {}", reply.generated.unwrap_or_default());
+            println!("This is the only time it is shown. Connected viewers were disconnected.");
+        }
+    }
+    Ok(())
+}
