@@ -30,9 +30,15 @@ git show origin/git-workflow-rules:CLAUDE.md
   ```
 
 - `main`에 병합하기 전에 개발 브랜치를 최신 `main` 위로 rebase하고, 빌드와 테스트를 다시 확인한다.
-- 한 브랜치는 한 세션만 작업한다. 다른 세션의 브랜치에 커밋을 올려야 하면 먼저 사용자에게 알린다.
-- 이미 push한 브랜치를 rebase한 뒤에는 `git push --force-with-lease`만 쓴다. `--force`는 쓰지 않는다.
-  `main`에는 어떤 강제 push도 하지 않는다.
+- 여러 세션이 같은 개발 브랜치에서 작업할 수 있다. push하기 전에 상대 세션의 커밋을 rebase로 받는다.
+
+  ```
+  git pull --rebase origin <브랜치>
+  ```
+
+- 이미 push한 브랜치를 `main` 위로 rebase하면 강제 push가 필요하고, 같은 브랜치를 쓰는 다른 세션은 브랜치를
+  다시 받아야 한다. 그래서 이 rebase는 하기 전에 사용자에게 알린다. 강제 push는 `git push --force-with-lease`만
+  쓰고 `--force`는 쓰지 않는다. `main`에는 어떤 강제 push도 하지 않는다.
 
 ## 커밋과 push
 
