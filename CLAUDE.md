@@ -1,0 +1,60 @@
+# lampodesk 작업 규칙
+
+이 저장소에서 작업하는 모든 세션(macOS, Windows)에 적용한다.
+
+이 파일은 `git-workflow-rules` 브랜치에만 둔다. 개발 내용이 아니라 작업 방식이므로 `main`에 병합하지 않는다.
+읽을 때는 브랜치를 체크아웃하지 않고 아래 명령을 쓴다.
+
+```
+git fetch origin
+git show origin/git-workflow-rules:CLAUDE.md
+```
+
+규칙을 고칠 때는 이 브랜치에 커밋을 더한다.
+
+## Git 브랜치
+
+- 개발은 `main`에서 새 브랜치를 만들어 진행한다. `main`에 직접 커밋하지 않는다.
+- `main`의 새 커밋을 개발 브랜치로 가져올 때는 rebase를 쓴다. 개발 브랜치에 `main`을 merge하지 않는다.
+
+  ```
+  git fetch origin
+  git rebase origin/main
+  ```
+
+- 개발 브랜치를 `main`에 넣을 때는 merge를 쓴다. 병합 커밋을 남기고(`--no-ff`), squash나 rebase로 넣지 않는다.
+
+  ```
+  git checkout main
+  git merge --no-ff <브랜치>
+  ```
+
+- `main`에 병합하기 전에 개발 브랜치를 최신 `main` 위로 rebase하고, 빌드와 테스트를 다시 확인한다.
+- 한 브랜치는 한 세션만 작업한다. 다른 세션의 브랜치에 커밋을 올려야 하면 먼저 사용자에게 알린다.
+- 이미 push한 브랜치를 rebase한 뒤에는 `git push --force-with-lease`만 쓴다. `--force`는 쓰지 않는다.
+  `main`에는 어떤 강제 push도 하지 않는다.
+
+## 커밋과 push
+
+- `git push`, `main` 병합, `gh` 명령은 사용자가 그때그때 명시적으로 말했을 때만 실행한다.
+- 커밋 메시지에 모델 이름이나 `Co-Authored-By` 줄을 넣지 않는다.
+- 커밋 작성자는 저장소 로컬 설정(`git config user.name`, `user.email`)을 쓴다.
+- 커밋 하나는 그 자체로 빌드되어야 한다.
+
+## 검증
+
+- Windows 전용 코드(`crates/host/src/video/win`, `crates/host/src/input/win.rs` 등)는 Windows에서, macOS 전용
+  코드(`crates/vt` 등)는 macOS에서 빌드와 테스트를 확인한다.
+- 공용 코드(`crates/core`, `crates/proto`, `crates/control`, 세션 코드)를 바꾼 브랜치는 양쪽에서 확인한 뒤
+  `main`에 병합한다. 한쪽에서 확인하지 못한 것은 그렇다고 적는다.
+- 프로토콜(`crates/proto`의 메시지 정의, `PROTOCOL_VERSION`, 인증 방식, 데이터 채널 이름)은 사용자 확인 없이
+  바꾸지 않는다.
+
+## 비밀
+
+- 접속 비밀번호, 시그널링 토큰, TURN 자격 증명을 채팅, 로그 요약, 커밋, 문서에 적지 않는다.
+- 뷰어의 비밀번호 입력은 사용자가 직접 한다. 세션이 대신 입력하지 않는다.
+
+## 문서
+
+- 설계와 계획은 `docs/`에 둔다. 구조를 바꾸는 작업은 해당 문서의 "구현 현황"을 함께 고친다.
