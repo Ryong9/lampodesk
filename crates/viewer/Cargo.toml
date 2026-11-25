@@ -1,0 +1,50 @@
+[package]
+name = "lampodesk-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lampodesk-viewer"
+path = "src/main.rs"
+
+[features]
+default = ["software-decoder"]
+# Portable H.264 decoder (OpenH264). The fallback when the platform decoder is unavailable.
+software-decoder = ["dep:openh264"]
+
+[dependencies]
+lampodesk-proto.workspace = true
+lampodesk-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+clap.workspace = true
+log.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+rtc.workspace = true
+webrtc.workspace = true
+winit = "0.30"
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.18"
+keycode = "1"
+arboard = { version = "3", default-features = false }
+openh264 = { version = "0.9", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lampodesk-vt.workspace = true

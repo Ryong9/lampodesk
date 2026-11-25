@@ -1,0 +1,403 @@
+//! Wire formats shared by the host, the viewer and the signaling server.
+//!
+//! Two independent protocols live here:
+//!
+//! * [`SignalMsg`] — JSON over WebSocket, spoken with the signaling server. The server is only a
+//!   rendezvous point: it never sees media, input or the access password.
+//! * [`Envelope`] — protobuf over WebRTC data channels, spoken peer to peer once the DTLS session
+//!   is up. The structs are plain `prost` derives, so they are wire compatible with the schema in
+//!   `proto/lampodesk.proto` and a browser viewer can be generated from that file later.
+
+use serde::{Deserialize, Serialize};
+
+pub mod h264;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Data channel labels. The host creates all of them; the viewer matches on the label.
+pub mod channel {
+    /// Reliable, ordered: authentication, keys, buttons, clipboard, control.
+    pub const CONTROL: &str = "ctl";
+    /// Unordered, no retransmits: pointer motion. A late mouse position is worthless, so it must
+    /// never hold back a newer one.
+    pub const POINTER: &str = "ptr";
+    /// Reliable, ordered: file transfer. Kept apart so a large transfer cannot delay input.
+    pub const FILE: &str = "file";
+}
+
+// ───────────────────────────── signaling (JSON) ─────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SignalMsg {
+    /// host → server. `token` is a random secret created on first run; the server pins it to the
+    /// device id so nobody else can register under the same id later.
+    Register { device_id: String, token: String },
+    /// server → host.
+    Registered,
+    /// viewer → server.
+    Connect { device_id: String },
+    /// server → host: a viewer wants in. The host answers with an SDP offer.
+    Incoming { session: String },
+    /// server → viewer: the host is online and has been notified.
+    Accepted { session: String },
+    /// Relayed verbatim between the two peers of a session.
+    Sdp { session: String, kind: SdpKind, sdp: String },
+    /// Relayed verbatim between the two peers of a session.
+    Ice {
+        session: String,
+        candidate: String,
+        #[serde(default)]
+        sdp_mid: Option<String>,
+        #[serde(default)]
+        sdp_mline_index: Option<u16>,
+    },
+    /// Either peer → the other: the session is over.
+    Bye { session: String },
+    /// server → client.
+    Error { reason: String },
+    Ping,
+    Pong,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SdpKind {
+    Offer,
+    Answer,
+}
+
+impl SignalMsg {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("SignalMsg is always serializable")
+    }
+
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+}
+
+// ─────────────────────────── data channels (protobuf) ───────────────────────────
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Envelope {
+    #[prost(
+        oneof = "Body",
+        tags = "1, 2, 3, 4, 5, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 43, 44, 45"
+    )]
+    pub body: Option<Body>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum Body {
+    // authentication, control channel
+    #[prost(message, tag = "1")]
+    AuthHello(AuthHello),
+    #[prost(message, tag = "2")]
+    AuthChallenge(AuthChallenge),
+    #[prost(message, tag = "3")]
+    AuthFinish(AuthFinish),
+    #[prost(message, tag = "4")]
+    AuthOk(AuthOk),
+    #[prost(message, tag = "5")]
+    AuthFail(AuthFail),
+
+    // input, viewer → host
+    #[prost(message, tag = "10")]
+    MouseMove(MouseMove),
+    #[prost(message, tag = "11")]
+    MouseButton(MouseButton),
+    #[prost(message, tag = "12")]
+    MouseWheel(MouseWheel),
+    #[prost(message, tag = "13")]
+    Key(Key),
+
+    // stream control
+    #[prost(message, tag = "20")]
+    RequestKeyframe(RequestKeyframe),
+    #[prost(message, tag = "21")]
+    Ping(Ping),
+    #[prost(message, tag = "22")]
+    Pong(Pong),
+
+    // host → viewer state
+    #[prost(message, tag = "30")]
+    VideoConfig(VideoConfig),
+    #[prost(message, tag = "31")]
+    CursorShape(CursorShape),
+    #[prost(message, tag = "32")]
+    Clipboard(Clipboard),
+
+    // file transfer, either direction
+    #[prost(message, tag = "40")]
+    FileOffer(FileOffer),
+    #[prost(message, tag = "41")]
+    FileAccept(FileAccept),
+    #[prost(message, tag = "42")]
+    FileChunk(FileChunk),
+    #[prost(message, tag = "43")]
+    FileEnd(FileEnd),
+    #[prost(message, tag = "44")]
+    FileResult(FileResult),
+    #[prost(message, tag = "45")]
+    FileCancel(FileCancel),
+}
+
+/// viewer → host: first SPAKE2 message.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AuthHello {
+    #[prost(uint32, tag = "1")]
+    pub protocol: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub spake: Vec<u8>,
+}
+
+/// host → viewer: second SPAKE2 message plus the host's key confirmation.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AuthChallenge {
+    #[prost(bytes = "vec", tag = "1")]
+    pub spake: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub confirm: Vec<u8>,
+}
+
+/// viewer → host: the viewer's key confirmation.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AuthFinish {
+    #[prost(bytes = "vec", tag = "1")]
+    pub confirm: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AuthOk {
+    #[prost(string, tag = "1")]
+    pub host_name: String,
+    #[prost(string, tag = "2")]
+    pub os: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AuthFail {
+    #[prost(string, tag = "1")]
+    pub reason: String,
+}
+
+/// Pointer position, normalised to the captured display: (0,0) top-left, (1,1) bottom-right.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct MouseMove {
+    #[prost(float, tag = "1")]
+    pub x: f32,
+    #[prost(float, tag = "2")]
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, prost::Enumeration)]
+#[repr(i32)]
+pub enum Button {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    Back = 3,
+    Forward = 4,
+}
+
+/// Carries the position too, so a click lands where the user clicked even if the preceding
+/// `MouseMove` on the lossy pointer channel was dropped.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct MouseButton {
+    #[prost(enumeration = "Button", tag = "1")]
+    pub button: i32,
+    #[prost(bool, tag = "2")]
+    pub down: bool,
+    #[prost(float, tag = "3")]
+    pub x: f32,
+    #[prost(float, tag = "4")]
+    pub y: f32,
+}
+
+/// Wheel motion in "lines" (one notch of a classic wheel is 1.0). Positive y scrolls up.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct MouseWheel {
+    #[prost(float, tag = "1")]
+    pub dx: f32,
+    #[prost(float, tag = "2")]
+    pub dy: f32,
+}
+
+/// A physical key, identified by its USB HID usage on the keyboard page (0x07). Sending the
+/// physical key rather than a character lets the remote keyboard layout and IME do their job,
+/// which is what makes Hangul/IME input and shortcuts behave.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct Key {
+    #[prost(uint32, tag = "1")]
+    pub usb: u32,
+    #[prost(bool, tag = "2")]
+    pub down: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct RequestKeyframe {}
+
+/// Round-trip probe. `t_us` is the sender's clock and is echoed back unchanged.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct Ping {
+    #[prost(uint64, tag = "1")]
+    pub t_us: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct Pong {
+    #[prost(uint64, tag = "1")]
+    pub t_us: u64,
+    /// The responder's clock when it answered; lets the viewer estimate the clock offset and so
+    /// turn the host's capture timestamps into an end-to-end latency figure.
+    #[prost(uint64, tag = "2")]
+    pub peer_us: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct VideoConfig {
+    #[prost(uint32, tag = "1")]
+    pub width: u32,
+    #[prost(uint32, tag = "2")]
+    pub height: u32,
+    #[prost(uint32, tag = "3")]
+    pub fps: u32,
+    #[prost(string, tag = "4")]
+    pub encoder: String,
+}
+
+/// The host's pointer image. The viewer draws it with its own OS cursor, so pointer motion is
+/// never delayed by the video path.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CursorShape {
+    #[prost(uint32, tag = "1")]
+    pub width: u32,
+    #[prost(uint32, tag = "2")]
+    pub height: u32,
+    #[prost(uint32, tag = "3")]
+    pub hot_x: u32,
+    #[prost(uint32, tag = "4")]
+    pub hot_y: u32,
+    /// Straight-alpha RGBA, `width * height * 4` bytes. Empty means "hidden".
+    #[prost(bytes = "vec", tag = "5")]
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Clipboard {
+    #[prost(string, tag = "1")]
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileOffer {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    /// File name only; the receiver decides the directory and sanitises the name.
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct FileAccept {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileChunk {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileEnd {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub sha256: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileResult {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(bool, tag = "2")]
+    pub ok: bool,
+    /// Where the file was stored on success, or why it failed.
+    #[prost(string, tag = "3")]
+    pub detail: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileCancel {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+
+impl Envelope {
+    pub fn new(body: Body) -> Self {
+        Self { body: Some(body) }
+    }
+
+    pub fn encode_bytes(&self) -> bytes::BytesMut {
+        use prost::Message;
+        let mut buf = bytes::BytesMut::with_capacity(self.encoded_len());
+        self.encode(&mut buf).expect("BytesMut grows on demand");
+        buf
+    }
+
+    pub fn decode_bytes(data: &[u8]) -> Result<Self, prost::DecodeError> {
+        <Self as prost::Message>::decode(data)
+    }
+}
+
+impl From<Body> for Envelope {
+    fn from(body: Body) -> Self {
+        Envelope::new(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_json_shape_is_stable() {
+        let m = SignalMsg::Sdp { session: "s1".into(), kind: SdpKind::Offer, sdp: "v=0".into() };
+        assert_eq!(m.to_json(), r#"{"t":"sdp","session":"s1","kind":"offer","sdp":"v=0"}"#);
+        assert_eq!(SignalMsg::from_json(&m.to_json()).unwrap(), m);
+        // Optional ICE fields may be omitted by other implementations.
+        let ice = SignalMsg::from_json(r#"{"t":"ice","session":"s","candidate":"c"}"#).unwrap();
+        assert_eq!(
+            ice,
+            SignalMsg::Ice { session: "s".into(), candidate: "c".into(), sdp_mid: None, sdp_mline_index: None }
+        );
+    }
+
+    #[test]
+    fn envelope_roundtrip() {
+        let e = Envelope::new(Body::MouseButton(MouseButton {
+            button: Button::Right as i32,
+            down: true,
+            x: 0.25,
+            y: 0.75,
+        }));
+        let bytes = e.encode_bytes();
+        assert_eq!(Envelope::decode_bytes(&bytes).unwrap(), e);
+    }
+
+    #[test]
+    fn unknown_body_decodes_to_none() {
+        // A newer peer may send a tag this build does not know; it must not be an error.
+        let unknown = [0xfa, 0x3e, 0x00]; // field 1007, length-delimited, empty
+        assert_eq!(Envelope::decode_bytes(&unknown).unwrap().body, None);
+    }
+}

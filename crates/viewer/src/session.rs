@@ -1,0 +1,545 @@
+//! The viewer's side of a session: find the host through the signaling server, connect peer to
+//! peer, authenticate, then shuttle video in and input out.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::mpsc::Sender as StdSender;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use lampodesk_core::auth::{Transcript, ViewerAuth};
+use lampodesk_core::clipboard::ClipboardSync;
+use lampodesk_core::clock::now_us;
+use lampodesk_core::transfer::{FileReader, FileReceiver};
+use lampodesk_core::config::Config;
+use lampodesk_core::peer::{self, Bitrates, Peer};
+use lampodesk_core::signal::{self, SignalConn};
+use lampodesk_proto::{self as proto, channel, Body, Envelope, SdpKind, SignalMsg};
+use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::transport::RTCIceCandidateInit;
+use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
+use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use tokio::sync::mpsc;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    PeerConnectionEventHandler, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+};
+use winit::event_loop::EventLoopProxy;
+
+use crate::app::{Outgoing, UiEvent};
+use crate::pipeline::{AccessUnit, Shared};
+use crate::rtp::FrameAssembler;
+
+const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum spacing between keyframe requests; a keyframe needs a round trip to arrive.
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(400);
+const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// The first pings go out quickly so the latency figure is available right away.
+const FAST_PINGS: u32 = 6;
+const FAST_PING_INTERVAL: Duration = Duration::from_millis(150);
+const CLOCK_SAMPLES: usize = 20;
+
+pub struct Params {
+    pub config: Config,
+    pub device_id: String,
+    pub password: String,
+    /// Do not push this machine's clipboard to the host.
+    pub view_only: bool,
+}
+
+enum Event {
+    LocalCandidate(RTCIceCandidateInit),
+    State(RTCPeerConnectionState),
+    Channel(Arc<dyn DataChannel>),
+    Track(Arc<dyn TrackRemote>),
+    Opened(String),
+    Message(String, Envelope),
+    ChannelClosed(String),
+}
+
+struct Handler {
+    events: mpsc::UnboundedSender<Event>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        match event.candidate.to_json() {
+            Ok(init) => {
+                let _ = self.events.send(Event::LocalCandidate(init));
+            }
+            Err(e) => log::debug!("unusable local candidate: {e}"),
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let _ = self.events.send(Event::State(state));
+    }
+
+    async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
+        let _ = self.events.send(Event::Channel(data_channel));
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let _ = self.events.send(Event::Track(track));
+    }
+}
+
+fn pump_channel(label: String, dc: Arc<dyn DataChannel>, events: mpsc::UnboundedSender<Event>) {
+    tokio::spawn(async move {
+        while let Some(event) = dc.poll().await {
+            let forwarded = match event {
+                DataChannelEvent::OnOpen => events.send(Event::Opened(label.clone())),
+                DataChannelEvent::OnMessage(message) => match Envelope::decode_bytes(&message.data) {
+                    Ok(envelope) => events.send(Event::Message(label.clone(), envelope)),
+                    Err(e) => {
+                        log::debug!("undecodable message on '{label}': {e}");
+                        Ok(())
+                    }
+                },
+                DataChannelEvent::OnClose => {
+                    let _ = events.send(Event::ChannelClosed(label.clone()));
+                    break;
+                }
+                _ => Ok(()),
+            };
+            if forwarded.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Reads RTP from the video track and hands complete access units to the decoder.
+fn pump_video(track: Arc<dyn TrackRemote>, units: StdSender<AccessUnit>, shared: Arc<Shared>) {
+    tokio::spawn(async move {
+        let mut assembler = FrameAssembler::new();
+        let mut ready: Vec<Vec<u8>> = Vec::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                event = track.poll() => match event {
+                    Some(TrackRemoteEvent::OnRtpPacket(packet)) => assembler.push(
+                        packet.header.sequence_number,
+                        packet.header.timestamp,
+                        packet.header.marker,
+                        packet.payload,
+                        Instant::now(),
+                        &mut ready,
+                    ),
+                    Some(TrackRemoteEvent::OnEnded) | None => break,
+                    Some(_) => {}
+                },
+                _ = tick.tick() => assembler.poll(Instant::now(), &mut ready),
+            }
+            let received = Instant::now();
+            for data in ready.drain(..) {
+                if units.send(AccessUnit { data, received }).is_err() {
+                    return;
+                }
+            }
+            if assembler.take_keyframe_request() {
+                log::debug!("packet loss ({} so far); requesting a keyframe", assembler.losses);
+                shared.request_keyframe();
+            }
+        }
+    });
+}
+
+/// Estimates the host's clock relative to ours from ping/pong round trips, NTP style. The sample
+/// with the shortest round trip is the least distorted by queueing, so that one wins.
+#[derive(Default)]
+struct ClockSync {
+    samples: VecDeque<(u64, i64)>,
+}
+
+impl ClockSync {
+    /// Records a pong and returns the current best offset (host clock minus ours), in µs.
+    fn observe(&mut self, sent_us: u64, peer_us: u64, now_us: u64) -> Option<i64> {
+        let rtt = now_us.checked_sub(sent_us)?;
+        let offset = peer_us as i64 - (sent_us + rtt / 2) as i64;
+        if self.samples.len() == CLOCK_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((rtt, offset));
+        self.samples.iter().min_by_key(|(rtt, _)| *rtt).map(|(_, offset)| *offset)
+    }
+
+    fn best_rtt_ms(&self) -> Option<f32> {
+        self.samples.iter().map(|(rtt, _)| *rtt).min().map(|rtt| rtt as f32 / 1000.0)
+    }
+}
+
+#[derive(Default)]
+struct Channels {
+    control: Option<Arc<dyn DataChannel>>,
+    pointer: Option<Arc<dyn DataChannel>>,
+    file: Option<Arc<dyn DataChannel>>,
+}
+
+enum AuthState {
+    /// Waiting for the control channel to open.
+    Idle,
+    AwaitChallenge(ViewerAuth),
+    AwaitResult,
+    Authenticated,
+}
+
+/// Runs the session to completion and returns why it ended.
+pub async fn run(
+    params: Params,
+    shared: Arc<Shared>,
+    ui: EventLoopProxy<UiEvent>,
+    units: StdSender<AccessUnit>,
+    mut input: mpsc::UnboundedReceiver<Outgoing>,
+) -> Result<String> {
+    let status = |text: String| {
+        let _ = ui.send_event(UiEvent::Status(text));
+    };
+    let pretty_id = lampodesk_core::config::format_device_id(&params.device_id);
+
+    status(format!("{pretty_id}: contacting server…"));
+    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url).await?;
+    let _ = signal.send(SignalMsg::Connect { device_id: params.device_id.clone() });
+    let session = match tokio::time::timeout(SETUP_TIMEOUT, from_host.recv()).await {
+        Err(_) => bail!("the signaling server did not answer"),
+        Ok(None) => bail!("the signaling server closed the connection"),
+        Ok(Some(SignalMsg::Accepted { session })) => session,
+        Ok(Some(SignalMsg::Error { reason })) => bail!("{reason}"),
+        Ok(Some(other)) => bail!("unexpected reply from the signaling server: {other:?}"),
+    };
+    status(format!("{pretty_id}: connecting…"));
+
+    let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
+    let Peer { pc, .. } =
+        peer::build_peer(&params.config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), Bitrates::default())
+            .await?;
+    pc.add_transceiver_from_kind(
+        RtpCodecKind::Video,
+        Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, ..Default::default() }),
+    )
+    .await
+    .map_err(|e| anyhow!("preparing to receive video: {e}"))?;
+
+    let mut offer_sdp: Option<String> = None;
+    let mut answer_sdp: Option<String> = None;
+    let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let mut channels = Channels::default();
+    let mut auth = AuthState::Idle;
+    let mut signaling_open = true;
+    let mut clock = ClockSync::default();
+    let mut pings_sent = 0u32;
+    let mut last_ping = Instant::now();
+    let mut last_keyframe_request = Instant::now() - KEYFRAME_REQUEST_INTERVAL;
+    let mut host_name = pretty_id.clone();
+    let mut clipboard: Option<ClipboardSync> = None;
+    let (clipboard_tx, mut local_clipboard) = mpsc::unbounded_channel::<String>();
+    let mut uploads: HashMap<u64, mpsc::UnboundedSender<Body>> = HashMap::new();
+    let mut next_upload = 0u64;
+    let mut downloads = FileReceiver::new(Config::download_dir(&params.config.viewer.download_dir));
+    let mut housekeeping = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+    housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let deadline = tokio::time::sleep(SETUP_TIMEOUT);
+    tokio::pin!(deadline);
+
+    let outcome: Result<String> = async {
+        loop {
+            tokio::select! {
+                _ = &mut deadline, if !matches!(auth, AuthState::Authenticated) => {
+                    bail!("could not reach the host (the connection timed out)");
+                }
+                msg = from_host.recv(), if signaling_open => match msg {
+                    None => signaling_open = false,
+                    Some(SignalMsg::Sdp { kind: SdpKind::Offer, sdp, .. }) => {
+                        let offer = RTCSessionDescription::offer(sdp.clone()).map_err(|e| anyhow!("malformed offer: {e}"))?;
+                        pc.set_remote_description(offer).await.map_err(|e| anyhow!("applying the offer: {e}"))?;
+                        offer_sdp = Some(sdp);
+                        let answer = pc.create_answer(None).await.map_err(|e| anyhow!("creating the answer: {e}"))?;
+                        pc.set_local_description(answer).await.map_err(|e| anyhow!("applying the answer: {e}"))?;
+                        let local = pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?;
+                        let _ = signal.send(SignalMsg::Sdp { session: session.clone(), kind: SdpKind::Answer, sdp: local.sdp.clone() });
+                        answer_sdp = Some(local.sdp);
+                        for candidate in early_candidates.drain(..) {
+                            if let Err(e) = pc.add_ice_candidate(candidate).await {
+                                log::debug!("remote candidate rejected: {e}");
+                            }
+                        }
+                    }
+                    Some(SignalMsg::Ice { candidate, sdp_mid, sdp_mline_index, .. }) => {
+                        let init = RTCIceCandidateInit { candidate, sdp_mid, sdp_mline_index, ..Default::default() };
+                        if offer_sdp.is_none() {
+                            early_candidates.push(init);
+                        } else if let Err(e) = pc.add_ice_candidate(init).await {
+                            log::debug!("remote candidate rejected: {e}");
+                        }
+                    }
+                    Some(SignalMsg::Bye { .. }) => return Ok("the host ended the session".to_string()),
+                    Some(SignalMsg::Error { reason }) => log::debug!("signaling error: {reason}"),
+                    Some(_) => {}
+                },
+                event = events.recv() => match event.ok_or_else(|| anyhow!("event queue closed"))? {
+                    Event::LocalCandidate(init) => {
+                        let _ = signal.send(SignalMsg::Ice {
+                            session: session.clone(),
+                            candidate: init.candidate,
+                            sdp_mid: init.sdp_mid,
+                            sdp_mline_index: init.sdp_mline_index,
+                        });
+                    }
+                    Event::State(state) => {
+                        log::info!("connection {state}");
+                        match state {
+                            RTCPeerConnectionState::Failed => bail!("the connection to the host was lost"),
+                            RTCPeerConnectionState::Closed => return Ok("connection closed".to_string()),
+                            _ => {}
+                        }
+                    }
+                    Event::Track(track) => pump_video(track, units.clone(), shared.clone()),
+                    Event::Channel(dc) => {
+                        let label = dc.label().await.unwrap_or_default();
+                        match label.as_str() {
+                            channel::CONTROL => channels.control = Some(dc.clone()),
+                            channel::POINTER => channels.pointer = Some(dc.clone()),
+                            channel::FILE => channels.file = Some(dc.clone()),
+                            _ => {}
+                        }
+                        pump_channel(label, dc, events_tx.clone());
+                    }
+                    Event::Opened(label) => {
+                        if label == channel::CONTROL && matches!(auth, AuthState::Idle) {
+                            let control = channels.control.as_ref().ok_or_else(|| anyhow!("control channel missing"))?;
+                            status(format!("{pretty_id}: authenticating…"));
+                            let (state, spake) = ViewerAuth::start(&params.password);
+                            peer::send(control, Body::AuthHello(proto::AuthHello { protocol: proto::PROTOCOL_VERSION, spake })).await?;
+                            auth = AuthState::AwaitChallenge(state);
+                        }
+                    }
+                    Event::ChannelClosed(label) => {
+                        if label == channel::CONTROL {
+                            return Ok("the host ended the session".to_string());
+                        }
+                    }
+                    Event::Message(label, envelope) => {
+                        let Some(body) = envelope.body else { continue };
+                        if label == channel::FILE && matches!(auth, AuthState::Authenticated) {
+                            match body {
+                                // Replies to a transfer this side started.
+                                Body::FileAccept(proto::FileAccept { id }) | Body::FileResult(proto::FileResult { id, .. }) => {
+                                    if let Some(to_sender) = uploads.get(&id) {
+                                        let _ = to_sender.send(body);
+                                    }
+                                }
+                                // A transfer the host started.
+                                other => {
+                                    if let (Some(reply), Some(file)) = (downloads.handle(other), &channels.file) {
+                                        peer::send(file, reply).await?;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if label != channel::CONTROL {
+                            continue;
+                        }
+                        let control = channels.control.clone().ok_or_else(|| anyhow!("control channel missing"))?;
+                        match body {
+                            Body::AuthChallenge(challenge) => {
+                                let AuthState::AwaitChallenge(state) = std::mem::replace(&mut auth, AuthState::AwaitResult) else {
+                                    bail!("unexpected authentication message from the host");
+                                };
+                                let (offer, answer) = offer_sdp.as_deref().zip(answer_sdp.as_deref())
+                                    .ok_or_else(|| anyhow!("authentication before the connection was negotiated"))?;
+                                let transcript = Transcript::from_sdp(offer, answer)?;
+                                let confirm = state.finish(&challenge.spake, &challenge.confirm, &transcript)?;
+                                peer::send(&control, Body::AuthFinish(proto::AuthFinish { confirm })).await?;
+                            }
+                            Body::AuthFail(fail) => bail!("the host refused the connection: {}", fail.reason),
+                            Body::AuthOk(ok) if matches!(auth, AuthState::AwaitResult) => {
+                                auth = AuthState::Authenticated;
+                                if !ok.host_name.is_empty() {
+                                    host_name = format!("{} ({pretty_id})", ok.host_name);
+                                }
+                                log::info!("authenticated with {host_name} [{}]", ok.os);
+                                status(host_name.clone());
+                                let to_session = clipboard_tx.clone();
+                                match ClipboardSync::start(move |text| {
+                                    let _ = to_session.send(text);
+                                }) {
+                                    Ok(sync) => clipboard = Some(sync),
+                                    Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
+                                }
+                            }
+                            // Nothing below is trusted until the host has proven itself.
+                            _ if !matches!(auth, AuthState::Authenticated) => {}
+                            Body::VideoConfig(config) => {
+                                log::info!("stream: {}x{} @ {} fps, {}", config.width, config.height, config.fps, config.encoder);
+                            }
+                            Body::CursorShape(shape) => {
+                                let _ = ui.send_event(UiEvent::Cursor(shape));
+                            }
+                            Body::Pong(pong) => {
+                                if let Some(offset) = clock.observe(pong.t_us, pong.peer_us, now_us()) {
+                                    shared.set_clock_offset(offset);
+                                }
+                            }
+                            Body::Clipboard(clip) => {
+                                if let Some(sync) = &clipboard {
+                                    sync.set_remote(clip.text);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                outgoing = input.recv() => match outgoing {
+                    // The window is gone.
+                    None => return Ok("closed".to_string()),
+                    Some(_) if !matches!(auth, AuthState::Authenticated) => {}
+                    Some(Outgoing::Pointer(body)) => {
+                        // Lossy by design: if it cannot go out right now, the next one will.
+                        if let Some(pointer) = channels.pointer.as_ref().or(channels.control.as_ref()) {
+                            let _ = pointer.try_send(Envelope::new(body).encode_bytes()).await;
+                        }
+                    }
+                    Some(Outgoing::Control(body)) => {
+                        if let Some(control) = &channels.control {
+                            peer::send(control, body).await?;
+                        }
+                    }
+                    Some(Outgoing::File(path)) => {
+                        let Some(file) = channels.file.clone() else { continue };
+                        uploads.retain(|_, to_sender| !to_sender.is_closed());
+                        next_upload += 1;
+                        let (to_sender, replies) = mpsc::unbounded_channel();
+                        uploads.insert(next_upload, to_sender);
+                        let (id, ui) = (next_upload, ui.clone());
+                        tokio::spawn(async move {
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let _ = ui.send_event(UiEvent::Notice(format!("sending {name}…")));
+                            let notice = match send_file(file, &path, id, replies).await {
+                                Ok(stored) => {
+                                    log::info!("sent {} → {stored}", path.display());
+                                    format!("sent {name}")
+                                }
+                                Err(e) => {
+                                    log::warn!("sending {} failed: {e:#}", path.display());
+                                    format!("{name} failed: {e}")
+                                }
+                            };
+                            let _ = ui.send_event(UiEvent::Notice(notice));
+                        });
+                    }
+                },
+                local = local_clipboard.recv() => {
+                    if let (Some(text), Some(control), true, false) =
+                        (local, &channels.control, matches!(auth, AuthState::Authenticated), params.view_only)
+                    {
+                        peer::send(control, Body::Clipboard(proto::Clipboard { text })).await?;
+                    }
+                }
+                _ = housekeeping.tick(), if matches!(auth, AuthState::Authenticated) => {
+                    let Some(control) = &channels.control else { continue };
+                    if shared.take_keyframe_request() {
+                        if last_keyframe_request.elapsed() >= KEYFRAME_REQUEST_INTERVAL {
+                            last_keyframe_request = Instant::now();
+                            peer::send(control, Body::RequestKeyframe(proto::RequestKeyframe {})).await?;
+                        } else {
+                            // Too soon; keep the request pending for the next tick.
+                            shared.request_keyframe();
+                        }
+                    }
+                    let interval = if pings_sent < FAST_PINGS { FAST_PING_INTERVAL } else { PING_INTERVAL };
+                    if last_ping.elapsed() >= interval {
+                        last_ping = Instant::now();
+                        pings_sent += 1;
+                        peer::send(control, Body::Ping(proto::Ping { t_us: now_us() })).await?;
+                    }
+                }
+            }
+        }
+    }
+    .await;
+
+    if let Some(rtt) = clock.best_rtt_ms() {
+        log::info!("best round trip to the host: {rtt:.1} ms");
+    }
+    let _ = signal.send(SignalMsg::Bye { session });
+    let _ = pc.close().await;
+    outcome
+}
+
+/// Sends one file to the host and returns where the host stored it. The data channel's bounded
+/// send buffer paces the reads, so memory use stays flat however large the file is.
+async fn send_file(
+    channel: Arc<dyn DataChannel>,
+    path: &Path,
+    id: u64,
+    mut replies: mpsc::UnboundedReceiver<Body>,
+) -> Result<String> {
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+    const RESULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let (mut reader, offer) = FileReader::open(path, id)?;
+    peer::send(&channel, offer).await?;
+    match tokio::time::timeout(ACCEPT_TIMEOUT, replies.recv()).await {
+        Ok(Some(Body::FileAccept(_))) => {}
+        Ok(Some(Body::FileResult(refusal))) => bail!("{}", refusal.detail),
+        Ok(_) => bail!("the session ended"),
+        Err(_) => bail!("the host did not answer"),
+    }
+    while let Some(message) = reader.next_message()? {
+        // The host reports a failure as soon as it sees one; stop sending if it has.
+        if let Ok(Body::FileResult(early)) = replies.try_recv() {
+            bail!("{}", early.detail);
+        }
+        if let Err(e) = peer::send(&channel, message).await {
+            let _ = peer::send(&channel, Body::FileCancel(proto::FileCancel { id, reason: "send failed".into() })).await;
+            return Err(e);
+        }
+    }
+    match tokio::time::timeout(RESULT_TIMEOUT, replies.recv()).await {
+        Ok(Some(Body::FileResult(result))) if result.ok => Ok(result.detail),
+        Ok(Some(Body::FileResult(result))) => bail!("{}", result.detail),
+        Ok(_) => bail!("the session ended"),
+        Err(_) => bail!("the host did not confirm the transfer"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_offset_is_recovered_from_a_symmetric_round_trip() {
+        // The host clock runs 5 s ahead; each direction takes 10 ms.
+        let mut sync = ClockSync::default();
+        let offset = sync.observe(1_000_000, 6_010_000, 1_020_000).unwrap();
+        assert_eq!(offset, 5_000_000);
+        assert_eq!(sync.best_rtt_ms(), Some(20.0));
+    }
+
+    #[test]
+    fn the_fastest_round_trip_wins() {
+        let mut sync = ClockSync::default();
+        // A delayed reply (100 ms back, 10 ms out) skews the estimate by 45 ms...
+        let skewed = sync.observe(0, 5_010_000, 110_000).unwrap();
+        assert_eq!(skewed, 4_955_000);
+        // ...until a cleaner sample arrives.
+        let clean = sync.observe(200_000, 5_210_000, 220_000).unwrap();
+        assert_eq!(clean, 5_000_000);
+        // A later noisy sample does not displace it.
+        assert_eq!(sync.observe(400_000, 5_480_000, 500_000).unwrap(), 5_000_000);
+    }
+
+    #[test]
+    fn a_host_clock_behind_ours_gives_a_negative_offset() {
+        let mut sync = ClockSync::default();
+        assert_eq!(sync.observe(10_000_000, 3_005_000, 10_010_000).unwrap(), -7_000_000);
+        // A reply that claims to predate its request is ignored.
+        assert_eq!(ClockSync::default().observe(10, 0, 5), None);
+    }
+}

@@ -1,0 +1,134 @@
+//! Screen capture and encoding.
+//!
+//! The pipeline runs on its own OS thread and stays entirely on the GPU where the platform allows
+//! it: captured frame → colour conversion → hardware encoder, with no copy through system memory.
+//! The rest of the host only sees [`VideoEvent`]s coming out and a [`VideoControl`] going in.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+#[cfg(windows)]
+mod win;
+
+/// One encoded access unit (Annex B), ready to be packetised.
+pub struct EncodedFrame {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    /// Wall-clock time the frame was captured, microseconds since the Unix epoch.
+    pub capture_us: u64,
+}
+
+/// The host's pointer image, for the viewer to draw locally.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// Straight-alpha RGBA. Empty when the pointer is hidden.
+    pub rgba: Vec<u8>,
+}
+
+pub enum VideoEvent {
+    /// The stream geometry or encoder changed; the next frame is a keyframe.
+    Config { width: u32, height: u32, fps: u32, encoder: String },
+    Frame(EncodedFrame),
+    Cursor(CursorImage),
+}
+
+/// Where the captured display sits on the virtual desktop, in physical pixels. Input injection
+/// needs it to turn normalised pointer coordinates into screen coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Shared between the capture thread and the session that consumes its output.
+pub struct VideoControl {
+    stop: AtomicBool,
+    keyframe: AtomicBool,
+    /// Target bitrate in bits per second; written by the congestion controller.
+    pub target_bitrate: Arc<AtomicU64>,
+    display_rect: std::sync::Mutex<DisplayRect>,
+}
+
+impl VideoControl {
+    pub fn new(target_bitrate: Arc<AtomicU64>) -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            keyframe: AtomicBool::new(false),
+            target_bitrate,
+            display_rect: std::sync::Mutex::new(DisplayRect::default()),
+        })
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Asks for the next encoded frame to be a keyframe (viewer joined, or it lost data).
+    pub fn request_keyframe(&self) {
+        self.keyframe.store(true, Ordering::Relaxed);
+    }
+
+    fn take_keyframe_request(&self) -> bool {
+        self.keyframe.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn display_rect(&self) -> DisplayRect {
+        *self.display_rect.lock().unwrap()
+    }
+
+    fn set_display_rect(&self, rect: DisplayRect) {
+        *self.display_rect.lock().unwrap() = rect;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoSettings {
+    pub fps: u32,
+    /// Index into the list of attached displays; 0 is the primary display.
+    pub display: usize,
+    /// Encode at a constant frame rate even when nothing on screen changes. Only for measuring
+    /// the pipeline; a real session sends nothing while the screen is static.
+    pub constant_rate: bool,
+}
+
+/// Runs the capture/encode loop on the calling thread until `control.stop()` is called or an
+/// unrecoverable error occurs. `sink` is invoked from this thread for every event; it must not
+/// block for long, since the next frame waits behind it.
+pub fn run(
+    settings: VideoSettings,
+    control: Arc<VideoControl>,
+    sink: impl FnMut(VideoEvent),
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        win::run(settings, control, sink)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (settings, control, sink);
+        anyhow::bail!("screen capture is not implemented for this platform yet")
+    }
+}
+
+/// Where display `index` sits on the virtual desktop.
+pub fn display_rect(index: usize) -> anyhow::Result<DisplayRect> {
+    #[cfg(windows)]
+    {
+        win::display_rect(index)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = index;
+        anyhow::bail!("display enumeration is not implemented for this platform yet")
+    }
+}

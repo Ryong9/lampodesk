@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/proto", "crates/core", "crates/signal", "crates/host", "crates/viewer", "crates/vt"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+lampodesk-proto = { path = "crates/proto" }
+lampodesk-core = { path = "crates/core" }
+lampodesk-vt = { path = "crates/vt" }
+
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+env_logger = "0.11"
+futures-util = "0.3"
+hmac = "0.12"
+log = "0.4"
+prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+spake2 = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+toml = "0.9"
+rtc = "0.21"
+webrtc = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+[profile.dev]
+opt-level = 1

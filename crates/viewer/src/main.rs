@@ -1,0 +1,321 @@
+//! lampodesk-viewer: shows and controls a remote lampodesk host.
+
+mod app;
+mod decode;
+mod input;
+mod pipeline;
+mod render;
+mod rtp;
+mod session;
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+use pipeline::{AccessUnit, Shared};
+
+#[derive(Parser)]
+#[command(name = "lampodesk-viewer", version, about = "lampodesk remote desktop viewer")]
+struct Cli {
+    /// Configuration file. Defaults to the per-user config directory.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Use the portable software decoder instead of the platform's.
+    #[arg(long, global = true)]
+    software_decoder: bool,
+    /// Save the Nth displayed picture as a PNG, e.g. `--snapshot shot.png:30`.
+    #[arg(long, global = true, value_parser = parse_snapshot)]
+    snapshot: Option<(PathBuf, u64)>,
+    /// Close after displaying this many pictures.
+    #[arg(long, global = true)]
+    exit_after: Option<u64>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Connect to a host by its ID.
+    Connect {
+        /// The host's ID, e.g. 123-456-789.
+        id: String,
+        /// The host's access password. Falls back to the LAMPODESK_PASSWORD environment variable,
+        /// then to a prompt.
+        #[arg(long)]
+        password: Option<String>,
+        /// Test hook: send this file to the host once the picture is up.
+        #[arg(long, hide = true)]
+        test_send_file: Option<PathBuf>,
+        /// Test hook: move the remote pointer to X,Y (each 0..1) once the picture is up.
+        #[arg(long, hide = true, value_parser = parse_point)]
+        test_pointer: Option<(f32, f32)>,
+        /// Watch only: do not send mouse or keyboard input.
+        #[arg(long)]
+        view_only: bool,
+    },
+    /// Play a raw .h264 file in a loop. Exercises the decoder and renderer without a network.
+    Play {
+        file: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+    },
+    /// Decode a raw .h264 file as fast as possible, without a window, and report timings.
+    Bench { file: PathBuf },
+}
+
+fn parse_point(value: &str) -> Result<(f32, f32), String> {
+    let (x, y) = value.split_once(',').ok_or("expected X,Y")?;
+    let parse = |v: &str| v.trim().parse::<f32>().map_err(|e| e.to_string());
+    Ok((parse(x)?, parse(y)?))
+}
+
+fn parse_snapshot(value: &str) -> Result<(PathBuf, u64), String> {
+    match value.rsplit_once(':') {
+        Some((path, n)) if !path.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => {
+            Ok((PathBuf::from(path), n.parse().map_err(|e| format!("{e}"))?))
+        }
+        _ => Ok((PathBuf::from(value), 30)),
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    lampodesk_core::logging::init(None);
+    match cli.command {
+        Command::Connect { id, password, view_only, test_pointer, test_send_file } => {
+            let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
+            connect(config_path, id, password, view_only, test_pointer, test_send_file, cli.software_decoder, cli.snapshot, cli.exit_after)
+        }
+        Command::Play { file, fps } => play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after),
+        Command::Bench { file } => bench(file, cli.software_decoder),
+    }
+}
+
+fn read_password(given: Option<String>) -> Result<String> {
+    if let Some(password) = given.or_else(|| std::env::var("LAMPODESK_PASSWORD").ok()) {
+        return Ok(password);
+    }
+    eprint!("Password: ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("reading the password")?;
+    let password = line.trim().to_string();
+    anyhow::ensure!(!password.is_empty(), "a password is required");
+    Ok(password)
+}
+
+fn connect(
+    config_path: PathBuf,
+    id: String,
+    password: Option<String>,
+    view_only: bool,
+    test_pointer: Option<(f32, f32)>,
+    test_send_file: Option<PathBuf>,
+    force_software: bool,
+    snapshot: Option<(PathBuf, u64)>,
+    exit_after: Option<u64>,
+) -> Result<()> {
+    let config = lampodesk_core::config::Config::load(&config_path)?;
+    let device_id = lampodesk_core::config::normalize_device_id(&id);
+    anyhow::ensure!(!device_id.is_empty(), "the host ID is empty");
+    let password = read_password(password)?;
+
+    let shared = Shared::new();
+    let event_loop = app::event_loop()?;
+    let (units_tx, units_rx) = mpsc::channel::<AccessUnit>();
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<app::Outgoing>();
+
+    let waker = app::frame_waker(event_loop.create_proxy());
+    let decoder_shared = shared.clone();
+    let decoder_quit = event_loop.create_proxy();
+    std::thread::Builder::new().name("decode".into()).spawn(move || {
+        if let Err(e) = pipeline::run_decoder(units_rx, decoder_shared, force_software, waker) {
+            let _ = decoder_quit.send_event(app::UiEvent::Quit(format!("decoder failed: {e:#}")));
+        }
+    })?;
+
+    let session_shared = shared.clone();
+    let ui = event_loop.create_proxy();
+    let network = std::thread::Builder::new().name("network".into()).spawn(move || -> Result<String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let quit = ui.clone();
+        let params = session::Params { config, device_id, password, view_only };
+        let result = runtime.block_on(session::run(params, session_shared, ui, units_tx, input_rx));
+        // Whatever the reason, the session is over: close the window.
+        let _ = quit.send_event(app::UiEvent::Quit(String::new()));
+        result
+    })?;
+
+    let options = app::Options {
+        title: lampodesk_core::config::format_device_id(&lampodesk_core::config::normalize_device_id(&id)),
+        input: Some(input_tx),
+        view_only,
+        test_pointer,
+        test_send_file,
+        snapshot,
+        exit_after,
+    };
+    let ui_exit = app::run(event_loop, options, shared)?;
+
+    // Closing the window drops the input channel, which ends the session.
+    let session_result = network.join().map_err(|_| anyhow::anyhow!("the network thread panicked"))?;
+    if let Some(reason) = ui_exit.filter(|r| !r.is_empty()) {
+        anyhow::bail!(reason);
+    }
+    let reason = session_result?;
+    log::info!("session ended: {reason}");
+    Ok(())
+}
+
+fn bench(file: PathBuf, force_software: bool) -> Result<()> {
+    let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+    let units = split_access_units(&data);
+    let mut decoder = decode::create_decoder(force_software)?;
+    let mut out = Vec::new();
+    let (mut frames, mut size) = (0u64, (0, 0));
+    let mut times_us: Vec<u64> = Vec::with_capacity(units.len());
+    let started = Instant::now();
+    for (index, unit) in units.iter().enumerate() {
+        let t = Instant::now();
+        decoder.decode(unit, index as u64 + 1, &mut out)?;
+        times_us.push(t.elapsed().as_micros() as u64);
+        for frame in out.drain(..) {
+            frames += 1;
+            size = (frame.width, frame.height);
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    times_us.sort_unstable();
+    let pct = |p: f64| times_us.get(((times_us.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0) as f64 / 1000.0;
+    println!(
+        "{}: {} access units → {frames} pictures of {}x{} in {elapsed:.2}s ({:.0} fps)",
+        decoder.name(),
+        units.len(),
+        size.0,
+        size.1,
+        frames as f64 / elapsed
+    );
+    println!("decode time per access unit: median {:.2} ms, p95 {:.2} ms, max {:.2} ms", pct(0.5), pct(0.95), pct(1.0));
+    Ok(())
+}
+
+/// Splits an Annex B stream into access units at access unit delimiters, falling back to "every
+/// slice starts a picture" for streams without them.
+fn split_access_units(data: &[u8]) -> Vec<Vec<u8>> {
+    use lampodesk_core::h264::{nal_units, NAL_AUD, NAL_IDR, NAL_SLICE};
+    let has_aud = nal_units(data).any(|n| n.kind() == NAL_AUD);
+    let mut starts = Vec::new();
+    let mut unit_has_slice = false;
+    let mut unit_start = 0usize;
+    for nal in nal_units(data) {
+        let kind = nal.kind();
+        let boundary = if has_aud { kind == NAL_AUD } else { unit_has_slice };
+        if boundary && nal.start > unit_start {
+            starts.push(unit_start);
+            unit_start = nal.start;
+            unit_has_slice = false;
+        }
+        if kind == NAL_SLICE || kind == NAL_IDR {
+            unit_has_slice = true;
+        }
+    }
+    starts.push(unit_start);
+    starts.push(data.len());
+    starts.windows(2).filter(|w| w[1] > w[0]).map(|w| data[w[0]..w[1]].to_vec()).collect()
+}
+
+fn play(
+    file: PathBuf,
+    fps: u32,
+    force_software: bool,
+    snapshot: Option<(PathBuf, u64)>,
+    exit_after: Option<u64>,
+) -> Result<()> {
+    let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+    let units = split_access_units(&data);
+    anyhow::ensure!(!units.is_empty(), "{} contains no H.264 access units", file.display());
+    log::info!("{}: {} access units", file.display(), units.len());
+
+    let shared = Shared::new();
+    let event_loop = app::event_loop()?;
+    let (tx, rx) = mpsc::channel::<AccessUnit>();
+
+    let waker = app::frame_waker(event_loop.create_proxy());
+    let decoder_shared = shared.clone();
+    let quit = event_loop.create_proxy();
+    std::thread::Builder::new().name("decode".into()).spawn(move || {
+        if let Err(e) = pipeline::run_decoder(rx, decoder_shared, force_software, waker) {
+            let _ = quit.send_event(app::UiEvent::Quit(format!("decoder failed: {e:#}")));
+        }
+    })?;
+
+    std::thread::Builder::new().name("file-source".into()).spawn(move || {
+        let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+        let mut next = Instant::now();
+        // The file is a single GOP starting with a keyframe, so looping it is a valid stream.
+        for unit in units.iter().cycle() {
+            if tx.send(AccessUnit { data: unit.clone(), received: Instant::now() }).is_err() {
+                break;
+            }
+            next += interval;
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    })?;
+
+    let options = app::Options {
+        title: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        input: None,
+        view_only: true,
+        test_pointer: None,
+        test_send_file: None,
+        snapshot,
+        exit_after,
+    };
+    if let Some(reason) = app::run(event_loop, options, shared)? {
+        anyhow::bail!(reason);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_units_split_at_delimiters() {
+        let mut stream = Vec::new();
+        for slice in [0x65u8, 0x41, 0x41] {
+            stream.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
+            stream.extend_from_slice(&[0, 0, 0, 1, slice, 0xaa, 0xbb]);
+        }
+        let units = split_access_units(&stream);
+        assert_eq!(units.len(), 3);
+        assert!(units.iter().all(|u| u.len() == 13));
+        assert_eq!(units.concat(), stream);
+    }
+
+    #[test]
+    fn access_units_split_without_delimiters() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 1, 2]); // SPS
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x68, 3]); // PPS
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 4, 5]); // IDR
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 6]); // P
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 7]); // P
+        let units = split_access_units(&stream);
+        assert_eq!(units.len(), 3);
+        assert_eq!(units.concat(), stream);
+        assert!(split_access_units(&[]).is_empty());
+    }
+
+    #[test]
+    fn snapshot_argument_forms() {
+        assert_eq!(parse_snapshot("a.png:5").unwrap(), (PathBuf::from("a.png"), 5));
+        assert_eq!(parse_snapshot("a.png").unwrap(), (PathBuf::from("a.png"), 30));
+        // A Windows drive letter is not a frame number.
+        assert_eq!(parse_snapshot("C:\\x\\a.png").unwrap(), (PathBuf::from("C:\\x\\a.png"), 30));
+        assert_eq!(parse_snapshot("C:\\x\\a.png:7").unwrap(), (PathBuf::from("C:\\x\\a.png"), 7));
+    }
+}

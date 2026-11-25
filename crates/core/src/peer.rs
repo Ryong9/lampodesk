@@ -1,0 +1,160 @@
+//! Peer connection construction shared by both ends.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use lampodesk_proto::Envelope;
+use rtc::interceptor::{BandwidthEstimator, Gcc, PacketReport, Registry};
+use rtc::peer_connection::configuration::interceptor_registry::{
+    configure_congestion_control, register_default_interceptors, CongestionFeedback,
+};
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264};
+use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+use rtc::peer_connection::transport::RTCIceServer;
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use webrtc::data_channel::DataChannel;
+use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
+use webrtc::runtime::Runtime;
+
+use crate::config::IceServer;
+
+pub const VIDEO_CLOCK_RATE: u32 = 90_000;
+pub const VIDEO_PAYLOAD_TYPE: u8 = 102;
+const DATA_CHANNEL_BUFFER: usize = 4 * 1024 * 1024;
+
+/// The one video codec both ends register: H.264 High, non-interleaved packetisation.
+pub fn video_codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: VIDEO_CLOCK_RATE,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640033".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: VIDEO_PAYLOAD_TYPE,
+        ..Default::default()
+    }
+}
+
+/// The process-wide async runtime handle handed to every peer connection.
+pub fn runtime() -> Arc<dyn Runtime> {
+    static RUNTIME: OnceLock<Arc<dyn Runtime>> = OnceLock::new();
+    Arc::clone(
+        RUNTIME.get_or_init(|| webrtc::runtime::default_runtime().expect("webrtc is built with runtime-tokio")),
+    )
+}
+
+/// Bitrate bounds for the congestion controller, in bits per second.
+#[derive(Debug, Clone, Copy)]
+pub struct Bitrates {
+    pub start: u64,
+    pub min: u64,
+    pub max: u64,
+}
+
+impl Default for Bitrates {
+    fn default() -> Self {
+        Self { start: 6_000_000, min: 500_000, max: 30_000_000 }
+    }
+}
+
+/// Wraps the congestion controller so the encoder thread can read its current target without
+/// touching the peer connection.
+struct PublishingEstimator {
+    inner: Gcc,
+    target: Arc<AtomicU64>,
+}
+
+impl PublishingEstimator {
+    fn publish(&self) {
+        self.target.store(self.inner.target_bitrate().max(0.0) as u64, Ordering::Relaxed);
+    }
+}
+
+impl BandwidthEstimator for PublishingEstimator {
+    fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
+        self.inner.on_reports(now, reports);
+        self.publish();
+    }
+
+    fn target_bitrate(&self) -> f64 {
+        self.inner.target_bitrate()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        self.inner.handle_timeout(now);
+        self.publish();
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.inner.poll_timeout()
+    }
+}
+
+pub struct Peer {
+    pub pc: Arc<dyn PeerConnection>,
+    /// The congestion controller's current estimate in bits per second. Only meaningful on the
+    /// sending side.
+    pub target_bitrate: Arc<AtomicU64>,
+}
+
+/// Builds a peer connection with H.264 video, NACK/RTCP reports and send-side congestion
+/// control (transport-wide feedback + Google Congestion Control). Both ends must register the
+/// same extensions for the feedback loop to work, so both use this function.
+pub async fn build_peer(
+    ice_servers: &[IceServer],
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+) -> Result<Peer> {
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_codec(video_codec(), RtpCodecKind::Video).context("registering H.264")?;
+
+    let target_bitrate = Arc::new(AtomicU64::new(bitrates.start));
+    let estimator = PublishingEstimator {
+        inner: Gcc::new(bitrates.start as f64, bitrates.min as f64, bitrates.max as f64),
+        target: target_bitrate.clone(),
+    };
+    let registry =
+        configure_congestion_control(Registry::new(), estimator, CongestionFeedback::Twcc, &mut media_engine)
+            .context("configuring congestion control")?;
+    let registry =
+        register_default_interceptors(registry, &mut media_engine).context("registering interceptors")?;
+
+    let config = RTCConfigurationBuilder::new()
+        .with_ice_servers(
+            ice_servers
+                .iter()
+                .map(|s| RTCIceServer {
+                    urls: s.urls.clone(),
+                    username: s.username.clone(),
+                    credential: s.credential.clone(),
+                })
+                .collect(),
+        )
+        .build();
+
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(config)
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .with_runtime(runtime())
+        // A wildcard binds one socket per usable interface, which is what yields host candidates.
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        // Bounds what a data channel may queue, so a file transfer is paced by the network
+        // instead of being read into memory as fast as the disk allows.
+        .with_data_channel_send_buffer_limit(DATA_CHANNEL_BUFFER)
+        .build()
+        .await
+        .context("building peer connection")?;
+
+    Ok(Peer { pc: Arc::new(pc), target_bitrate })
+}
+
+/// Sends one protocol message on a data channel.
+pub async fn send(dc: &Arc<dyn DataChannel>, msg: impl Into<Envelope>) -> Result<()> {
+    dc.send(msg.into().encode_bytes()).await.map_err(|e| anyhow::anyhow!("data channel send: {e}"))
+}
