@@ -1,7 +1,7 @@
 //! The transport: something only this user on this machine can reach.
 //!
 //! A TCP port is deliberately not used. Other accounts on the machine, and scripts in web pages,
-//! can connect to a port; they cannot open another user's socket.
+//! can connect to a port; they cannot open another user's socket or pipe.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use crate::{Client, Handler};
 
 /// Where the agent listens unless told otherwise.
 ///
-/// On Unix this is a socket file. On Windows it is the place a named pipe's name will be derived
-/// from; that transport is not written yet.
+/// On Unix this is a socket file. On Windows nothing is created at this path: it is only the
+/// name the agent's named pipe is derived from (see `pipe_name` in the Windows half below).
 pub fn default_endpoint() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("lampodesk").join("agent.sock")
 }
@@ -84,18 +84,294 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::time::Duration;
+
+    use anyhow::{anyhow, bail, Context};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+        SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, RevertToSelf, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
+
+    use super::*;
+
+    /// How long a client waits for a free pipe instance. The agent opens the next instance as
+    /// soon as one is taken, so "busy" only lasts for the moment in between.
+    const BUSY_RETRIES: u32 = 100;
+    const BUSY_DELAY: Duration = Duration::from_millis(20);
+
+    /// The name of the pipe behind `endpoint`:
+    ///
+    /// ```text
+    /// \\.\pipe\lampodesk-agent-<user SID>-<16 hex digits>
+    /// ```
+    ///
+    /// * The SID is that of the user running this process, so two users on one machine never
+    ///   meet on the same pipe, even when both use the default endpoint.
+    /// * The hex digits are the FNV-1a 64-bit hash of the endpoint path, made absolute, with `/`
+    ///   turned into `\` and ASCII letters lower-cased. They tell apart agents started with
+    ///   different `--endpoint` values (tests, mostly). The hash is spelled out here rather than
+    ///   taken from the standard library because the agent and its controller may be built with
+    ///   different compilers and must still agree on the name.
+    ///
+    /// The path is compared as text and nothing is created there, so both ends must spell it the
+    /// same way: a short (8.3) and a long form of one directory give two different pipes.
+    pub(super) fn pipe_name(endpoint: &Path) -> Result<String> {
+        let absolute = std::path::absolute(endpoint).with_context(|| format!("resolving {}", endpoint.display()))?;
+        let text = absolute.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Ok(format!(r"\\.\pipe\lampodesk-agent-{}-{hash:016x}", current_user_sid()?))
+    }
+
+    /// Frees memory Windows allocated with `LocalAlloc` when dropped.
+    struct Local(*mut c_void);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0)));
+                }
+            }
+        }
+    }
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn sid_to_string(sid: PSID) -> Result<String> {
+        let mut text = PWSTR::null();
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.context("ConvertSidToStringSidW")?;
+        let _free = Local(text.0.cast());
+        unsafe { text.to_string() }.context("the SID is not valid UTF-16")
+    }
+
+    /// The SID of the user a token belongs to.
+    fn token_user_sid(token: HANDLE) -> Result<String> {
+        let mut needed = 0u32;
+        unsafe {
+            // The first call only reports the size.
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        }
+        if needed == 0 {
+            bail!("GetTokenInformation did not report a size");
+        }
+        // u64 storage keeps the buffer aligned for TOKEN_USER.
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        unsafe { GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr().cast()), needed, &mut needed) }
+            .context("GetTokenInformation")?;
+        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+        sid_to_string(user.User.Sid)
+    }
+
+    fn current_user_sid() -> Result<String> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.context("OpenProcessToken")?;
+        let token = Handle(token);
+        token_user_sid(token.0)
+    }
+
+    /// The security descriptor of the agent's pipe: owned by this user, and nobody else may open
+    /// it. `P` stops any access-control entry from being inherited on top of that.
+    struct Security(Local);
+
+    // The descriptor is immutable once built.
+    unsafe impl Send for Security {}
+    unsafe impl Sync for Security {}
+
+    impl Security {
+        fn for_user(sid: &str) -> Result<Self> {
+            let sddl = HSTRING::from(format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})"));
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut descriptor, None)
+            }
+            .context("building the pipe's security descriptor")?;
+            Ok(Self(Local(descriptor.0)))
+        }
+
+        fn create(&self, name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
+            let mut attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0 .0,
+                bInheritHandle: false.into(),
+            };
+            let mut options = ServerOptions::new();
+            // `first` makes the call fail if the name is already taken, by a running agent or by
+            // anyone else. Remote clients are refused by the pipe itself.
+            options.first_pipe_instance(first).reject_remote_clients(true);
+            unsafe { options.create_with_security_attributes_raw(name, (&mut attributes as *mut SECURITY_ATTRIBUTES).cast()) }
+        }
+    }
+
+    /// Who is on the other end of a connected pipe instance.
+    ///
+    /// The pipe's access control already admits this user only; like the peer-credential check
+    /// on Unix, this covers a pipe that was somehow made reachable to someone else.
+    fn client_user_sid(pipe: &NamedPipeServer) -> Result<String> {
+        let handle = HANDLE(pipe.as_raw_handle());
+        unsafe { ImpersonateNamedPipeClient(handle) }.context("ImpersonateNamedPipeClient")?;
+        let sid = (|| {
+            let mut token = HANDLE::default();
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.context("OpenThreadToken")?;
+            let token = Handle(token);
+            token_user_sid(token.0)
+        })();
+        if unsafe { RevertToSelf() }.is_err() {
+            // This thread would keep acting as the client. Nothing sensible can run after that.
+            std::process::abort();
+        }
+        sid
+    }
+
+    /// Checks that the pipe a client just opened belongs to this user. Any local process can
+    /// create a pipe with the agent's name before the agent starts; only this user (or an
+    /// administrator) can create one that this user owns.
+    fn check_server_is_ours(pipe: &NamedPipeClient, me: &str) -> Result<()> {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let status = unsafe {
+            GetSecurityInfo(
+                HANDLE(pipe.as_raw_handle()),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        let _free = Local(descriptor.0);
+        if status != ERROR_SUCCESS {
+            bail!("reading the owner of the control pipe failed (error {})", status.0);
+        }
+        let owner = sid_to_string(owner)?;
+        if owner != me {
+            bail!("the control pipe belongs to {owner}, not to this user; refusing to talk to it");
+        }
+        Ok(())
+    }
+
+    /// Opens the agent's pipe as a client and makes sure it really is this user's agent.
+    pub(super) async fn open(endpoint: &Path) -> Result<NamedPipeClient> {
+        let name = pipe_name(endpoint)?;
+        let mut attempts = 0;
+        let pipe = loop {
+            match ClientOptions::new().open(&name) {
+                Ok(pipe) => break pipe,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && attempts < BUSY_RETRIES => {
+                    attempts += 1;
+                    tokio::time::sleep(BUSY_DELAY).await;
+                }
+                Err(e) => {
+                    return Err(anyhow!(e).context(format!("no agent is listening on {}", endpoint.display())));
+                }
+            }
+        };
+        check_server_is_ours(&pipe, &current_user_sid()?)?;
+        Ok(pipe)
+    }
+
+    pub(super) async fn serve(endpoint: &Path, handler: Arc<dyn Handler>) -> Result<()> {
+        let name = pipe_name(endpoint)?;
+        let me = current_user_sid()?;
+        let security = Security::for_user(&me)?;
+        let mut listening = match security.create(&name, true) {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                // The name is taken. By an agent of ours, if its pipe passes the owner check.
+                if open(endpoint).await.is_ok() {
+                    bail!("an agent is already running on {}", endpoint.display());
+                }
+                return Err(anyhow!(e).context(format!("creating the control pipe for {}", endpoint.display())));
+            }
+        };
+        log::info!("control channel on {name} (for {})", endpoint.display());
+        loop {
+            listening.connect().await.context("accepting a control connection")?;
+            // Open the next instance before serving this one, so the name never disappears.
+            let next = security.create(&name, false).context("opening the next control pipe instance")?;
+            let connected = std::mem::replace(&mut listening, next);
+            match client_user_sid(&connected) {
+                Ok(peer) if peer == me => {}
+                Ok(peer) => {
+                    log::warn!("refused a control connection from {peer}");
+                    continue;
+                }
+                // Usually a client that hung up straight away, such as a second agent checking
+                // whether this one is alive.
+                Err(e) => {
+                    log::debug!("dropped a control connection whose peer could not be identified: {e:#}");
+                    continue;
+                }
+            }
+            tokio::spawn(crate::serve_connection(connected, handler.clone()));
+        }
+    }
+
+    pub(super) async fn connect(endpoint: &Path) -> Result<Client> {
+        Client::over(open(endpoint).await?).await
+    }
+
+    /// The pipe's access control as SDDL text, for the tests.
+    #[cfg(test)]
+    pub(super) fn describe_access(pipe: &NamedPipeClient) -> Result<(String, String)> {
+        use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+        use windows::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let status = unsafe {
+            GetSecurityInfo(HANDLE(pipe.as_raw_handle()), SE_KERNEL_OBJECT, info, None, None, None, None, Some(&mut descriptor))
+        };
+        let _free = Local(descriptor.0);
+        if status != ERROR_SUCCESS {
+            bail!("GetSecurityInfo failed (error {})", status.0);
+        }
+        let mut text = PWSTR::null();
+        unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, info, &mut text, None) }
+            .context("ConvertSecurityDescriptorToStringSecurityDescriptorW")?;
+        let _free_text = Local(text.0.cast());
+        Ok((unsafe { text.to_string() }?, current_user_sid()?))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use anyhow::bail;
 
     use super::*;
 
     pub(super) async fn serve(_endpoint: &Path, _handler: Arc<dyn Handler>) -> Result<()> {
-        bail!("the named-pipe control channel is not implemented yet")
+        bail!("the control channel is not implemented on this platform")
     }
 
     pub(super) async fn connect(_endpoint: &Path) -> Result<Client> {
-        bail!("the named-pipe control channel is not implemented yet")
+        bail!("the control channel is not implemented on this platform")
     }
 }
 
@@ -110,9 +386,8 @@ pub async fn connect(endpoint: &Path) -> Result<Client> {
     imp::connect(endpoint).await
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use serde_json::{json, Value};
@@ -149,20 +424,36 @@ mod tests {
         }
     }
 
+    fn echo() -> Arc<dyn Handler> {
+        Arc::new(Echo { events: broadcast::channel(16).0 })
+    }
+
     fn endpoint(tag: &str) -> PathBuf {
         // Socket paths are limited to about a hundred bytes; keep this one short.
         std::env::temp_dir().join(format!("ldk-{tag}-{}", std::process::id())).join("a.sock")
     }
 
-    async fn start(tag: &str) -> PathBuf {
-        let path = endpoint(tag);
+    /// Removes what a test left on disk. A pipe leaves nothing.
+    fn clean(path: &Path) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let handler: Arc<dyn Handler> = Arc::new(Echo { events: broadcast::channel(16).0 });
+    }
+
+    /// True once an agent can be reached on `path`.
+    async fn listening(path: &Path) -> bool {
+        #[cfg(unix)]
+        return path.exists();
+        #[cfg(windows)]
+        return imp::open(path).await.is_ok();
+    }
+
+    async fn start(tag: &str) -> (PathBuf, tokio::task::JoinHandle<Result<()>>) {
+        let path = endpoint(tag);
+        clean(&path);
         let serving = path.clone();
-        tokio::spawn(async move { serve(&serving, handler).await });
+        let agent = tokio::spawn(async move { serve(&serving, echo()).await });
         for _ in 0..200 {
-            if path.exists() {
-                return path;
+            if listening(&path).await {
+                return (path, agent);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -170,10 +461,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_replies_and_events_flow_over_the_socket() {
-        let path = start("flow").await;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    async fn requests_replies_and_events_flow_over_the_channel() {
+        let (path, _agent) = start("flow").await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
 
         let client = connect(&path).await.unwrap();
         assert_eq!(client.agent.agent_version, "test");
@@ -186,25 +481,59 @@ mod tests {
         assert_eq!(client.settings().await.unwrap_err().code, ControlError::NOT_IMPLEMENTED);
         assert!(client.status().await.is_err(), "an empty reply is not a status");
         client.set_sharing(false).await.unwrap();
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        clean(&path);
+    }
+
+    /// The Windows counterpart of the socket's file mode: the pipe is owned by this user and its
+    /// access list names this user and nobody else.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_pipe_admits_only_this_user() {
+        let (path, _agent) = start("acl").await;
+        let pipe = imp::open(&path).await.unwrap();
+        let (sddl, me) = imp::describe_access(&pipe).unwrap();
+        assert!(sddl.starts_with(&format!("O:{me}")), "{sddl}");
+        let dacl = sddl.split("D:").nth(1).expect("the descriptor has an access list");
+        assert!(dacl.starts_with('P'), "inheritance must be blocked: {sddl}");
+        assert_eq!(dacl.matches("(A;").count(), 1, "exactly one allow entry: {sddl}");
+        assert_eq!(dacl.matches("(D;").count(), 0, "{sddl}");
+        assert!(dacl.contains(&format!(";;;{me})")), "the entry must be for this user: {sddl}");
+
+        // Two endpoints never share a pipe, and the name is tied to this user.
+        let name = imp::pipe_name(&path).unwrap();
+        assert!(name.starts_with(&format!(r"\\.\pipe\lampodesk-agent-{me}-")), "{name}");
+        assert_ne!(name, imp::pipe_name(&endpoint("other")).unwrap());
+        assert_eq!(name, imp::pipe_name(Path::new(&path.to_string_lossy().to_uppercase().replace('\\', "/"))).unwrap());
     }
 
     #[tokio::test]
-    async fn a_second_agent_is_refused_and_a_stale_socket_is_replaced() {
-        let path = start("single").await;
-        let handler: Arc<dyn Handler> = Arc::new(Echo { events: broadcast::channel(16).0 });
-        let error = serve(&path, handler).await.unwrap_err();
+    async fn a_second_agent_is_refused_and_a_dead_one_is_replaced() {
+        let (path, agent) = start("single").await;
+        let error = serve(&path, echo()).await.unwrap_err();
         assert!(error.to_string().contains("already running"), "{error}");
 
-        // A socket file nobody listens on, as a crashed agent leaves behind.
-        let stale = endpoint("stale");
-        let _ = std::fs::remove_dir_all(stale.parent().unwrap());
-        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
-        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
-        assert!(stale.exists());
-        let handler: Arc<dyn Handler> = Arc::new(Echo { events: broadcast::channel(16).0 });
+        // What a dead agent leaves behind: on Unix a socket file nobody listens on, on Windows
+        // nothing at all, because a pipe goes away with the process that served it.
+        #[cfg(unix)]
+        let stale = {
+            let stale = endpoint("stale");
+            clean(&stale);
+            std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+            assert!(stale.exists());
+            stale
+        };
+        #[cfg(windows)]
+        let stale = {
+            agent.abort();
+            let _ = agent.await;
+            path.clone()
+        };
+        #[cfg(unix)]
+        let _ = &agent;
+
         let serving = stale.clone();
-        tokio::spawn(async move { serve(&serving, handler).await });
+        tokio::spawn(async move { serve(&serving, echo()).await });
         let mut connected = None;
         for _ in 0..200 {
             if let Ok(client) = connect(&stale).await {
@@ -213,23 +542,30 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(connected.is_some(), "the stale socket was not replaced");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let _ = std::fs::remove_dir_all(stale.parent().unwrap());
+        assert!(connected.is_some(), "the dead agent's endpoint was not taken over");
+        clean(&path);
+        clean(&stale);
     }
 
     /// Talks to the agent in raw lines, the way a broken or hostile local client would.
     async fn raw(path: &Path, lines: &[&str]) -> Vec<Value> {
+        #[cfg(unix)]
         let stream = tokio::net::UnixStream::connect(path).await.unwrap();
-        let (read, mut write) = stream.into_split();
+        #[cfg(windows)]
+        let stream = imp::open(path).await.unwrap();
+        let (read, mut write) = tokio::io::split(stream);
         for line in lines {
             write.write_all(line.as_bytes()).await.unwrap();
             write.write_all(b"\n").await.unwrap();
         }
+        // A socket can be closed for writing while it is still read; the agent then sees the end
+        // of the requests and hangs up. A pipe has no such half-close, so there the replies are
+        // collected until the agent has been quiet for a moment.
         write.shutdown().await.unwrap();
+        let quiet = if cfg!(unix) { Duration::from_secs(2) } else { Duration::from_millis(500) };
         let mut replies = Vec::new();
         let mut reader = BufReader::new(read).lines();
-        while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(2), reader.next_line()).await {
+        while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, reader.next_line()).await {
             replies.push(serde_json::from_str(&line).unwrap());
         }
         replies
@@ -237,7 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn protocol_violations_are_answered_not_obeyed() {
-        let path = start("raw").await;
+        let (path, _agent) = start("raw").await;
 
         // Nothing works before hello.
         let replies = raw(&path, &[r#"{"id":1,"req":"set_sharing","on":true}"#]).await;
@@ -265,6 +601,6 @@ mod tests {
         let replies = raw(&path, &[r#"{"id":1,"req":"hello","protocol":1}"#, &long, r#"{"id":6,"req":"status"}"#]).await;
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[1]["err"]["code"], ControlError::BAD_REQUEST);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        clean(&path);
     }
 }

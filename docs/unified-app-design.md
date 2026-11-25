@@ -106,7 +106,7 @@
 
 | 플랫폼 | 통로 | 접근 제한 |
 |---|---|---|
-| Windows (사용자 모드) | 네임드 파이프 `\\.\pipe\lampodesk-agent-<사용자 SID>` | 파이프 ACL로 같은 사용자만 허용 |
+| Windows (사용자 모드) | 네임드 파이프 `\\.\pipe\lampodesk-agent-<사용자 SID>-<endpoint 경로 해시>` | 파이프 ACL로 같은 사용자만 허용, 원격 클라이언트 거부 |
 | Windows (서비스 모드) | 네임드 파이프 `\\.\pipe\lampodesk-agent` | 로그인한 사용자와 관리자 허용. 요청마다 호출자 토큰 확인 |
 | macOS | 유닉스 소켓 `~/Library/Application Support/lampodesk/agent.sock` | 소켓과 상위 폴더 0700 |
 
@@ -294,7 +294,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 |---|---|---|
 | 제어 통로 규격과 클라이언트·서버 | 구현, 단위 테스트 통과 | `crates/control` |
 | 유닉스 소켓 통로 | 구현. 소켓 0600, 같은 사용자 확인, 에이전트 중복 실행 거부 | `crates/control/src/local.rs` |
-| 네임드 파이프 통로 | 미구현. Windows에서는 오류 반환 | `crates/control/src/local.rs` |
+| 네임드 파이프 통로 | 구현. 소유자와 ACL을 현재 사용자로 한정, 원격 클라이언트 거부, 접속자 확인, 에이전트 중복 실행 거부. 클라이언트는 파이프 소유자를 확인. 다른 사용자 계정에서의 접속 거부는 시험할 계정이 없어 확인하지 못함 | `crates/control/src/local.rs` |
 | 에이전트 상태 관리 | 구현, 가짜 백엔드로 테스트 | `crates/agent/src/agent.rs` |
 | 호스트 백엔드 연결 | 미구현. `HostBackend` 트레이트만 정의, 현재 빌드는 "공유 불가" 백엔드 사용 | `crates/agent/src/backend.rs` |
 | 요청 `status`, `set_sharing`, `get_settings`, `set_settings`, `set_password`, `disconnect_session` | 구현 | |

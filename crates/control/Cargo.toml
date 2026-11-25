@@ -10,9 +10,17 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 dirs.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-log.workspace = true
+# Only what the named pipe needs: its access control and the identity of whoever is on it.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
