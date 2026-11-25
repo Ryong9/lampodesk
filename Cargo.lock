@@ -1692,6 +1692,7 @@ dependencies = [
  "clap",
  "lampodesk-control",
  "lampodesk-core",
+ "lampodesk-host",
  "log",
  "rpassword",
  "serde",

@@ -567,9 +567,9 @@ mod tests {
         cleanup(&path);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
-    async fn a_controller_drives_the_agent_over_the_socket() {
+    async fn a_controller_drives_the_agent_over_the_control_channel() {
         let path = seeded("socket", false);
         let endpoint = path.with_file_name("a.sock");
         let fake = Fake::default();

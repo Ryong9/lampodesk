@@ -231,6 +231,10 @@ mod imp {
     ///
     /// The pipe's access control already admits this user only; like the peer-credential check
     /// on Unix, this covers a pipe that was somehow made reachable to someone else.
+    ///
+    /// A client has to connect with at least identification-level impersonation for this to
+    /// work, which is what `open` below does. One that connects anonymously (the default in
+    /// some libraries) cannot be identified and is dropped.
     fn client_user_sid(pipe: &NamedPipeServer) -> Result<String> {
         let handle = HANDLE(pipe.as_raw_handle());
         unsafe { ImpersonateNamedPipeClient(handle) }.context("ImpersonateNamedPipeClient")?;

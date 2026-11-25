@@ -71,8 +71,21 @@ fn main() -> Result<()> {
     }
 }
 
+/// What shares the screen in this build: the Windows host, or nothing.
+fn host_backend() -> Box<dyn backend::HostBackend> {
+    #[cfg(windows)]
+    {
+        lampodesk_host::init_process();
+        Box::new(backend::WindowsHost::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(backend::Unsupported)
+    }
+}
+
 async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
-    let agent = agent::Agent::open(&config_path, Box::new(backend::Unsupported))?;
+    let agent = agent::Agent::open(&config_path, host_backend())?;
     let status = agent.status();
     log::info!("agent for {} ({})", format_device_id(&status.device_id), config_path.display());
     if !status.host_supported {

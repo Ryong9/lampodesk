@@ -21,6 +21,7 @@ lampodesk-proto = { path = "crates/proto" }
 lampodesk-core = { path = "crates/core" }
 lampodesk-vt = { path = "crates/vt" }
 lampodesk-control = { path = "crates/control" }
+lampodesk-host = { path = "crates/host" }
 
 anyhow = "1"
 async-trait = "0.1"

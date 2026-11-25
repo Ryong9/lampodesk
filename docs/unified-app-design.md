@@ -296,14 +296,23 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 유닉스 소켓 통로 | 구현. 소켓 0600, 같은 사용자 확인, 에이전트 중복 실행 거부 | `crates/control/src/local.rs` |
 | 네임드 파이프 통로 | 구현. 소유자와 ACL을 현재 사용자로 한정, 원격 클라이언트 거부, 접속자 확인, 에이전트 중복 실행 거부. 클라이언트는 파이프 소유자를 확인. 다른 사용자 계정에서의 접속 거부는 시험할 계정이 없어 확인하지 못함 | `crates/control/src/local.rs` |
 | 에이전트 상태 관리 | 구현, 가짜 백엔드로 테스트 | `crates/agent/src/agent.rs` |
-| 호스트 백엔드 연결 | 미구현. `HostBackend` 트레이트만 정의, 현재 빌드는 "공유 불가" 백엔드 사용 | `crates/agent/src/backend.rs` |
+| 호스트 라이브러리 | 구현. 세션·캡처·입력 코드를 라이브러리로 옮기고 `Host`(시작, 중지, 세션 끊기, 이벤트)로 묶음. `lampodesk-host` 실행 파일은 명령줄 해석만 담당. Windows에서만 빌드와 테스트 확인 | `crates/host/src/lib.rs` |
+| 호스트 백엔드 연결 | Windows에서 구현. `WindowsHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
 | 요청 `status`, `set_sharing`, `get_settings`, `set_settings`, `set_password`, `disconnect_session` | 구현 | |
 | 요청 `answer_consent`, `recent_log` | 규격만 정의. `not_implemented` 응답 | |
 | 설정 항목 | 시그널링 주소와 허용 항목 셋. ICE 서버와 수락 방식은 이후 추가 | |
 | 명령줄 | `lampodesk-agent ctl status·on·off·settings·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
 
-`lampodesk-host`가 에이전트에 명령을 전달하는 부분은 호스트 라이브러리 분리와 함께 진행한다. 그때까지는
-`lampodesk-agent ctl`로 에이전트를 조작한다.
+`lampodesk-host`가 에이전트에 명령을 전달하는 부분은 아직 없다. `lampodesk-host`는 지금도 에이전트와 무관하게
+직접 공유하므로, 에이전트는 `lampodesk-agent ctl`로 조작한다.
+
+제어 통로에 관해 컨트롤러가 알아야 할 점은 다음과 같다.
+
+- 공유를 끄면(`set_sharing` off, 설정·비밀번호 변경에 따른 재시작 포함) 진행 중이던 세션에 대한
+  `session_ended` 이벤트는 오지 않는다. `state` 이벤트가 `off`로 오면 세션 목록을 비운다.
+- Windows 네임드 파이프에는 신원 확인(identification) 수준 이상으로 접속해야 한다. 익명 수준으로 접속한
+  클라이언트는 누구인지 확인할 수 없어 에이전트가 연결을 끊는다. `crates/control`의 클라이언트는 이 조건을
+  만족한다.
 
 ## 작업 분담
 
