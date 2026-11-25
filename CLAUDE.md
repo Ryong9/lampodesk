@@ -3,14 +3,17 @@
 이 저장소에서 작업하는 모든 세션(macOS, Windows)에 적용한다.
 
 이 파일은 `git-workflow-rules` 브랜치에만 둔다. 개발 내용이 아니라 작업 방식이므로 `main`에 병합하지 않는다.
-읽을 때는 브랜치를 체크아웃하지 않고 아래 명령을 쓴다.
+`main`과 개발 브랜치의 `.gitignore`가 `CLAUDE.md`, `CLAUDE.local.md`, `.claude/`를 무시하므로, 이 파일들은 그쪽
+브랜치에서 커밋되지 않는다.
+
+작업 폴더에 사본을 꺼내 두면 세션이 시작할 때 자동으로 읽는다. 작업을 시작할 때마다 다시 꺼내 최신으로 맞춘다.
 
 ```
 git fetch origin
-git show origin/git-workflow-rules:CLAUDE.md
+git show origin/git-workflow-rules:CLAUDE.md > CLAUDE.md
 ```
 
-규칙을 고칠 때는 이 브랜치에 커밋을 더한다.
+규칙을 고칠 때는 이 브랜치에 커밋을 더한다. 꺼내 둔 사본을 고쳐도 반영되지 않는다.
 
 ## Git 브랜치
 
