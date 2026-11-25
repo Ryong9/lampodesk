@@ -4,7 +4,7 @@
 //! password over the encrypted channel; an unauthenticated peer can only exchange the handful of
 //! authentication messages.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,35 +42,153 @@ const FRAME_QUEUE: usize = 4;
 /// overhead and retransmissions.
 const ENCODER_SHARE: f64 = 0.9;
 
-/// Throttles password guessing across all sessions.
+/// Throttles password guessing.
+///
+/// Every attempt is charged as a failure the moment it starts and refunded only when the viewer
+/// proves the password. A viewer learns from `AuthChallenge` whether its guess was right, so
+/// counting only explicit wrong answers would let a guesser walk away uncounted after every try.
+///
+/// Two limits apply:
+///
+/// * Per source: a source with [`Self::MAX_FAILURES`] recent failures is refused. Counting per
+///   source keeps a stranger who knows the device ID from locking the owner out; their failures
+///   only block their own address.
+/// * Across all sources: once the recent failures of everyone together pass
+///   [`Self::FREE_FAILURES`], every further attempt is answered late. That bounds a guesser who
+///   has many addresses without ever refusing the owner.
 pub struct AuthGuard {
-    failures: Mutex<VecDeque<Instant>>,
+    failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+/// One started attempt, to be refunded with [`AuthGuard::succeeded`] if it authenticates.
+#[derive(Debug, Clone)]
+pub struct Attempt {
+    source: String,
+    at: Instant,
+    /// How long to wait before answering this attempt.
+    pub delay: Duration,
 }
 
 impl AuthGuard {
     const WINDOW: Duration = Duration::from_secs(300);
     const MAX_FAILURES: usize = 5;
+    /// Recent failures across all sources that cost nothing: a few people mistyping.
+    const FREE_FAILURES: usize = 10;
+    /// Added to the answer delay for each recent failure beyond [`Self::FREE_FAILURES`].
+    const DELAY_STEP: Duration = Duration::from_millis(500);
+    /// Kept well inside the authentication deadline so a correct password still gets through.
+    const MAX_DELAY: Duration = Duration::from_secs(8);
 
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { failures: Mutex::new(VecDeque::new()) })
+        Arc::new(Self { failures: Mutex::new(HashMap::new()) })
     }
 
-    /// False while too many recent attempts have failed.
-    pub fn allowed(&self) -> bool {
-        self.allowed_at(Instant::now())
+    /// Starts an attempt from `source`, or returns `None` while that source is locked out.
+    pub fn begin(&self, source: &str) -> Option<Attempt> {
+        self.begin_at(source, Instant::now())
     }
 
-    fn allowed_at(&self, now: Instant) -> bool {
+    fn begin_at(&self, source: &str, now: Instant) -> Option<Attempt> {
         let mut failures = self.failures.lock().unwrap();
-        while failures.front().is_some_and(|t| now.duration_since(*t) > Self::WINDOW) {
-            failures.pop_front();
+        // Forget expired failures everywhere, so the map only holds recently active sources.
+        failures.retain(|_, times| {
+            while times.front().is_some_and(|t| now.saturating_duration_since(*t) > Self::WINDOW) {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+        let total: usize = failures.values().map(VecDeque::len).sum();
+        let times = failures.entry(source.to_string()).or_default();
+        if times.len() >= Self::MAX_FAILURES {
+            return None;
         }
-        failures.len() < Self::MAX_FAILURES
+        times.push_back(now);
+        let excess = total.saturating_sub(Self::FREE_FAILURES) as u32;
+        let delay = Self::DELAY_STEP.saturating_mul(excess).min(Self::MAX_DELAY);
+        Some(Attempt { source: source.to_string(), at: now, delay })
     }
 
-    pub fn record_failure(&self) {
-        self.failures.lock().unwrap().push_back(Instant::now());
+    /// Refunds an attempt that authenticated.
+    pub fn succeeded(&self, attempt: &Attempt) {
+        let mut failures = self.failures.lock().unwrap();
+        if let Some(times) = failures.get_mut(&attempt.source) {
+            if let Some(i) = times.iter().position(|t| *t == attempt.at) {
+                times.remove(i);
+            }
+            if times.is_empty() {
+                failures.remove(&attempt.source);
+            }
+        }
     }
+}
+
+/// The bucket for viewers whose address could not be determined. It is shared on purpose: an
+/// address the viewer can make up must never buy a bucket of its own.
+const UNKNOWN_SOURCE: &str = "unknown";
+
+/// The key a viewer's failures are counted under: its IP address as the host's ICE agent sees it.
+/// A viewer behind a NAT or a TURN relay is counted under that NAT's or relay's address.
+async fn viewer_source(pc: &Arc<dyn webrtc::peer_connection::PeerConnection>) -> String {
+    let address = match pc.sctp().await {
+        Some(sctp) => match sctp.transport().ice_transport().get_selected_candidate_pair().await {
+            Ok(Some(pair)) => Some(pair.remote().address.clone()),
+            _ => None,
+        },
+        None => None,
+    };
+    match address.as_deref().map(source_key) {
+        Some(Some(key)) => key,
+        Some(None) => {
+            log::warn!("viewer address '{}' is not an IP address; counting it with other unknown sources", address.unwrap_or_default());
+            UNKNOWN_SOURCE.to_string()
+        }
+        None => {
+            log::warn!("the viewer's address is not available; counting it with other unknown sources");
+            UNKNOWN_SOURCE.to_string()
+        }
+    }
+}
+
+/// Reduces an address to the unit one party plausibly controls: a single IPv4 address, or an
+/// IPv6 /48 (the size commonly delegated to one site). Returns `None` for anything that is not
+/// an IP address — an mDNS candidate keeps the `.local` name its sender chose, and a name the
+/// sender chooses is not an identity.
+fn source_key(address: &str) -> Option<String> {
+    match address.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(v4) => Some(v4.to_string()),
+        std::net::IpAddr::V6(v6) => Some(match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+            }
+        }),
+    }
+}
+
+/// Handles `AuthHello`: charges the attempt, then prepares the challenge. Returns `None` while
+/// the source is locked out. The attempt is charged before anything can fail, so a malformed
+/// hello costs the sender a try as well.
+fn start_auth(
+    guard: &AuthGuard,
+    password: &str,
+    source: &str,
+    viewer_spake: &[u8],
+    transcript: Result<Transcript>,
+) -> Result<Option<(HostAuth, Attempt, proto::AuthChallenge)>> {
+    let Some(attempt) = guard.begin(source) else { return Ok(None) };
+    let (state, spake, confirm) = HostAuth::respond(password, viewer_spake, transcript?)?;
+    Ok(Some((state, attempt, proto::AuthChallenge { spake, confirm })))
+}
+
+/// Handles `AuthFinish`: true if the viewer proved the password, in which case the attempt is
+/// refunded. A wrong answer needs no bookkeeping; the attempt was charged when it began.
+fn finish_auth(guard: &AuthGuard, state: &HostAuth, attempt: &Attempt, viewer_confirm: &[u8]) -> bool {
+    let ok = state.verify_viewer(viewer_confirm);
+    if ok {
+        guard.succeeded(attempt);
+    }
+    ok
 }
 
 /// At most one viewer controls the machine. A newly authenticated viewer takes over from the
@@ -164,7 +282,7 @@ fn pump_channel(label: &'static str, dc: Arc<dyn DataChannel>, events: mpsc::Unb
 
 enum AuthState {
     AwaitHello,
-    AwaitFinish(HostAuth),
+    AwaitFinish(HostAuth, Attempt),
     Authenticated,
 }
 
@@ -362,20 +480,30 @@ pub async fn run(
                                     fail_auth(&control, "incompatible viewer version").await;
                                     bail!("viewer speaks protocol {} (this host: {})", hello.protocol, proto::PROTOCOL_VERSION);
                                 }
-                                if !shared.guard.allowed() {
+                                let source = viewer_source(&pc).await;
+                                log::debug!("[{session}] authentication attempt from {source}");
+                                let transcript = remote_sdp
+                                    .as_deref()
+                                    .ok_or_else(|| anyhow!("auth before the answer"))
+                                    .and_then(|answer| Transcript::from_sdp(&local.sdp, answer));
+                                let Some((state, attempt, challenge)) =
+                                    start_auth(&shared.guard, &config.host.password, &source, &hello.spake, transcript)?
+                                else {
                                     fail_auth(&control, "too many failed attempts; try again later").await;
-                                    bail!("authentication is locked out after repeated failures");
+                                    bail!("authentication from {source} is locked out after repeated failures");
+                                };
+                                if !attempt.delay.is_zero() {
+                                    log::warn!(
+                                        "[{session}] many recent failed attempts; answering {source} after {:.1}s",
+                                        attempt.delay.as_secs_f32()
+                                    );
+                                    tokio::time::sleep(attempt.delay).await;
                                 }
-                                let answer = remote_sdp.as_deref().ok_or_else(|| anyhow!("auth before the answer"))?;
-                                let transcript = Transcript::from_sdp(&local.sdp, answer)?;
-                                let (state, spake, confirm) =
-                                    HostAuth::respond(&config.host.password, &hello.spake, transcript)?;
-                                peer::send(&control, Body::AuthChallenge(proto::AuthChallenge { spake, confirm })).await?;
-                                auth = AuthState::AwaitFinish(state);
+                                peer::send(&control, Body::AuthChallenge(challenge)).await?;
+                                auth = AuthState::AwaitFinish(state, attempt);
                             }
-                            (AuthState::AwaitFinish(state), Body::AuthFinish(finish)) if label == channel::CONTROL => {
-                                if !state.verify_viewer(&finish.confirm) {
-                                    shared.guard.record_failure();
+                            (AuthState::AwaitFinish(state, attempt), Body::AuthFinish(finish)) if label == channel::CONTROL => {
+                                if !finish_auth(&shared.guard, state, attempt, &finish.confirm) {
                                     fail_auth(&control, "wrong password").await;
                                     bail!("viewer failed authentication");
                                 }
@@ -638,19 +766,190 @@ fn host_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lampodesk_core::auth::ViewerAuth;
 
     #[test]
     fn guard_locks_out_after_repeated_failures_and_recovers() {
         let guard = AuthGuard::new();
         let start = Instant::now();
-        for _ in 0..AuthGuard::MAX_FAILURES - 1 {
-            guard.record_failure();
+        for _ in 0..AuthGuard::MAX_FAILURES {
+            assert!(guard.begin_at("198.51.100.7", start).is_some());
         }
-        assert!(guard.allowed_at(start));
-        guard.record_failure();
-        assert!(!guard.allowed_at(start + Duration::from_secs(1)));
-        assert!(!guard.allowed_at(start + AuthGuard::WINDOW - Duration::from_secs(5)));
-        assert!(guard.allowed_at(start + AuthGuard::WINDOW + Duration::from_secs(5)));
+        assert!(guard.begin_at("198.51.100.7", start + Duration::from_secs(1)).is_none());
+        assert!(guard.begin_at("198.51.100.7", start + AuthGuard::WINDOW - Duration::from_secs(5)).is_none());
+        assert!(guard.begin_at("198.51.100.7", start + AuthGuard::WINDOW + Duration::from_secs(5)).is_some());
+    }
+
+    #[test]
+    fn abandoned_attempts_count_as_failures() {
+        // A guesser who disconnects after AuthChallenge never sends a wrong AuthFinish; starting
+        // the attempt is what counts.
+        let guard = AuthGuard::new();
+        let now = Instant::now();
+        for _ in 0..AuthGuard::MAX_FAILURES {
+            let _abandoned = guard.begin_at("198.51.100.7", now).unwrap();
+        }
+        assert!(guard.begin_at("198.51.100.7", now).is_none());
+    }
+
+    #[test]
+    fn successful_attempts_are_refunded() {
+        let guard = AuthGuard::new();
+        let now = Instant::now();
+        for _ in 0..AuthGuard::MAX_FAILURES * 3 {
+            let attempt = guard.begin_at("198.51.100.7", now).unwrap();
+            guard.succeeded(&attempt);
+        }
+        assert!(guard.failures.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_source_cannot_lock_out_another() {
+        let guard = AuthGuard::new();
+        let now = Instant::now();
+        while guard.begin_at("203.0.113.9", now).is_some() {}
+        assert!(guard.begin_at("198.51.100.7", now).is_some());
+    }
+
+    #[test]
+    fn sources_are_keyed_by_ip_and_ipv6_prefix() {
+        assert_eq!(source_key("198.51.100.7").as_deref(), Some("198.51.100.7"));
+        assert_eq!(source_key("::ffff:198.51.100.7").as_deref(), Some("198.51.100.7"));
+        // Hopping addresses, or /64s, inside one /48 does not buy fresh attempts.
+        assert_eq!(source_key("2001:db8:1:2::1"), source_key("[2001:db8:1:ffff:ffff:ffff:ffff:ffff]"));
+        assert_ne!(source_key("2001:db8:1:2::1"), source_key("2001:db8:2:2::1"));
+        assert_eq!(source_key("2001:db8:1:2::1").as_deref(), Some("2001:db8:1::/48"));
+    }
+
+    #[test]
+    fn names_the_viewer_chose_are_not_a_source() {
+        // An mDNS candidate keeps its `.local` name; a fresh name per attempt must not be a
+        // fresh bucket.
+        assert_eq!(source_key("0b9e1c4e-guess-17.local"), None);
+        assert_eq!(source_key("198.051.100.7"), None);
+        assert_eq!(source_key(""), None);
+    }
+
+    #[test]
+    fn many_failing_sources_slow_every_answer_but_refuse_nobody() {
+        let guard = AuthGuard::new();
+        let now = Instant::now();
+        // A handful of failures, wherever they come from, cost nothing.
+        for i in 0..=AuthGuard::FREE_FAILURES {
+            let attempt = guard.begin_at(&format!("203.0.113.{i}"), now).expect("a fresh source is never refused");
+            assert!(attempt.delay.is_zero(), "attempt {i} was delayed");
+        }
+        // Beyond that every attempt waits longer, up to the cap.
+        let next = guard.begin_at("198.51.100.1", now).unwrap();
+        assert_eq!(next.delay, AuthGuard::DELAY_STEP);
+        for i in 0..100 {
+            guard.begin_at(&format!("192.0.2.{i}"), now).unwrap();
+        }
+        let owner = guard.begin_at("198.51.100.7", now).expect("the owner's own address is not locked out");
+        assert_eq!(owner.delay, AuthGuard::MAX_DELAY);
+        // The owner's success is refunded as usual, and the slowdown ends with the window.
+        guard.succeeded(&owner);
+        let later = guard.begin_at("198.51.100.7", now + AuthGuard::WINDOW + Duration::from_secs(1)).unwrap();
+        assert!(later.delay.is_zero());
+    }
+
+    const SOURCE: &str = "198.51.100.7";
+
+    fn transcript() -> Transcript {
+        Transcript::from_sdp("a=fingerprint:sha-256 aa:bb\r\n", "a=fingerprint:sha-256 cc:dd\r\n").unwrap()
+    }
+
+    #[test]
+    fn a_correct_password_leaves_no_failure_behind() {
+        let guard = AuthGuard::new();
+        for _ in 0..AuthGuard::MAX_FAILURES * 2 {
+            let (viewer, hello) = ViewerAuth::start("hunter2");
+            let (state, attempt, challenge) =
+                start_auth(&guard, "hunter2", SOURCE, &hello, Ok(transcript())).unwrap().expect("not locked out");
+            let confirm = viewer.finish(&challenge.spake, &challenge.confirm, &transcript()).unwrap();
+            assert!(finish_auth(&guard, &state, &attempt, &confirm));
+        }
+        assert!(guard.failures.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wrong_and_abandoned_attempts_lock_the_source_out() {
+        let guard = AuthGuard::new();
+        // One wrong answer...
+        let (_viewer, hello) = ViewerAuth::start("guess");
+        let (state, attempt, _) = start_auth(&guard, "hunter2", SOURCE, &hello, Ok(transcript())).unwrap().unwrap();
+        assert!(!finish_auth(&guard, &state, &attempt, &[0u8; 32]));
+        // ...and the rest abandoned after the challenge, as a guesser (or the stock viewer on a
+        // wrong password) does.
+        for _ in 1..AuthGuard::MAX_FAILURES {
+            let (_viewer, hello) = ViewerAuth::start("guess");
+            assert!(start_auth(&guard, "hunter2", SOURCE, &hello, Ok(transcript())).unwrap().is_some());
+        }
+        // Now even the right password is refused from there, but not from elsewhere.
+        let (_viewer, hello) = ViewerAuth::start("hunter2");
+        assert!(start_auth(&guard, "hunter2", SOURCE, &hello, Ok(transcript())).unwrap().is_none());
+        assert!(start_auth(&guard, "hunter2", "203.0.113.9", &hello, Ok(transcript())).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_hello_that_cannot_be_answered_is_still_charged() {
+        let guard = AuthGuard::new();
+        assert!(start_auth(&guard, "hunter2", SOURCE, b"not a spake message", Ok(transcript())).is_err());
+        let (_viewer, hello) = ViewerAuth::start("hunter2");
+        assert!(start_auth(&guard, "hunter2", SOURCE, &hello, Err(anyhow!("auth before the answer"))).is_err());
+        assert_eq!(guard.failures.lock().unwrap()[SOURCE].len(), 2);
+    }
+
+    /// Connects two peers on this machine and checks that the host can read a real address for
+    /// the viewer, which is what the per-source limit stands on. It opens UDP sockets on a real
+    /// network interface, so it only runs on request:
+    /// `cargo test -p lampodesk-host -- --ignored viewer_source`.
+    #[tokio::test]
+    #[ignore = "opens UDP sockets on a real network interface"]
+    async fn viewer_source_reads_the_peer_address_from_a_live_connection() {
+        let (host_tx, mut host_events) = mpsc::unbounded_channel::<Event>();
+        let (viewer_tx, mut viewer_events) = mpsc::unbounded_channel::<Event>();
+        let Peer { pc: host, .. } =
+            peer::build_peer(&[], Arc::new(Handler { events: host_tx.clone() }), Bitrates::default()).await.unwrap();
+        let Peer { pc: viewer, .. } =
+            peer::build_peer(&[], Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
+        let control = host.create_data_channel(channel::CONTROL, None).await.unwrap();
+        pump_channel(channel::CONTROL, control, host_tx);
+
+        let offer = host.create_offer(None).await.unwrap();
+        host.set_local_description(offer).await.unwrap();
+        let offer = host.local_description().await.unwrap();
+        viewer.set_remote_description(RTCSessionDescription::offer(offer.sdp).unwrap()).await.unwrap();
+        let answer = viewer.create_answer(None).await.unwrap();
+        viewer.set_local_description(answer).await.unwrap();
+        let answer = viewer.local_description().await.unwrap();
+        host.set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();
+
+        let opened = async {
+            loop {
+                tokio::select! {
+                    Some(event) = host_events.recv() => match event {
+                        Event::LocalCandidate(init) => {
+                            let _ = viewer.add_ice_candidate(init).await;
+                        }
+                        Event::Opened(_) => break,
+                        _ => {}
+                    },
+                    Some(event) = viewer_events.recv() => {
+                        if let Event::LocalCandidate(init) = event {
+                            let _ = host.add_ice_candidate(init).await;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), opened).await.expect("the control channel opened");
+
+        let source = viewer_source(&host).await;
+        println!("viewer source: {source}");
+        assert_ne!(source, UNKNOWN_SOURCE);
+        let _ = host.close().await;
+        let _ = viewer.close().await;
     }
 
     #[tokio::test]
