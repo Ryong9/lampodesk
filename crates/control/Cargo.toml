@@ -1,0 +1,18 @@
+[package]
+name = "lampodesk-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The local control channel between the agent and its controller. Kept free of the WebRTC and TLS
+# stack so that a controller can depend on it alone.
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+log.workspace = true
