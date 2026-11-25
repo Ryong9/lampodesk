@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "lampodesk_host"
+path = "src/lib.rs"
+
 [[bin]]
 name = "lampodesk-host"
 path = "src/main.rs"
@@ -23,6 +27,10 @@ rtc.workspace = true
 webrtc.workspace = true
 keycode = "1"
 arboard = { version = "3", default-features = false }
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

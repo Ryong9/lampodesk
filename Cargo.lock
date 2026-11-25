@@ -1748,6 +1748,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "futures-util",
  "keycode",
  "lampodesk-core",
  "lampodesk-proto",
@@ -1756,6 +1757,7 @@ dependencies = [
  "rtc",
  "sha2",
  "tokio",
+ "tokio-tungstenite",
  "webrtc",
  "windows",
 ]

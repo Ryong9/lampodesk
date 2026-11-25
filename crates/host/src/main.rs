@@ -1,10 +1,5 @@
 //! lampodesk-host: shares this machine's screen with authenticated viewers.
 
-mod input;
-mod service;
-mod session;
-mod video;
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -14,8 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use lampodesk_core::config::{format_device_id, Config, MIN_PASSWORD_LEN};
-
-use video::{VideoControl, VideoEvent, VideoSettings};
+use lampodesk_host::video::{self, VideoControl, VideoEvent, VideoSettings};
+use lampodesk_host::{input, Host, HostOptions};
 
 #[derive(Parser)]
 #[command(name = "lampodesk-host", version, about = "lampodesk remote desktop host")]
@@ -75,7 +70,7 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     lampodesk_core::logging::init(cli.log_file.as_deref());
-    make_dpi_aware();
+    lampodesk_host::init_process();
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
 
     match cli.command.unwrap_or(Command::Run { display: 0 }) {
@@ -138,32 +133,18 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
             config.signal_url
         );
     }
-    let shared = Arc::new(session::Shared {
-        config,
-        guard: session::AuthGuard::new(),
-        active: session::ActiveSession::default(),
-        display,
-    });
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     runtime.block_on(async move {
+        // Everything worth knowing is already in the log; the events are for the agent.
+        let mut host = Host::start(config, HostOptions { display, ..Default::default() }, |_| {});
         tokio::select! {
-            result = service::run(shared) => result,
+            result = host.finished() => result,
             _ = tokio::signal::ctrl_c() => {
                 log::info!("stopping");
                 Ok(())
             }
         }
     })
-}
-
-/// Opts the process into per-monitor DPI awareness, so screen coordinates are physical pixels —
-/// the same units the captured image and the viewer's pointer positions use.
-fn make_dpi_aware() {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
 }
 
 fn test_input(x: f32, y: f32, display: usize) -> Result<()> {
