@@ -1684,6 +1684,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "lampodesk-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "lampodesk-control",
+ "lampodesk-core",
+ "lampodesk-host",
+ "log",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "lampodesk-control"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dirs",
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "lampodesk-core"
 version = "0.1.0"
 dependencies = [
@@ -1718,6 +1749,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "futures-util",
  "keycode",
  "lampodesk-core",
  "lampodesk-proto",
@@ -1726,6 +1758,7 @@ dependencies = [
  "rtc",
  "sha2",
  "tokio",
+ "tokio-tungstenite",
  "webrtc",
  "windows",
 ]

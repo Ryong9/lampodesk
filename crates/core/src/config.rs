@@ -35,6 +35,9 @@ pub struct HostConfig {
     pub token: String,
     /// Access password. Never leaves this machine: viewers prove knowledge of it with a PAKE.
     pub password: String,
+    /// Whether the agent should be sharing this machine. Kept here so that the choice survives a
+    /// restart. `lampodesk-host run` shares for as long as it runs and does not read this.
+    pub sharing: bool,
     pub fps: u32,
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
@@ -81,6 +84,7 @@ impl Default for HostConfig {
             device_id: String::new(),
             token: String::new(),
             password: String::new(),
+            sharing: true,
             fps: 60,
             min_bitrate_kbps: 500,
             max_bitrate_kbps: 30_000,

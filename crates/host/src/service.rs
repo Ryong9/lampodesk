@@ -12,21 +12,36 @@ use lampodesk_proto::SignalMsg;
 use tokio::sync::mpsc;
 
 use crate::session::{self, Shared};
+use crate::HostEvent;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Runs until the process is stopped. Network trouble is retried with backoff; only errors that
-/// retrying cannot fix (the server refusing this host's identity) end the loop.
-pub async fn run(shared: Arc<Shared>) -> Result<()> {
+/// Runs until the host is stopped. Network trouble is retried with backoff; only errors that
+/// retrying cannot fix (the server refusing this host's identity) end the loop with an error.
+pub(crate) async fn run(shared: Arc<Shared>) -> Result<()> {
+    let mut stopping = shared.stopping.clone();
     let mut backoff = Duration::from_secs(1);
     loop {
-        match serve(&shared).await {
+        // Dropping `serve` here closes this host's side of the signaling connection, which is
+        // what takes it off the server.
+        let served = tokio::select! {
+            served = serve(&shared) => served,
+            _ = session::stopped(&mut stopping) => return Ok(()),
+        };
+        match served {
             Ok(Disconnect::Lost) => backoff = Duration::from_secs(1),
-            Ok(Disconnect::Refused(reason)) => bail!("the signaling server refused this host: {reason}"),
+            Ok(Disconnect::Refused(reason)) => {
+                shared.events.send(HostEvent::Refused(reason.clone()));
+                bail!("the signaling server refused this host: {reason}");
+            }
             Err(e) => log::warn!("signaling: {e:#}"),
         }
+        shared.events.send(HostEvent::Reconnecting);
         log::info!("reconnecting to the signaling server in {}s", backoff.as_secs());
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = session::stopped(&mut stopping) => return Ok(()),
+        }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
@@ -54,6 +69,7 @@ async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
             SignalMsg::Registered => {
                 registered = true;
                 log::info!("online as {} via {}", format_device_id(&config.host.device_id), config.signal_url);
+                shared.events.send(HostEvent::Registered);
             }
             SignalMsg::Error { reason } if !registered => return Ok(Disconnect::Refused(reason)),
             SignalMsg::Error { reason } => log::debug!("signaling error: {reason}"),

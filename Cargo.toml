@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/core", "crates/signal", "crates/host", "crates/viewer", "crates/vt"]
+members = [
+    "crates/proto",
+    "crates/core",
+    "crates/signal",
+    "crates/host",
+    "crates/viewer",
+    "crates/vt",
+    "crates/control",
+    "crates/agent",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +20,8 @@ license = "MIT"
 lampodesk-proto = { path = "crates/proto" }
 lampodesk-core = { path = "crates/core" }
 lampodesk-vt = { path = "crates/vt" }
+lampodesk-control = { path = "crates/control" }
+lampodesk-host = { path = "crates/host" }
 
 anyhow = "1"
 async-trait = "0.1"

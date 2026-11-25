@@ -1,0 +1,346 @@
+//! Message definitions and their one-line JSON encoding.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Version of this control protocol. `hello` must name the same number.
+pub const PROTOCOL: u32 = 1;
+/// Longest line either end accepts.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    /// Sharing is switched off. The agent only waits for commands.
+    Off,
+    /// Reaching, or retrying, the signaling server.
+    Connecting,
+    /// Registered and ready for a viewer.
+    Waiting,
+    /// At least one authenticated viewer is connected.
+    InSession,
+    /// Sharing is on but cannot work; `detail` says why.
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Runs as the logged-in user.
+    User,
+    /// Runs as a system service; changing settings needs administrator rights.
+    Service,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloReply {
+    pub protocol: u32,
+    pub agent_version: String,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session: String,
+    /// The viewer's address as the host sees it; may be a NAT's or a relay's.
+    pub address: String,
+    /// Seconds since the Unix epoch.
+    pub started_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub device_id: String,
+    pub signal_url: String,
+    /// Whether sharing is switched on, which is what survives a restart. `state` says how far
+    /// that has got.
+    pub sharing: bool,
+    /// False where this build cannot share a screen at all.
+    pub host_supported: bool,
+    pub sessions: Vec<SessionInfo>,
+    pub agent_version: String,
+    pub mode: Mode,
+}
+
+/// The settings a controller may read. Secrets (the access password, the signaling token, TURN
+/// credentials) are never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub signal_url: String,
+    pub allow_input: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+}
+
+/// A change to some settings; absent fields stay as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_clipboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_file_transfer: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordReply {
+    /// The new password, only when the agent generated it. This is the one time it is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "req", rename_all = "snake_case")]
+pub enum Request {
+    /// Must come first on every connection.
+    Hello { protocol: u32 },
+    Status,
+    /// Start receiving events on this connection.
+    Subscribe,
+    SetSharing { on: bool },
+    DisconnectSession { session: String },
+    /// Answer to a `consent_request` event.
+    AnswerConsent { session: String, allow: bool },
+    GetSettings,
+    SetSettings { settings: SettingsPatch },
+    /// Replaces the access password: with the given one, or with a generated one when absent.
+    SetPassword {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    RecentLog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    State {
+        state: AgentState,
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    SessionStarted(SessionInfo),
+    SessionEnded {
+        session: String,
+        reason: String,
+    },
+    /// A viewer has proven the password and waits for the person at this machine.
+    ConsentRequest {
+        session: String,
+        address: String,
+        timeout_secs: u32,
+    },
+    AuthFailed {
+        address: String,
+        recent_failures: u32,
+    },
+}
+
+/// Why a request was not carried out. `code` is for programs, `message` for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlError {
+    pub code: String,
+    pub message: String,
+}
+
+impl ControlError {
+    /// The line is not a request this protocol can read at all.
+    pub const BAD_REQUEST: &'static str = "bad_request";
+    /// A request this agent version does not know.
+    pub const UNKNOWN_REQUEST: &'static str = "unknown_request";
+    /// The two ends speak different protocol versions.
+    pub const UNSUPPORTED_PROTOCOL: &'static str = "unsupported_protocol";
+    /// Known, but this agent does not do it yet.
+    pub const NOT_IMPLEMENTED: &'static str = "not_implemented";
+    /// This build cannot do it on this platform.
+    pub const UNSUPPORTED: &'static str = "unsupported";
+    /// The values given were refused.
+    pub const INVALID: &'static str = "invalid";
+    pub const INTERNAL: &'static str = "internal";
+    /// The connection to the agent went away before the reply.
+    pub const DISCONNECTED: &'static str = "disconnected";
+
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self { code: code.to_string(), message: message.into() }
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+pub fn encode_request(id: u64, request: &Request) -> String {
+    let mut value = serde_json::to_value(request).expect("requests serialise");
+    value.as_object_mut().expect("requests are objects").insert("id".into(), id.into());
+    value.to_string()
+}
+
+/// Reads one request line. The outer error means there is no usable `id` to answer under; the
+/// inner one that the request itself was not understood.
+pub fn decode_request(line: &str) -> Result<(u64, Result<Request, ControlError>), ControlError> {
+    let value: Value = serde_json::from_str(line)
+        .map_err(|e| ControlError::new(ControlError::BAD_REQUEST, format!("not JSON: {e}")))?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ControlError::new(ControlError::BAD_REQUEST, "missing numeric id"))?;
+    let name = value.get("req").and_then(Value::as_str).unwrap_or_default().to_string();
+    let request = serde_json::from_value::<Request>(value).map_err(|e| {
+        // serde reports an unknown variant and a known one with bad fields the same way; tell
+        // them apart so that a newer controller can see what an older agent lacks.
+        if e.to_string().contains("unknown variant") {
+            ControlError::new(ControlError::UNKNOWN_REQUEST, format!("unknown request '{name}'"))
+        } else {
+            ControlError::new(ControlError::BAD_REQUEST, format!("malformed '{name}' request: {e}"))
+        }
+    });
+    Ok((id, request))
+}
+
+pub fn encode_response(id: u64, result: &Result<Value, ControlError>) -> String {
+    match result {
+        Ok(value) => json!({ "id": id, "ok": value }).to_string(),
+        Err(error) => json!({ "id": id, "err": error }).to_string(),
+    }
+}
+
+pub fn encode_event(event: &Event) -> String {
+    serde_json::to_string(event).expect("events serialise")
+}
+
+/// What an agent can send.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerLine {
+    Response { id: u64, result: Result<Value, ControlError> },
+    Event(Event),
+    /// Something a newer agent sends that this controller does not know. Ignored.
+    Unknown,
+}
+
+pub fn decode_server_line(line: &str) -> ServerLine {
+    let Ok(value) = serde_json::from_str::<Value>(line) else { return ServerLine::Unknown };
+    if value.get("event").is_some() {
+        return serde_json::from_value(value).map(ServerLine::Event).unwrap_or(ServerLine::Unknown);
+    }
+    let Some(id) = value.get("id").and_then(Value::as_u64) else { return ServerLine::Unknown };
+    if let Some(ok) = value.get("ok") {
+        return ServerLine::Response { id, result: Ok(ok.clone()) };
+    }
+    match value.get("err").cloned().map(serde_json::from_value::<ControlError>) {
+        Some(Ok(error)) => ServerLine::Response { id, result: Err(error) },
+        _ => ServerLine::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_match_the_documented_lines() {
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_request(1, &Request::Hello { protocol: 1 })).unwrap(),
+            json!({ "id": 1, "req": "hello", "protocol": 1 })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_request(2, &Request::SetSharing { on: true })).unwrap(),
+            json!({ "id": 2, "req": "set_sharing", "on": true })
+        );
+        // A generated password is asked for by leaving the field out, not by sending null.
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_request(3, &Request::SetPassword { password: None })).unwrap(),
+            json!({ "id": 3, "req": "set_password" })
+        );
+    }
+
+    #[test]
+    fn every_request_survives_a_round_trip() {
+        let requests = [
+            Request::Hello { protocol: PROTOCOL },
+            Request::Status,
+            Request::Subscribe,
+            Request::SetSharing { on: false },
+            Request::DisconnectSession { session: "abc".into() },
+            Request::AnswerConsent { session: "abc".into(), allow: true },
+            Request::GetSettings,
+            Request::SetSettings { settings: SettingsPatch { allow_input: Some(false), ..Default::default() } },
+            Request::SetPassword { password: Some("correct horse".into()) },
+            Request::RecentLog,
+        ];
+        for (i, request) in requests.iter().enumerate() {
+            let (id, decoded) = decode_request(&encode_request(i as u64, request)).unwrap();
+            assert_eq!((id, decoded.unwrap()), (i as u64, request.clone()));
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored_and_unknown_requests_are_named() {
+        let (id, request) = decode_request(r#"{"id":7,"req":"status","added_in_v9":true}"#).unwrap();
+        assert_eq!((id, request.unwrap()), (7, Request::Status));
+
+        let (id, request) = decode_request(r#"{"id":8,"req":"teleport"}"#).unwrap();
+        let error = request.unwrap_err();
+        assert_eq!((id, error.code.as_str()), (8, ControlError::UNKNOWN_REQUEST));
+        assert!(error.message.contains("teleport"));
+
+        let (_, request) = decode_request(r#"{"id":9,"req":"set_sharing"}"#).unwrap();
+        assert_eq!(request.unwrap_err().code, ControlError::BAD_REQUEST);
+    }
+
+    #[test]
+    fn lines_without_a_usable_id_cannot_be_answered() {
+        assert_eq!(decode_request("not json").unwrap_err().code, ControlError::BAD_REQUEST);
+        assert_eq!(decode_request(r#"{"req":"status"}"#).unwrap_err().code, ControlError::BAD_REQUEST);
+        assert_eq!(decode_request(r#"{"id":"one","req":"status"}"#).unwrap_err().code, ControlError::BAD_REQUEST);
+    }
+
+    #[test]
+    fn responses_and_events_round_trip() {
+        let ok = Ok(json!({ "protocol": 1 }));
+        assert_eq!(decode_server_line(&encode_response(4, &ok)), ServerLine::Response { id: 4, result: ok });
+        let err = Err(ControlError::new(ControlError::INVALID, "too short"));
+        assert_eq!(decode_server_line(&encode_response(5, &err)), ServerLine::Response { id: 5, result: err });
+
+        let event = Event::State { state: AgentState::Waiting, device_id: "123456789".into(), detail: None };
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_event(&event)).unwrap(),
+            json!({ "event": "state", "state": "waiting", "device_id": "123456789" })
+        );
+        assert_eq!(decode_server_line(&encode_event(&event)), ServerLine::Event(event));
+
+        let started = Event::SessionStarted(SessionInfo { session: "s".into(), address: "203.0.113.24".into(), started_unix: 5 });
+        assert_eq!(decode_server_line(&encode_event(&started)), ServerLine::Event(started));
+    }
+
+    #[test]
+    fn a_newer_agents_lines_do_not_break_an_older_controller() {
+        assert_eq!(decode_server_line(r#"{"event":"hologram","x":1}"#), ServerLine::Unknown);
+        assert_eq!(decode_server_line("garbage"), ServerLine::Unknown);
+        assert_eq!(decode_server_line(r#"{"id":1}"#), ServerLine::Unknown);
+    }
+
+    #[test]
+    fn settings_never_carry_secrets() {
+        let text = serde_json::to_string(&Settings {
+            signal_url: "wss://signal.example.com".into(),
+            allow_input: true,
+            allow_clipboard: true,
+            allow_file_transfer: false,
+        })
+        .unwrap();
+        for secret in ["password", "token", "credential"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}

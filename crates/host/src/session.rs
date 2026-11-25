@@ -22,7 +22,7 @@ use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
@@ -32,6 +32,7 @@ use webrtc::peer_connection::{
 
 use crate::input::{self, Injector};
 use crate::video::{self, VideoControl, VideoEvent, VideoSettings};
+use crate::{Events, HostEvent};
 
 /// How long a peer may take to connect and authenticate before it is dropped.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -120,6 +121,15 @@ impl AuthGuard {
             }
         }
     }
+
+    /// How many attempts from `source` are counted against it right now.
+    pub fn recent_failures(&self, source: &str) -> u32 {
+        let now = Instant::now();
+        let failures = self.failures.lock().unwrap();
+        failures.get(source).map_or(0, |times| {
+            times.iter().filter(|t| now.saturating_duration_since(**t) <= Self::WINDOW).count() as u32
+        })
+    }
 }
 
 /// The bucket for viewers whose address could not be determined. It is shared on purpose: an
@@ -194,7 +204,7 @@ fn finish_auth(guard: &AuthGuard, state: &HostAuth, attempt: &Attempt, viewer_co
 /// At most one viewer controls the machine. A newly authenticated viewer takes over from the
 /// previous one, the way a second remote login would.
 #[derive(Default)]
-pub struct ActiveSession {
+pub(crate) struct ActiveSession {
     current: Mutex<Option<Arc<Notify>>>,
 }
 
@@ -215,11 +225,53 @@ impl ActiveSession {
     }
 }
 
-pub struct Shared {
+/// Every session that is still running, so that this machine's user can end one or all.
+#[derive(Default)]
+pub(crate) struct Sessions {
+    live: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+impl Sessions {
+    fn join(&self, session: &str) -> Arc<Notify> {
+        let mine = Arc::new(Notify::new());
+        self.live.lock().unwrap().insert(session.to_string(), mine.clone());
+        mine
+    }
+
+    fn leave(&self, session: &str) {
+        self.live.lock().unwrap().remove(session);
+    }
+
+    /// Asks one session to end, or all of them with `None`.
+    pub(crate) fn end(&self, session: Option<&str>) {
+        let live = self.live.lock().unwrap();
+        match session {
+            Some(id) => {
+                if let Some(one) = live.get(id) {
+                    one.notify_one();
+                }
+            }
+            None => live.values().for_each(|each| each.notify_one()),
+        }
+    }
+}
+
+/// Resolves once the host has been stopped (or dropped).
+pub(crate) async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    // The value this hands back borrows a lock; do not let it out into a `select!`.
+    let _ = stopping.wait_for(|stopped| *stopped).await;
+}
+
+pub(crate) struct Shared {
     pub config: Config,
     pub guard: Arc<AuthGuard>,
     pub active: ActiveSession,
     pub display: usize,
+    /// Where progress is reported. Closed when the host is stopped.
+    pub events: Events,
+    /// Becomes true when the host is stopped.
+    pub stopping: watch::Receiver<bool>,
+    pub sessions: Sessions,
 }
 
 enum Event {
@@ -333,7 +385,7 @@ impl SendStats {
     }
 }
 
-pub async fn run(
+pub(crate) async fn run(
     session: String,
     shared: Arc<Shared>,
     signal: mpsc::UnboundedSender<SignalMsg>,
@@ -413,6 +465,11 @@ pub async fn run(
     let deadline = tokio::time::sleep(AUTH_TIMEOUT);
     tokio::pin!(deadline);
     let idle = Arc::new(Notify::new());
+    let mut stopping = shared.stopping.clone();
+    let ended_here = shared.sessions.join(&session);
+    // The address an authentication attempt is charged to, until the viewer proves the password.
+    let mut charged: Option<String> = None;
+    let mut started = false;
 
     let outcome: Result<&'static str> = async {
         loop {
@@ -422,6 +479,8 @@ pub async fn run(
                     bail!("viewer did not authenticate in time");
                 }
                 _ = kicked.notified() => return Ok("another viewer took over"),
+                _ = stopped(&mut stopping) => return Ok("sharing was switched off"),
+                _ = ended_here.notified() => return Ok("disconnected from this machine"),
                 msg = from_viewer.recv(), if signaling_open => match msg {
                     // The rendezvous server is only needed to get connected. If it goes away
                     // afterwards the peer-to-peer session carries on; if it goes away before,
@@ -482,6 +541,7 @@ pub async fn run(
                                 }
                                 let source = viewer_source(&pc).await;
                                 log::debug!("[{session}] authentication attempt from {source}");
+                                charged = Some(source.clone());
                                 let transcript = remote_sdp
                                     .as_deref()
                                     .ok_or_else(|| anyhow!("auth before the answer"))
@@ -510,6 +570,11 @@ pub async fn run(
                                 auth = AuthState::Authenticated;
                                 takeover = Some(shared.active.take_over());
                                 log::info!("[{session}] viewer authenticated");
+                                started = true;
+                                shared.events.send(HostEvent::SessionStarted {
+                                    session: session.clone(),
+                                    address: charged.take().unwrap_or_else(|| UNKNOWN_SOURCE.to_string()),
+                                });
                                 peer::send(&control, Body::AuthOk(proto::AuthOk {
                                     host_name: host_name(),
                                     os: std::env::consts::OS.to_string(),
@@ -641,6 +706,19 @@ pub async fn run(
     }
     let _ = signal.send(SignalMsg::Bye { session: session.clone() });
     let _ = pc.close().await;
+
+    shared.sessions.leave(&session);
+    let reason = match &outcome {
+        Ok(reason) => reason.to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+    if started {
+        shared.events.send(HostEvent::SessionEnded { session: session.clone(), reason });
+    } else if let Some(address) = charged {
+        // The attempt was charged when it began and never refunded.
+        let recent_failures = shared.guard.recent_failures(&address);
+        shared.events.send(HostEvent::AuthFailed { address, recent_failures });
+    }
 
     match outcome {
         Ok(reason) => {
@@ -950,6 +1028,41 @@ mod tests {
         assert_ne!(source, UNKNOWN_SOURCE);
         let _ = host.close().await;
         let _ = viewer.close().await;
+    }
+
+    #[test]
+    fn recent_failures_follow_the_guard() {
+        let guard = AuthGuard::new();
+        assert_eq!(guard.recent_failures("198.51.100.7"), 0);
+        let first = guard.begin("198.51.100.7").unwrap();
+        let _second = guard.begin("198.51.100.7").unwrap();
+        assert_eq!(guard.recent_failures("198.51.100.7"), 2);
+        assert_eq!(guard.recent_failures("203.0.113.9"), 0, "another address has its own count");
+        guard.succeeded(&first);
+        assert_eq!(guard.recent_failures("198.51.100.7"), 1);
+    }
+
+    #[tokio::test]
+    async fn sessions_can_be_ended_one_at_a_time_or_all_at_once() {
+        let sessions = Sessions::default();
+        let (a, b) = (sessions.join("a"), sessions.join("b"));
+        async fn ended(session: &Notify) -> bool {
+            tokio::time::timeout(Duration::from_millis(100), session.notified()).await.is_ok()
+        }
+
+        sessions.end(Some("a"));
+        assert!(ended(&a).await);
+        assert!(!ended(&b).await, "ending one session leaves the other alone");
+        sessions.end(Some("no such session"));
+
+        sessions.end(None);
+        assert!(ended(&a).await && ended(&b).await);
+
+        // A session that is over is no longer asked.
+        sessions.leave("a");
+        sessions.end(None);
+        assert!(!ended(&a).await);
+        assert!(ended(&b).await);
     }
 
     #[tokio::test]
