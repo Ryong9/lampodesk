@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lampodesk_proto::Envelope;
@@ -11,6 +11,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     configure_congestion_control, register_default_interceptors, CongestionFeedback,
 };
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264};
+use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -23,6 +24,10 @@ use crate::config::IceServer;
 pub const VIDEO_CLOCK_RATE: u32 = 90_000;
 pub const VIDEO_PAYLOAD_TYPE: u8 = 102;
 const DATA_CHANNEL_BUFFER: usize = 4 * 1024 * 1024;
+/// How often a candidate pair is checked while connecting, and how many times before it is
+/// given up: 15 seconds in all, inside the 20 seconds a host waits for a viewer to authenticate.
+const ICE_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+const ICE_MAX_CHECKS: u16 = 75;
 
 /// The one video codec both ends register: H.264 High, non-interleaved packetisation.
 pub fn video_codec() -> RTCRtpCodecParameters {
@@ -136,8 +141,16 @@ pub async fn build_peer(
         )
         .build();
 
+    // The library gives a candidate pair seven checks 200 ms apart and then writes it off for
+    // good. Across two NATs the first packets of a new flow are routinely dropped for a second
+    // or two, so that is not enough; keep checking for as long as a session waits to connect.
+    let settings = SettingEngineBuilder::new()
+        .with_ice_connection_attempts(Some(ICE_CHECK_INTERVAL), Some(ICE_MAX_CHECKS))
+        .build();
+
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
+        .with_setting_engine(settings)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .with_handler(handler)
