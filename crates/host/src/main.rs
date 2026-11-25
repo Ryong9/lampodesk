@@ -10,7 +10,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use lampodesk_core::config::{format_device_id, Config, MIN_PASSWORD_LEN};
 use lampodesk_host::video::{self, VideoControl, VideoEvent, VideoSettings};
-use lampodesk_host::{input, Host, HostOptions};
+// Only the Windows-only `test-input` command injects input from here.
+#[cfg(windows)]
+use lampodesk_host::input;
+use lampodesk_host::{Host, HostOptions};
 
 #[derive(Parser)]
 #[command(name = "lampodesk-host", version, about = "lampodesk remote desktop host")]
