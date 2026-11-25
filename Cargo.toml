@@ -28,7 +28,11 @@ serde_json = "1"
 sha2 = "0.10"
 spake2 = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# TLS roots for wss:// signaling: the operating system's trust store plus the bundled Mozilla list.
+# The OS store is what makes it work behind antivirus or corporate HTTPS inspection, which re-signs
+# every connection with a root that only the OS knows about. The bundled list keeps it working on
+# systems whose store is empty or unreadable.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 toml = "0.9"
 rtc = "0.21"
 webrtc = "0.21"
