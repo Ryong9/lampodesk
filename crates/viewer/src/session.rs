@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use lampodesk_core::auth::{Transcript, ViewerAuth};
 use lampodesk_core::clipboard::ClipboardSync;
 use lampodesk_core::clock::now_us;
-use lampodesk_core::transfer::{FileReader, FileReceiver};
+use lampodesk_core::transfer::{receive_or_refuse, FileReader, FileReceiver};
 use lampodesk_core::config::Config;
 use lampodesk_core::peer::{self, Bitrates, Peer};
 use lampodesk_core::signal::{self, SignalConn};
@@ -240,7 +240,12 @@ pub async fn run(
     let (clipboard_tx, mut local_clipboard) = mpsc::unbounded_channel::<String>();
     let mut uploads: HashMap<u64, mpsc::UnboundedSender<Body>> = HashMap::new();
     let mut next_upload = 0u64;
-    let mut downloads = FileReceiver::new(Config::download_dir(&params.config.viewer.download_dir));
+    // Files from the host are only taken if this viewer's configuration says so.
+    let mut downloads = params
+        .config
+        .viewer
+        .accept_files
+        .then(|| FileReceiver::new(Config::download_dir(&params.config.viewer.download_dir)));
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING_INTERVAL);
     housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep(SETUP_TIMEOUT);
@@ -335,7 +340,12 @@ pub async fn run(
                                 }
                                 // A transfer the host started.
                                 other => {
-                                    if let (Some(reply), Some(file)) = (downloads.handle(other), &channels.file) {
+                                    let reply = receive_or_refuse(
+                                        downloads.as_mut(),
+                                        other,
+                                        "this viewer does not accept files from the host",
+                                    );
+                                    if let (Some(reply), Some(file)) = (reply, &channels.file) {
                                         peer::send(file, reply).await?;
                                     }
                                 }

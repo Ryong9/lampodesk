@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -50,9 +50,15 @@ pub struct HostConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ViewerConfig {
+    /// Accept files the host sends. Off unless turned on: a viewer connects to machines it does
+    /// not control, and those must not be able to drop files onto this one unasked.
+    pub accept_files: bool,
     /// Where received files are stored. Empty means the user's Downloads folder.
     pub download_dir: String,
 }
+
+/// Shortest access password a host will run with.
+pub const MIN_PASSWORD_LEN: usize = 8;
 
 impl Default for Config {
     fn default() -> Self {
@@ -99,7 +105,10 @@ impl Config {
     /// Loads the file, or returns defaults if it does not exist yet.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Ok(text) => {
+                restrict_to_owner(path);
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -113,9 +122,37 @@ impl Config {
         // Write-then-rename so a crash mid-write cannot leave a truncated config (and with it a
         // lost device identity).
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        write_private(&tmp, text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
         Ok(())
+    }
+
+    /// Refuses an access password too short to stand up to guessing. An empty one is fine here:
+    /// [`Config::ensure_host_identity`] replaces it with a random one.
+    pub fn check_host_password(&self) -> Result<()> {
+        let length = self.host.password.trim().chars().count();
+        if length != 0 && length < MIN_PASSWORD_LEN {
+            bail!(
+                "the access password in the configuration is shorter than {MIN_PASSWORD_LEN} characters; \
+                 choose a new one with `lampodesk-host set-password`"
+            );
+        }
+        Ok(())
+    }
+
+    /// True if the signaling server is reached without TLS over a network. The host's token
+    /// would travel in the clear; `ws://` is meant for a server on this machine only.
+    pub fn signal_url_is_unprotected(&self) -> bool {
+        let Some(rest) = self.signal_url.trim().strip_prefix("ws://") else { return false };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        let host = match host_port.strip_prefix('[') {
+            Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+            None => host_port.rsplit_once(':').map_or(host_port, |(host, _)| host),
+        };
+        let local = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        !local
     }
 
     /// Fills in the host identity on first run. Returns true if anything was generated, in which
@@ -143,6 +180,48 @@ impl Config {
         }
         dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."))
     }
+}
+
+/// Writes a file only its owner can read: the configuration holds the access password, the
+/// signaling token and TURN credentials. On Windows the per-user profile directory already
+/// keeps other accounts out.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // The mode above only applies to a file that did not exist yet.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Tightens a configuration file other accounts could read, as one written by an older version
+/// or by hand typically is.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(metadata) = std::fs::metadata(path) else { return };
+        if metadata.permissions().mode() & 0o077 == 0 {
+            return;
+        }
+        match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => log::warn!("{} was readable by other accounts; restricted it to its owner", path.display()),
+            Err(e) => log::warn!("{} is readable by other accounts and could not be restricted: {e}", path.display()),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Nine digits, shown grouped as `123-456-789`. Easy to read out over the phone.
@@ -190,6 +269,63 @@ mod tests {
         assert_eq!(pw.len(), 12);
         assert!(!c.ensure_host_identity());
         assert_eq!(c.host.device_id, id);
+    }
+
+    #[test]
+    fn short_passwords_are_refused_and_empty_ones_left_to_be_generated() {
+        let mut c = Config::default();
+        assert!(c.check_host_password().is_ok());
+        c.host.password = "1".into();
+        assert!(c.check_host_password().is_err());
+        c.host.password = "  1234567  ".into();
+        assert!(c.check_host_password().is_err());
+        c.host.password = "12345678".into();
+        assert!(c.check_host_password().is_ok());
+        c.host.password = random_password();
+        assert!(c.check_host_password().is_ok());
+    }
+
+    #[test]
+    fn only_loopback_signaling_may_skip_tls() {
+        let unprotected = |url: &str| Config { signal_url: url.into(), ..Config::default() }.signal_url_is_unprotected();
+        assert!(!unprotected("ws://127.0.0.1:8443"));
+        assert!(!unprotected("ws://localhost:8443/path"));
+        assert!(!unprotected("ws://[::1]:8443"));
+        assert!(!unprotected("wss://signal.example.com"));
+        assert!(unprotected("ws://10.120.70.3:8443"));
+        assert!(unprotected("ws://signal.example.com"));
+        assert!(unprotected("ws://signal.example.com:80/x"));
+        // A loopback-looking user name or path does not make a remote server local.
+        assert!(unprotected("ws://localhost@signal.example.com:8443"));
+        assert!(unprotected("ws://signal.example.com/127.0.0.1"));
+        assert!(unprotected("ws://localhost.example.com"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_and_loaded_configs_are_private_to_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lampodesk-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let mut c = Config::default();
+        c.ensure_host_identity();
+        c.save(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+
+        // A file left world-readable, and a stale temporary file, are both tightened.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.host.device_id, c.host.device_id);
+        assert_eq!(mode(&path), 0o600);
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, "stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        c.save(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

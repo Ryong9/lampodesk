@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use lampodesk_core::config::{format_device_id, Config};
+use lampodesk_core::config::{format_device_id, Config, MIN_PASSWORD_LEN};
 
 use video::{VideoControl, VideoEvent, VideoSettings};
 
@@ -82,18 +82,20 @@ fn main() -> Result<()> {
         Command::Run { display } => run(config_path, display),
         Command::Info => {
             let config = load_config(&config_path)?;
-            print_identity(&config);
+            print_identity(&config, true);
             Ok(())
         }
         Command::SetPassword { password } => {
-            let mut config = load_config(&config_path)?;
+            // Not `load_config`: this is the way out when the stored password is too short.
+            let mut config = Config::load(&config_path)?;
+            config.ensure_host_identity();
             config.host.password = match password {
-                Some(p) if p.trim().len() >= 8 => p.trim().to_string(),
-                Some(_) => anyhow::bail!("the password must be at least 8 characters"),
+                Some(p) if p.trim().chars().count() >= MIN_PASSWORD_LEN => p.trim().to_string(),
+                Some(_) => anyhow::bail!("the password must be at least {MIN_PASSWORD_LEN} characters"),
                 None => lampodesk_core::config::random_password(),
             };
             config.save(&config_path)?;
-            print_identity(&config);
+            print_identity(&config, true);
             Ok(())
         }
         Command::TestInput { x, y, display } => test_input(x, y, display),
@@ -106,6 +108,7 @@ fn main() -> Result<()> {
 /// Loads the configuration, creating this host's identity on first use.
 fn load_config(path: &std::path::Path) -> Result<Config> {
     let mut config = Config::load(path)?;
+    config.check_host_password()?;
     if config.ensure_host_identity() {
         config.save(path)?;
         log::info!("created a new host identity in {}", path.display());
@@ -113,15 +116,28 @@ fn load_config(path: &std::path::Path) -> Result<Config> {
     Ok(config)
 }
 
-fn print_identity(config: &Config) {
+/// The password is only shown on request (`info`, `set-password`). Sharing prints the ID alone,
+/// because that output routinely ends up in log files and other tools' transcripts.
+fn print_identity(config: &Config, show_password: bool) {
     println!("ID:       {}", format_device_id(&config.host.device_id));
-    println!("Password: {}", config.host.password);
+    if show_password {
+        println!("Password: {}", config.host.password);
+    }
     println!("Server:   {}", config.signal_url);
+    if !show_password {
+        println!("Run `lampodesk-host info` to see the access password.");
+    }
 }
 
 fn run(config_path: PathBuf, display: usize) -> Result<()> {
     let config = load_config(&config_path)?;
-    print_identity(&config);
+    print_identity(&config, false);
+    if config.signal_url_is_unprotected() {
+        log::warn!(
+            "{} is not encrypted: this host's signaling token is sent in the clear. Use wss:// for a server on another machine.",
+            config.signal_url
+        );
+    }
     let shared = Arc::new(session::Shared {
         config,
         guard: session::AuthGuard::new(),

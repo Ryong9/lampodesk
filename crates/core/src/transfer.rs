@@ -192,6 +192,18 @@ impl FileReceiver {
     }
 }
 
+/// Routes one file-channel message for a side that may have receiving turned off. With no
+/// receiver, an offer is refused with `reason` and everything else is dropped.
+pub fn receive_or_refuse(receiver: Option<&mut FileReceiver>, body: Body, reason: &str) -> Option<Body> {
+    match (receiver, body) {
+        (Some(receiver), body) => receiver.handle(body),
+        (None, Body::FileOffer(offer)) => {
+            Some(Body::FileResult(proto::FileResult { id: offer.id, ok: false, detail: reason.to_string() }))
+        }
+        (None, _) => None,
+    }
+}
+
 impl Drop for FileReceiver {
     /// A session that ends mid-transfer must not leave partial files behind.
     fn drop(&mut self) {
@@ -336,6 +348,24 @@ mod tests {
         drop(receiver);
 
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no partial files may remain");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_side_that_does_not_accept_files_refuses_offers_and_writes_nothing() {
+        let dir = temp_dir("refuse");
+        let offer = Body::FileOffer(proto::FileOffer { id: 9, name: "invoice.pdf.exe".into(), size: 3 });
+        let reply = receive_or_refuse(None, offer.clone(), "not accepted here");
+        assert!(matches!(reply, Some(Body::FileResult(r)) if r.id == 9 && !r.ok && r.detail == "not accepted here"));
+        // Data for a transfer that was never accepted is ignored, not answered.
+        let chunk = Body::FileChunk(proto::FileChunk { id: 9, data: b"abc".to_vec() });
+        assert!(receive_or_refuse(None, chunk, "not accepted here").is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // With a receiver the same offer goes through.
+        let mut receiver = FileReceiver::new(dir.clone());
+        assert!(matches!(receive_or_refuse(Some(&mut receiver), offer, "unused"), Some(Body::FileAccept(a)) if a.id == 9));
+        drop(receiver);
         let _ = std::fs::remove_dir_all(dir);
     }
 

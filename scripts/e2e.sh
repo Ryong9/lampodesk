@@ -48,7 +48,8 @@ if ! grep -q "online as" "$E/host.log"; then
     echo "host did not come online"; cat "$E/host.log"; exit 1
 fi
 ID=$(grep "^ID:" "$E/host.log" | awk '{print $2}')
-PW=$(grep "^Password:" "$E/host.log" | awk '{print $2}')
+# Sharing does not print the password; ask for it explicitly.
+PW=$("$BIN/lampodesk-host" --config "$E/config.toml" info 2>/dev/null | grep "^Password:" | awk '{print $2}')
 
 MODE="--view-only"
 [ "${LAMPODESK_E2E_INPUT:-0}" = "1" ] && MODE=""

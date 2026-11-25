@@ -42,10 +42,6 @@ enum Command {
     Connect {
         /// The host's ID, e.g. 123-456-789.
         id: String,
-        /// The host's access password. Falls back to the LAMPODESK_PASSWORD environment variable,
-        /// then to a prompt.
-        #[arg(long)]
-        password: Option<String>,
         /// Test hook: send this file to the host once the picture is up.
         #[arg(long, hide = true)]
         test_send_file: Option<PathBuf>,
@@ -85,22 +81,31 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     lampodesk_core::logging::init(None);
     match cli.command {
-        Command::Connect { id, password, view_only, test_pointer, test_send_file } => {
+        Command::Connect { id, view_only, test_pointer, test_send_file } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
-            connect(config_path, id, password, view_only, test_pointer, test_send_file, cli.software_decoder, cli.snapshot, cli.exit_after)
+            connect(config_path, id, view_only, test_pointer, test_send_file, cli.software_decoder, cli.snapshot, cli.exit_after)
         }
         Command::Play { file, fps } => play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after),
         Command::Bench { file } => bench(file, cli.software_decoder),
     }
 }
 
-fn read_password(given: Option<String>) -> Result<String> {
-    if let Some(password) = given.or_else(|| std::env::var("LAMPODESK_PASSWORD").ok()) {
+/// The host's access password: from the LAMPODESK_PASSWORD environment variable (for scripts),
+/// otherwise typed at a prompt that does not echo. There is deliberately no command-line option;
+/// arguments show up in shell history and in the process list.
+fn read_password() -> Result<String> {
+    use std::io::IsTerminal;
+    if let Ok(password) = std::env::var("LAMPODESK_PASSWORD") {
         return Ok(password);
     }
-    eprint!("Password: ");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).context("reading the password")?;
+    let line = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Password: ").context("reading the password")?
+    } else {
+        // Piped input: there is no terminal to silence.
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).context("reading the password")?;
+        line
+    };
     let password = line.trim().to_string();
     anyhow::ensure!(!password.is_empty(), "a password is required");
     Ok(password)
@@ -109,7 +114,6 @@ fn read_password(given: Option<String>) -> Result<String> {
 fn connect(
     config_path: PathBuf,
     id: String,
-    password: Option<String>,
     view_only: bool,
     test_pointer: Option<(f32, f32)>,
     test_send_file: Option<PathBuf>,
@@ -120,7 +124,10 @@ fn connect(
     let config = lampodesk_core::config::Config::load(&config_path)?;
     let device_id = lampodesk_core::config::normalize_device_id(&id);
     anyhow::ensure!(!device_id.is_empty(), "the host ID is empty");
-    let password = read_password(password)?;
+    if config.signal_url_is_unprotected() {
+        log::warn!("{} is not encrypted; use wss:// for a server on another machine", config.signal_url);
+    }
+    let password = read_password()?;
 
     let shared = Shared::new();
     let event_loop = app::event_loop()?;
