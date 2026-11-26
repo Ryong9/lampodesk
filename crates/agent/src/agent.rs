@@ -209,10 +209,15 @@ impl Agent {
             ));
         }
         self.update_config(|config| config.host.sharing = on)?;
-        let sharing = self.inner.lock().unwrap().state != AgentState::Off;
-        match (on, sharing) {
-            (true, false) => self.begin(),
-            (false, true) => self.halt(),
+        let state = self.inner.lock().unwrap().state;
+        match (on, state) {
+            (true, AgentState::Off) => self.begin(),
+            // Sharing is on but not working. Asking again is how the user retries.
+            (true, AgentState::Error) => {
+                self.halt();
+                self.begin();
+            }
+            (false, state) if state != AgentState::Off => self.halt(),
             _ => {}
         }
         Ok(())
@@ -235,6 +240,7 @@ impl Agent {
                 return Err(invalid("the signaling server address must look like wss://host or ws://host:port"));
             }
         }
+        let before = self.settings();
         self.update_config(|config| {
             if let Some(url) = patch.signal_url {
                 config.signal_url = url;
@@ -249,9 +255,13 @@ impl Agent {
                 config.host.allow_file_transfer = allow;
             }
         })?;
-        // The backend works from the configuration it was started with.
-        self.restart_if_sharing();
-        Ok(self.settings())
+        // The backend works from the configuration it was started with, so a change means a
+        // restart, which disconnects whoever is connected. Saving the same values must not.
+        let after = self.settings();
+        if after != before {
+            self.restart_if_sharing();
+        }
+        Ok(after)
     }
 
     fn set_password(&self, password: Option<String>) -> Result<PasswordReply, ControlError> {
@@ -468,6 +478,11 @@ mod tests {
         assert_eq!(status.detail.as_deref(), Some("device id is owned by another host"));
         assert!(status.sharing, "the switch is still on; it just does not work");
 
+        // Switching on again is how the user retries.
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        assert_eq!(agent.status().state, AgentState::Connecting);
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 2);
+
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
         fake.0.lock().unwrap().fail_start = true;
         agent.handle(Request::SetSharing { on: true }).await.unwrap();
@@ -554,6 +569,13 @@ mod tests {
         assert!(!saved.host.allow_input);
         assert_eq!(fake.0.lock().unwrap().starts.len(), 2, "the backend picks up the change");
         assert_eq!(agent.status().signal_url, "wss://signal.example.com");
+
+        // Saving what is already set, or nothing at all, must not disconnect anyone.
+        let same = SettingsPatch { signal_url: Some("wss://signal.example.com".into()), allow_input: Some(false), ..Default::default() };
+        agent.handle(Request::SetSettings { settings: same }).await.unwrap();
+        agent.handle(Request::SetSettings { settings: SettingsPatch::default() }).await.unwrap();
+        let calls = fake.0.lock().unwrap();
+        assert_eq!((calls.starts.len(), calls.stops), (2, 1), "an unchanged configuration restarts nothing");
         cleanup(&path);
     }
 
