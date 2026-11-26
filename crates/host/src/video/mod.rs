@@ -49,6 +49,7 @@ pub struct DisplayRect {
 /// Shared between the capture thread and the session that consumes its output.
 pub struct VideoControl {
     stop: AtomicBool,
+    paused: AtomicBool,
     keyframe: AtomicBool,
     /// Target bitrate in bits per second; written by the congestion controller.
     pub target_bitrate: Arc<AtomicU64>,
@@ -59,6 +60,7 @@ impl VideoControl {
     pub fn new(target_bitrate: Arc<AtomicU64>) -> Arc<Self> {
         Arc::new(Self {
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
             target_bitrate,
             display_rect: std::sync::Mutex::new(DisplayRect::default()),
@@ -73,12 +75,29 @@ impl VideoControl {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// Stops looking at the screen and encoding without giving up the capture device or the
+    /// encoder, so that carrying on later costs nothing. Used while nobody is watching.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    /// Carries on after [`VideoControl::pause`]. Whoever watches now has missed frames, so the
+    /// first one sent is a keyframe.
+    pub fn resume(&self) {
+        self.request_keyframe();
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     /// Asks for the next encoded frame to be a keyframe (viewer joined, or it lost data).
     pub fn request_keyframe(&self) {
         self.keyframe.store(true, Ordering::Relaxed);
     }
 
-    fn take_keyframe_request(&self) -> bool {
+    pub(crate) fn take_keyframe_request(&self) -> bool {
         self.keyframe.swap(false, Ordering::Relaxed)
     }
 
@@ -130,5 +149,23 @@ pub fn display_rect(index: usize) -> anyhow::Result<DisplayRect> {
     {
         let _ = index;
         anyhow::bail!("display enumeration is not implemented for this platform yet")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resuming_asks_for_a_keyframe() {
+        let control = VideoControl::new(Arc::new(AtomicU64::new(1_000_000)));
+        assert!(!control.paused());
+        control.pause();
+        assert!(control.paused());
+        assert!(!control.take_keyframe_request(), "pausing alone asks for nothing");
+        control.resume();
+        assert!(!control.paused());
+        assert!(control.take_keyframe_request(), "a viewer that was away needs a whole picture");
+        assert!(!control.stopped());
     }
 }

@@ -280,7 +280,7 @@ enum Event {
     Opened(&'static str),
     Message(&'static str, Envelope),
     ChannelClosed(&'static str),
-    Video(VideoEvent),
+    /// The capture thread has finished, with an error if it failed.
     VideoEnded(Option<String>),
     /// The user of this machine copied new text.
     LocalClipboard(String),
@@ -401,6 +401,8 @@ pub(crate) async fn run(
     };
     let Peer { pc, target_bitrate } =
         peer::build_peer(&config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
+    // Anything below that fails before the session proper must not leave the connection open.
+    let close_on_error = peer::CloseOnDrop::new(pc.clone());
 
     // Video track.
     let ssrc = rand::random::<u32>();
@@ -457,6 +459,8 @@ pub(crate) async fn run(
     let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
     let mut auth = AuthState::AwaitHello;
     let mut video: Option<Video> = None;
+    // Encoded frames and stream events of the running capture, straight from its bounded queue.
+    let mut frames: Option<mpsc::Receiver<VideoEvent>> = None;
     let mut injector: Option<Box<dyn Injector>> = None;
     let mut clipboard: Option<ClipboardSync> = None;
     let mut files: Option<FileReceiver> = None;
@@ -522,6 +526,26 @@ pub(crate) async fn run(
                         match state {
                             RTCPeerConnectionState::Failed => bail!("the connection could not be established or was lost"),
                             RTCPeerConnectionState::Closed => return Ok("connection closed"),
+                            // Nobody is watching: stop looking at the screen, and let go of
+                            // whatever the viewer was holding down. The capture keeps its device
+                            // and encoder and only idles, so coming back is instant. The session
+                            // itself waits for the viewer to come back or for the connection to
+                            // be declared lost.
+                            RTCPeerConnectionState::Disconnected => {
+                                if let Some(video) = video.as_ref().filter(|v| !v.control.paused()) {
+                                    log::info!("[{session}] the viewer went quiet; capture paused");
+                                    video.control.pause();
+                                }
+                                if let Some(injector) = injector.as_mut() {
+                                    injector.release_all();
+                                }
+                            }
+                            RTCPeerConnectionState::Connected => {
+                                if let Some(video) = video.as_ref().filter(|v| v.control.paused()) {
+                                    log::info!("[{session}] the viewer is back; capture resumed");
+                                    video.control.resume();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -598,7 +622,7 @@ pub(crate) async fn run(
                                 if config.host.allow_file_transfer {
                                     files = Some(FileReceiver::new(Config::download_dir(&config.host.download_dir)));
                                 }
-                                let payload_type = sender
+                                let negotiated = sender
                                     .get_parameters()
                                     .await
                                     .map_err(|e| anyhow!("reading sender parameters: {e}"))?
@@ -607,12 +631,16 @@ pub(crate) async fn run(
                                     .first()
                                     .map(|c| c.payload_type)
                                     .ok_or_else(|| anyhow!("H.264 was not negotiated"))?;
-                                let control_handle = start_video(
+                                let (started_video, queue) = begin_video(
                                     VideoSettings { fps: config.host.fps, display: shared.display, constant_rate: false },
                                     target_bitrate.clone(),
                                     events_tx.clone(),
+                                    track.clone(),
+                                    ssrc,
+                                    negotiated,
                                 );
-                                video = Some(Video { control: control_handle, track: track.clone(), ssrc, payload_type, last_frame: None, stats: SendStats::default() });
+                                video = Some(started_video);
+                                frames = Some(queue);
                             }
                             (AuthState::Authenticated, Body::Clipboard(clip)) if label == channel::CONTROL => {
                                 if let Some(sync) = &clipboard {
@@ -643,41 +671,6 @@ pub(crate) async fn run(
                             _ => {}
                         }
                     }
-                    Event::Video(event) => {
-                        let Some(video) = video.as_mut() else { continue };
-                        match event {
-                            VideoEvent::Config { width, height, fps, encoder } => {
-                                log::info!("[{session}] streaming {width}x{height} @ {fps} fps with {encoder}");
-                                peer::send(&control, Body::VideoConfig(proto::VideoConfig { width, height, fps, encoder })).await?;
-                            }
-                            VideoEvent::Cursor(cursor) => {
-                                peer::send(&control, Body::CursorShape(proto::CursorShape {
-                                    width: cursor.width,
-                                    height: cursor.height,
-                                    hot_x: cursor.hot_x,
-                                    hot_y: cursor.hot_y,
-                                    rgba: cursor.rgba,
-                                })).await?;
-                            }
-                            VideoEvent::Frame(frame) => {
-                                // RTP timestamps advance by real elapsed time, so they stay
-                                // meaningful when the screen is static and no frames flow.
-                                let now = Instant::now();
-                                let duration = video
-                                    .last_frame
-                                    .map(|t| now.duration_since(t))
-                                    .unwrap_or(Duration::from_millis(16))
-                                    .clamp(Duration::from_millis(1), Duration::from_secs(1));
-                                video.last_frame = Some(now);
-                                let (capture_us, encoded_at_us, size) = (frame.capture_us, lampodesk_core::clock::now_us(), frame.data.len());
-                                let sample = Sample { data: Bytes::from(frame.data), duration, ..Sample::new(now) };
-                                if let Err(e) = video.track.sample_writer(video.ssrc, video.payload_type).write_sample(&sample).await {
-                                    log::debug!("[{session}] frame not sent: {e}");
-                                }
-                                video.stats.record(&session, capture_us, encoded_at_us, size, target_bitrate.load(Ordering::Relaxed));
-                            }
-                        }
-                    }
                     Event::LocalClipboard(text) => {
                         if matches!(auth, AuthState::Authenticated) {
                             peer::send(&control, Body::Clipboard(proto::Clipboard { text })).await?;
@@ -690,6 +683,43 @@ pub(crate) async fn run(
                         return Ok("screen capture stopped");
                     }
                 },
+                // Straight from the capture's bounded queue: while this loop is busy sending, the
+                // queue fills and the capture thread drops frames instead of piling them up.
+                event = next_video(&mut frames) => {
+                    let Some(video) = video.as_mut() else { continue };
+                    match event {
+                        VideoEvent::Config { width, height, fps, encoder } => {
+                            log::info!("[{session}] streaming {width}x{height} @ {fps} fps with {encoder}");
+                            peer::send(&control, Body::VideoConfig(proto::VideoConfig { width, height, fps, encoder })).await?;
+                        }
+                        VideoEvent::Cursor(cursor) => {
+                            peer::send(&control, Body::CursorShape(proto::CursorShape {
+                                width: cursor.width,
+                                height: cursor.height,
+                                hot_x: cursor.hot_x,
+                                hot_y: cursor.hot_y,
+                                rgba: cursor.rgba,
+                            })).await?;
+                        }
+                        VideoEvent::Frame(frame) => {
+                            // RTP timestamps advance by real elapsed time, so they stay
+                            // meaningful when the screen is static and no frames flow.
+                            let now = Instant::now();
+                            let duration = video
+                                .last_frame
+                                .map(|t| now.duration_since(t))
+                                .unwrap_or(Duration::from_millis(16))
+                                .clamp(Duration::from_millis(1), Duration::from_secs(1));
+                            video.last_frame = Some(now);
+                            let (capture_us, encoded_at_us, size) = (frame.capture_us, lampodesk_core::clock::now_us(), frame.data.len());
+                            let sample = Sample { data: Bytes::from(frame.data), duration, ..Sample::new(now) };
+                            if let Err(e) = video.track.sample_writer(video.ssrc, video.payload_type).write_sample(&sample).await {
+                                log::debug!("[{session}] frame not sent: {e}");
+                            }
+                            video.stats.record(&session, capture_us, encoded_at_us, size, target_bitrate.load(Ordering::Relaxed));
+                        }
+                    }
+                }
             }
         }
     }
@@ -706,6 +736,7 @@ pub(crate) async fn run(
     }
     let _ = signal.send(SignalMsg::Bye { session: session.clone() });
     let _ = pc.close().await;
+    close_on_error.disarm();
 
     shared.sessions.leave(&session);
     let reason = match &outcome {
@@ -778,26 +809,21 @@ async fn handle_message(
     Ok(())
 }
 
-/// Starts the capture thread. Its events arrive on the session's queue; encoded frames go
-/// through a short bounded queue so a slow network shows up as dropped frames, not as latency.
-fn start_video(
+/// Starts the capture thread. Encoded frames and stream events arrive on the returned queue,
+/// which is short and bounded so that a slow network shows up as dropped frames, not as latency
+/// or memory. The end of the capture is reported on the session's event queue.
+fn begin_video(
     settings: VideoSettings,
     target_bitrate: Arc<AtomicU64>,
     events: mpsc::UnboundedSender<Event>,
-) -> Arc<VideoControl> {
+    track: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
+    payload_type: u8,
+) -> (Video, mpsc::Receiver<VideoEvent>) {
     // The encoder follows the congestion controller through this cell, scaled down for overhead.
     let encoder_bitrate = Arc::new(AtomicU64::new((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64));
     let control = VideoControl::new(encoder_bitrate.clone());
-    let (frames_tx, mut frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
-
-    let forward = events.clone();
-    tokio::spawn(async move {
-        while let Some(event) = frames_rx.recv().await {
-            if forward.send(Event::Video(event)).is_err() {
-                break;
-            }
-        }
-    });
+    let (frames_tx, frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
 
     let thread_control = control.clone();
     let spawned = std::thread::Builder::new().name("capture".into()).spawn(move || {
@@ -812,19 +838,7 @@ fn start_video(
                 }
                 other => other,
             };
-            let is_frame = matches!(event, VideoEvent::Frame(_));
-            match frames_tx.try_send(event) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) if is_frame => {
-                    // The dropped frame may be one later frames depend on; start over cleanly.
-                    sink_control.request_keyframe();
-                }
-                Err(mpsc::error::TrySendError::Full(event)) => {
-                    // Configuration and cursor updates must not be lost.
-                    let _ = frames_tx.blocking_send(event);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => sink_control.stop(),
-            }
+            deliver(&frames_tx, &sink_control, event);
         });
         let _ = events.send(Event::VideoEnded(result.err().map(|e| format!("{e:#}"))));
     });
@@ -832,7 +846,36 @@ fn start_video(
         log::error!("could not start the capture thread: {e}");
         control.stop();
     }
-    control
+    (Video { control, track, ssrc, payload_type, last_frame: None, stats: SendStats::default() }, frames_rx)
+}
+
+/// Hands one capture event to the session. Runs on the capture thread.
+///
+/// A frame that does not fit is dropped and a keyframe requested, because later frames may
+/// depend on the one that was lost. Configuration and cursor updates are never dropped; they
+/// wait for room.
+fn deliver(queue: &mpsc::Sender<VideoEvent>, control: &VideoControl, event: VideoEvent) {
+    let is_frame = matches!(event, VideoEvent::Frame(_));
+    match queue.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) if is_frame => control.request_keyframe(),
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            let _ = queue.blocking_send(event);
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => control.stop(),
+    }
+}
+
+/// The next event of the running capture. Never resolves while there is none.
+async fn next_video(frames: &mut Option<mpsc::Receiver<VideoEvent>>) -> VideoEvent {
+    if let Some(queue) = frames {
+        if let Some(event) = queue.recv().await {
+            return event;
+        }
+        // The capture thread is gone; its end arrives on the session's event queue.
+        *frames = None;
+    }
+    std::future::pending().await
 }
 
 fn host_name() -> String {
@@ -1028,6 +1071,83 @@ mod tests {
         assert_ne!(source, UNKNOWN_SOURCE);
         let _ = host.close().await;
         let _ = viewer.close().await;
+    }
+
+    fn frame(n: u8) -> VideoEvent {
+        VideoEvent::Frame(video::EncodedFrame { data: vec![n], keyframe: false, capture_us: 0 })
+    }
+
+    fn video_control() -> Arc<VideoControl> {
+        VideoControl::new(Arc::new(AtomicU64::new(0)))
+    }
+
+    #[test]
+    fn a_full_frame_queue_drops_frames_and_asks_for_a_keyframe() {
+        let (queue, mut session) = mpsc::channel(FRAME_QUEUE);
+        let control = video_control();
+        // The session is busy sending and takes nothing off the queue.
+        for n in 0..200 {
+            deliver(&queue, &control, frame(n));
+        }
+        let mut queued = 0;
+        while session.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, FRAME_QUEUE, "the queue holds what fits and nothing more");
+        assert!(control.take_keyframe_request(), "a dropped frame must be followed by a keyframe");
+        assert!(!control.stopped());
+    }
+
+    #[test]
+    fn stream_events_wait_for_room_instead_of_being_dropped() {
+        let (queue, mut session) = mpsc::channel(1);
+        let control = video_control();
+        deliver(&queue, &control, frame(0));
+        // A session that takes a moment to get to the queue.
+        let consumer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut kinds = Vec::new();
+            while let Some(event) = session.blocking_recv() {
+                kinds.push(match event {
+                    VideoEvent::Frame(_) => "frame",
+                    VideoEvent::Cursor(_) => "cursor",
+                    VideoEvent::Config { .. } => "config",
+                });
+            }
+            kinds
+        });
+        let cursor = video::CursorImage { width: 1, height: 1, hot_x: 0, hot_y: 0, rgba: vec![0; 4] };
+        deliver(&queue, &control, VideoEvent::Cursor(cursor));
+        deliver(&queue, &control, VideoEvent::Config { width: 2, height: 2, fps: 60, encoder: "test".into() });
+        drop(queue);
+        assert_eq!(consumer.join().unwrap(), ["frame", "cursor", "config"]);
+        assert!(!control.take_keyframe_request());
+    }
+
+    #[test]
+    fn a_session_that_is_gone_stops_the_capture() {
+        let (queue, session) = mpsc::channel(1);
+        drop(session);
+        let control = video_control();
+        deliver(&queue, &control, frame(0));
+        assert!(control.stopped());
+    }
+
+    #[tokio::test]
+    async fn next_video_waits_without_a_capture_and_forgets_one_that_ended() {
+        let pause = Duration::from_millis(50);
+        let mut frames = None;
+        assert!(tokio::time::timeout(pause, next_video(&mut frames)).await.is_err());
+
+        let (queue, session) = mpsc::channel(FRAME_QUEUE);
+        frames = Some(session);
+        queue.send(frame(1)).await.ok().unwrap();
+        assert!(matches!(next_video(&mut frames).await, VideoEvent::Frame(_)));
+
+        // The capture thread ended: nothing more comes, and the queue is let go.
+        drop(queue);
+        assert!(tokio::time::timeout(pause, next_video(&mut frames)).await.is_err());
+        assert!(frames.is_none());
     }
 
     #[test]
