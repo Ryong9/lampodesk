@@ -4,8 +4,12 @@ use std::path::Path;
 
 /// The library logs every send attempt on an unroutable interface (virtual adapters such as WSL or
 /// VPN tunnels are normal on developer machines) at error level; that module is silenced.
+///
+/// It also warns once for every packet a transport handler rejects. A duplicate is the usual
+/// reason, and after an interruption retransmissions arrive on top of packets that were only
+/// delayed, which is hundreds of lines for nothing; those warnings are left to `debug`.
 const DEFAULT_FILTER: &str = concat!(
-    "info,rtc=warn,rtc_ice=error,rtc_interceptor=error,webrtc=warn,",
+    "info,rtc=warn,rtc::peer_connection::handler=error,rtc_ice=error,rtc_interceptor=error,webrtc=warn,",
     "webrtc::peer_connection::driver=off,wgpu_hal=error,wgpu_core=warn,naga=warn"
 );
 

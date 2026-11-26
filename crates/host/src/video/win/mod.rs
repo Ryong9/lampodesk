@@ -33,6 +33,9 @@ const REFINE_INTERVAL: Duration = Duration::from_millis(80);
 /// Bitrate changes smaller than this fraction are not worth reprogramming the encoder for.
 const BITRATE_STEP: f64 = 0.08;
 const BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// How often a paused loop looks whether it may carry on. Short enough that resuming feels
+/// immediate, long enough that a paused capture costs no measurable CPU.
+const PAUSE_SLEEP: Duration = Duration::from_millis(20);
 
 /// Raises the system timer resolution to 1 ms for the lifetime of the loop, so short sleeps are
 /// actually short.
@@ -109,8 +112,26 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
     let mut last_change = Instant::now();
     let mut refine_left = 0u32;
     let mut last_bitrate_change = Instant::now();
+    let mut was_paused = false;
 
     while !control.stopped() {
+        // Nobody is watching: keep the device, the duplication and the encoder, touch none of
+        // them. Rebuilding them on every interruption costs about a third of a second and, on at
+        // least one driver, leaks a little each time.
+        if control.paused() {
+            was_paused = true;
+            std::thread::sleep(PAUSE_SLEEP);
+            continue;
+        }
+        if was_paused {
+            was_paused = false;
+            // Whatever the encoder still held belongs to before the pause; the viewer gets a
+            // fresh keyframe instead (requested by `resume`).
+            while stage.encoder.poll_output()?.is_some() {}
+            dirty = false;
+            refine_left = 0;
+        }
+
         // Encoded output first: a finished frame should not wait behind the next capture.
         while let Some(out) = stage.encoder.poll_output()? {
             sink(VideoEvent::Frame(EncodedFrame {

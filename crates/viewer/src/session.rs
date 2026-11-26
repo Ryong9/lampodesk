@@ -300,6 +300,14 @@ pub async fn run(
                         match state {
                             RTCPeerConnectionState::Failed => bail!("the connection to the host was lost"),
                             RTCPeerConnectionState::Closed => return Ok("connection closed".to_string()),
+                            // The picture on screen is stale from here on; say so instead of
+                            // leaving a frozen desktop that looks live.
+                            RTCPeerConnectionState::Disconnected if matches!(auth, AuthState::Authenticated) => {
+                                status(format!("{host_name}: connection interrupted, waiting…"));
+                            }
+                            RTCPeerConnectionState::Connected if matches!(auth, AuthState::Authenticated) => {
+                                status(host_name.clone());
+                            }
                             _ => {}
                         }
                     }

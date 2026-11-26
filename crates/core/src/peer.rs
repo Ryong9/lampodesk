@@ -28,6 +28,11 @@ const DATA_CHANNEL_BUFFER: usize = 4 * 1024 * 1024;
 /// given up: 15 seconds in all, inside the 20 seconds a host waits for a viewer to authenticate.
 const ICE_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const ICE_MAX_CHECKS: u16 = 75;
+/// A peer that has been silent this long counts as disconnected. A host pauses capture then.
+const ICE_DISCONNECTED_AFTER: Duration = Duration::from_secs(5);
+/// A disconnected peer that stays silent this much longer is given up on, which ends the
+/// session. The library's own 25 seconds leaves a host tied to a viewer that is long gone.
+const ICE_FAILED_AFTER: Duration = Duration::from_secs(10);
 
 /// The one video codec both ends register: H.264 High, non-interleaved packetisation.
 pub fn video_codec() -> RTCRtpCodecParameters {
@@ -146,6 +151,7 @@ pub async fn build_peer(
     // or two, so that is not enough; keep checking for as long as a session waits to connect.
     let settings = SettingEngineBuilder::new()
         .with_ice_connection_attempts(Some(ICE_CHECK_INTERVAL), Some(ICE_MAX_CHECKS))
+        .with_ice_timeouts(Some(ICE_DISCONNECTED_AFTER), Some(ICE_FAILED_AFTER), None)
         .build();
 
     let pc = PeerConnectionBuilder::new()
@@ -165,6 +171,36 @@ pub async fn build_peer(
         .context("building peer connection")?;
 
     Ok(Peer { pc: Arc::new(pc), target_bitrate })
+}
+
+/// Closes a peer connection when dropped, unless [`CloseOnDrop::disarm`] was called.
+///
+/// A connection that is dropped without `close()` keeps its sockets and its background tasks for
+/// the rest of the process. Holding one of these across the setup of a session makes every early
+/// return close the connection too.
+pub struct CloseOnDrop(Option<Arc<dyn PeerConnection>>);
+
+impl CloseOnDrop {
+    pub fn new(pc: Arc<dyn PeerConnection>) -> Self {
+        Self(Some(pc))
+    }
+
+    /// The connection has been closed properly; do nothing on drop.
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let Some(pc) = self.0.take() else { return };
+        // Closing is asynchronous; without a runtime there is nothing left to run it on.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = pc.close().await;
+            });
+        }
+    }
 }
 
 /// Sends one protocol message on a data channel.
