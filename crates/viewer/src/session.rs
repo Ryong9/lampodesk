@@ -286,6 +286,11 @@ pub async fn run(
                 msg = from_host.recv(), if signaling_open => match msg {
                     None => signaling_open = false,
                     Some(SignalMsg::Sdp { kind: SdpKind::Offer, sdp, .. }) => {
+                        // One offer. A second one would replace the SDP the password proof is
+                        // made over, after the connection was made with the first.
+                        if offer_sdp.is_some() {
+                            bail!("the host made a second offer");
+                        }
                         let offer = RTCSessionDescription::offer(sdp.clone()).map_err(|e| anyhow!("malformed offer: {e}"))?;
                         pc.set_remote_description(offer).await.map_err(|e| anyhow!("applying the offer: {e}"))?;
                         offer_sdp = Some(sdp);

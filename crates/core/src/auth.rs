@@ -42,20 +42,47 @@ impl Transcript {
     /// `host_sdp` is the offer (the host always offers), `viewer_sdp` the answer.
     pub fn from_sdp(host_sdp: &str, viewer_sdp: &str) -> Result<Self> {
         Ok(Self {
-            host_fingerprint: fingerprint_from_sdp(host_sdp)
-                .ok_or_else(|| anyhow!("host SDP has no DTLS fingerprint"))?,
-            viewer_fingerprint: fingerprint_from_sdp(viewer_sdp)
-                .ok_or_else(|| anyhow!("viewer SDP has no DTLS fingerprint"))?,
+            host_fingerprint: fingerprint_from_sdp(host_sdp).map_err(|e| anyhow!("host SDP: {e}"))?,
+            viewer_fingerprint: fingerprint_from_sdp(viewer_sdp).map_err(|e| anyhow!("viewer SDP: {e}"))?,
         })
     }
 }
 
-/// Extracts the first `a=fingerprint:` value, normalised to lower case (`sha-256 ab:cd:...`).
-pub fn fingerprint_from_sdp(sdp: &str) -> Option<String> {
-    sdp.lines()
-        .find_map(|line| line.trim().strip_prefix("a=fingerprint:"))
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
+/// The DTLS fingerprint an SDP names, normalised to lower case (`sha-256 ab:cd:...`).
+///
+/// The whole proof rests on this being the fingerprint the WebRTC stack goes on to verify, and
+/// the stack reads the SDP with a parser of its own. An SDP that the two read differently lets
+/// whoever relays it (the signaling server) put its own certificate in front of the stack and
+/// the real one in front of this function, and sit in the middle of a session both ends have
+/// "proven". One such difference existed: the stack trims what follows `a=`, so it took
+/// `a= fingerprint:...` for a fingerprint and the earlier version of this function did not.
+///
+/// So this does not try to pick the same line as the stack. It takes every line that could be
+/// read as a fingerprint by anybody, loosely, and refuses the SDP unless they all say the same.
+/// Whichever of them the stack picks is then the one returned here.
+pub fn fingerprint_from_sdp(sdp: &str) -> Result<String> {
+    let mut found: Option<String> = None;
+    // Split on both line ends: a lone carriage return must not hide a line from this reader.
+    for line in sdp.split(['\n', '\r']) {
+        let Some(attribute) = line.trim().strip_prefix("a=") else { continue };
+        let (key, value) = match attribute.split_once(':') {
+            Some((key, value)) => (key, value.trim()),
+            None => (attribute, ""),
+        };
+        if !key.trim().eq_ignore_ascii_case("fingerprint") {
+            continue;
+        }
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        if value.is_empty() {
+            bail!("an empty DTLS fingerprint");
+        }
+        match &found {
+            Some(first) if *first != value => bail!("more than one DTLS fingerprint"),
+            Some(_) => {}
+            None => found = Some(value),
+        }
+    }
+    found.ok_or_else(|| anyhow!("no DTLS fingerprint"))
 }
 
 fn confirmation(key: &[u8], label: &[u8], t: &Transcript) -> Vec<u8> {
@@ -182,8 +209,44 @@ mod tests {
     #[test]
     fn fingerprint_extraction() {
         let sdp = "v=0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 AB:CD:EF\r\nm=video 9\r\n";
-        assert_eq!(fingerprint_from_sdp(sdp).as_deref(), Some("sha-256 ab:cd:ef"));
-        assert_eq!(fingerprint_from_sdp("v=0\r\n"), None);
+        assert_eq!(fingerprint_from_sdp(sdp).unwrap(), "sha-256 ab:cd:ef");
+        assert!(fingerprint_from_sdp("v=0\r\n").is_err());
         assert!(Transcript::from_sdp(sdp, "v=0").is_err());
+    }
+
+    #[test]
+    fn the_same_fingerprint_in_several_places_is_one_fingerprint() {
+        // A stack may name it for the session and again for each kind of media.
+        let sdp = "v=0\r\na=fingerprint:sha-256 AB:CD\r\nm=application 9\r\na=fingerprint:sha-256 ab:cd\r\n\
+                   m=video 9\r\na=fingerprint:sha-256  ab:cd \r\n";
+        assert_eq!(fingerprint_from_sdp(sdp).unwrap(), "sha-256 ab:cd");
+    }
+
+    #[test]
+    fn an_sdp_that_could_be_read_two_ways_is_refused() {
+        let real = "a=fingerprint:sha-256 aa:aa";
+        // Each of these is a fingerprint to some reader; the WebRTC stack takes the first form,
+        // because it trims what follows `a=`.
+        for planted in [
+            "a= fingerprint:sha-256 ee:ee",
+            "a=fingerprint :sha-256 ee:ee",
+            "a=FINGERPRINT:sha-256 ee:ee",
+            "  a=fingerprint:sha-256 ee:ee",
+            "a=fingerprint:sha-1 aa:aa",
+            "a=fingerprint:",
+            "a=fingerprint",
+        ] {
+            for sdp in [
+                format!("v=0\r\n{planted}\r\n{real}\r\nm=application 9\r\n"),
+                format!("v=0\r\n{real}\r\nm=application 9\r\n{planted}\r\n"),
+                // A carriage return alone ends a line for some readers and not for others.
+                format!("v=0\r\na=x:y\r{planted}\r\n{real}\r\n"),
+            ] {
+                assert!(fingerprint_from_sdp(&sdp).is_err(), "{sdp:?}");
+            }
+        }
+        // Planted alone, it is simply the fingerprint: the two ends then disagree and the
+        // confirmations fail, which is the test above this one.
+        assert_eq!(fingerprint_from_sdp("v=0\r\na= fingerprint:sha-256 ee:ee\r\n").unwrap(), "sha-256 ee:ee");
     }
 }

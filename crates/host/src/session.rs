@@ -542,6 +542,11 @@ pub(crate) async fn run(
                     // the authentication deadline ends the attempt.
                     None => signaling_open = false,
                     Some(SignalMsg::Sdp { kind: SdpKind::Answer, sdp, .. }) => {
+                        // One answer. A second one would replace the SDP the password proof is
+                        // made over, after the connection was made with the first.
+                        if remote_sdp.is_some() {
+                            bail!("the viewer answered twice");
+                        }
                         let answer = RTCSessionDescription::answer(sdp.clone())
                             .map_err(|e| anyhow!("malformed answer: {e}"))?;
                         pc.set_remote_description(answer).await.map_err(|e| anyhow!("applying the answer: {e}"))?;
