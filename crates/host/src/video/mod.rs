@@ -7,6 +7,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(windows)]
 mod win;
 
@@ -36,8 +38,9 @@ pub enum VideoEvent {
     Cursor(CursorImage),
 }
 
-/// Where the captured display sits on the virtual desktop, in physical pixels. Input injection
-/// needs it to turn normalised pointer coordinates into screen coordinates.
+/// Where the captured display sits on the virtual desktop, in the unit the system injects input
+/// in: physical pixels on Windows, points on macOS. Input injection needs it to turn normalised
+/// pointer coordinates into screen coordinates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DisplayRect {
     pub left: i32,
@@ -105,6 +108,8 @@ impl VideoControl {
         *self.display_rect.lock().unwrap()
     }
 
+    // Only a platform's capture loop sets it.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn set_display_rect(&self, rect: DisplayRect) {
         *self.display_rect.lock().unwrap() = rect;
     }
@@ -132,7 +137,11 @@ pub fn run(
     {
         win::run(settings, control, sink)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::run(settings, control, sink)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (settings, control, sink);
         anyhow::bail!("screen capture is not implemented for this platform yet")
@@ -145,7 +154,11 @@ pub fn display_rect(index: usize) -> anyhow::Result<DisplayRect> {
     {
         win::display_rect(index)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::display_rect(index)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = index;
         anyhow::bail!("display enumeration is not implemented for this platform yet")

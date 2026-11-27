@@ -53,3 +53,25 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Screen capture (ScreenCaptureKit) is an Objective-C interface. The encoder, the display list and
+# the permission checks are C interfaces and are declared by hand, in lampodesk-vt and in this crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+lampodesk-vt.workspace = true
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSObject", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "SCError",
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+block2 = "0.6"
+dispatch2 = "0.3"

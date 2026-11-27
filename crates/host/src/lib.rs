@@ -4,6 +4,7 @@
 //! [`Host`]: start it with a configuration, watch what happens through [`HostEvent`]s, stop it.
 
 pub mod input;
+pub mod permissions;
 pub mod video;
 
 mod service;

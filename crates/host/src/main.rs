@@ -146,6 +146,14 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
              will be refused. Run the agent and its controller instead, or switch the setting off."
         );
     }
+    // Found out now, and not when the first viewer has already proved the password and waits.
+    lampodesk_host::permissions::require_screen_recording()?;
+    if !lampodesk_host::permissions::accessibility() {
+        log::warn!(
+            "this Mac has not allowed this program to control it (System Settings > Privacy & Security > \
+             Accessibility): viewers will see the screen and not be able to use it"
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     runtime.block_on(async move {
         // Everything worth knowing is already in the log; the events are for the agent.
