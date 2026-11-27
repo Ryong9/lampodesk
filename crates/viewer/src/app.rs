@@ -9,14 +9,17 @@ use lampodesk_proto as proto;
 use tokio::sync::mpsc::UnboundedSender;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{CustomCursor, Window, WindowId};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::decode::Frame;
 use crate::input;
+use crate::overlay::{Action, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
+use crate::prefs::{self, Prefs};
 use crate::pipeline::Shared;
-use crate::render::Renderer;
+use crate::render::{Overlay, Renderer};
 
 /// Messages from the other threads to the window.
 pub enum UiEvent {
@@ -27,6 +30,8 @@ pub enum UiEvent {
     Status(String),
     /// A short-lived message for the title bar (file transfer progress and results).
     Notice(String),
+    /// News about a file being sent, for the file panel.
+    Transfer(TransferUpdate),
     /// The session is over; show the reason and close.
     Quit(String),
 }
@@ -37,8 +42,10 @@ pub enum Outgoing {
     Pointer(proto::Body),
     /// Must arrive, in order: buttons, wheel, keys.
     Control(proto::Body),
-    /// A file dropped on the window, to be sent to the host.
+    /// A file dropped on the window, or chosen in the file panel, to be sent to the host.
     File(std::path::PathBuf),
+    /// Stop sending the file with this transfer id.
+    CancelFile(u64),
 }
 
 pub struct Options {
@@ -55,6 +62,8 @@ pub struct Options {
     pub test_pointer: Option<(f32, f32)>,
     /// Close the window after this many presented pictures.
     pub exit_after: Option<u64>,
+    /// Where the window keeps what it remembers between sessions. `None` remembers nothing.
+    pub prefs_path: Option<PathBuf>,
 }
 
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
@@ -87,6 +96,28 @@ struct App {
     stats_since: Instant,
     stats_line: String,
     exit_reason: Option<String>,
+    /// The toolbar and file panel. Created with the window.
+    overlay: Option<OverlayUi>,
+    fullscreen: bool,
+    modifiers: ModifiersState,
+    /// The pointer is on the toolbar, the panel or the full-screen tab rather than on the
+    /// remote screen.
+    pointer_on_ui: bool,
+    /// The pointer shown while it is there.
+    ui_cursor: CursorIcon,
+    /// The remote machine's pointer image, to put back when the pointer returns to the picture.
+    /// `None` means the remote pointer is hidden.
+    remote_cursor: Option<CustomCursor>,
+}
+
+/// The shortcut that enters and leaves full screen. It is chosen not to collide with anything
+/// the remote machine needs: `Esc`, in particular, belongs to the remote side.
+fn is_fullscreen_shortcut(modifiers: ModifiersState, key: PhysicalKey) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.control_key() && modifiers.super_key() && key == PhysicalKey::Code(KeyCode::KeyF)
+    } else {
+        modifiers.control_key() && modifiers.alt_key() && key == PhysicalKey::Code(KeyCode::Enter)
+    }
 }
 
 pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
@@ -112,6 +143,12 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         stats_since: Instant::now(),
         stats_line: String::new(),
         exit_reason: None,
+        overlay: None,
+        fullscreen: false,
+        modifiers: ModifiersState::empty(),
+        pointer_on_ui: false,
+        ui_cursor: CursorIcon::Default,
+        remote_cursor: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(app.exit_reason)
@@ -159,6 +196,13 @@ impl App {
         ((0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny)).then_some((nx as f32, ny as f32))
     }
 
+    fn current_remote_position(&self) -> Option<(f32, f32)> {
+        if self.pointer_on_ui {
+            return None;
+        }
+        self.to_remote(self.overlay.as_ref()?.pointer_position()?)
+    }
+
     /// Releases everything that is held down on the host. Without this, switching away from the
     /// window mid-chord (Alt+Tab being the classic) leaves the remote modifier stuck.
     fn release_all(&mut self) {
@@ -171,12 +215,120 @@ impl App {
         }
     }
 
+    /// Lays out the toolbar and panel for this frame, carries out what was clicked, and tells
+    /// the renderer how much of the window is left for the picture.
+    fn paint_overlay(&mut self, event_loop: &ActiveEventLoop) -> Option<Overlay> {
+        let window = self.window.clone()?;
+        let overlay = self.overlay.as_mut()?;
+        let view = View {
+            status: &self.status,
+            stats: &self.stats_line,
+            fullscreen: self.fullscreen,
+            view_only: self.options.view_only,
+            in_session: self.options.input.is_some(),
+        };
+        let painted = overlay.paint(&window, &view);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_content(painted.content);
+        }
+        self.update_pointer_target();
+        if painted.repaint {
+            window.request_redraw();
+        }
+        // Nothing else may happen before then: a still remote screen sends no pictures.
+        if let Some(at) = painted.wake_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+        }
+        for action in painted.actions {
+            self.act(event_loop, action);
+        }
+        Some(painted.overlay)
+    }
+
+    fn update_pointer_target(&mut self) {
+        let (Some(overlay), Some(window)) = (&self.overlay, &self.window) else { return };
+        let over_ui = overlay.pointer_on_ui(window, self.fullscreen);
+        let ui_cursor = overlay.cursor(self.fullscreen);
+        if self.pointer_on_ui != over_ui || self.ui_cursor != ui_cursor {
+            self.pointer_on_ui = over_ui;
+            self.ui_cursor = ui_cursor;
+            self.apply_cursor();
+        }
+    }
+
+    /// Shows a local pointer over the toolbar, panel and tab, and the remote one over the picture.
+    fn apply_cursor(&self) {
+        let Some(window) = &self.window else { return };
+        if self.pointer_on_ui {
+            window.set_cursor(self.ui_cursor);
+            window.set_cursor_visible(true);
+        } else if let Some(cursor) = &self.remote_cursor {
+            window.set_cursor(cursor.clone());
+            window.set_cursor_visible(true);
+        } else {
+            window.set_cursor_visible(false);
+        }
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.release_all();
+        let Some(window) = &self.window else { return };
+        window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        self.fullscreen = on;
+        window.request_redraw();
+    }
+
+    fn act(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+        match action {
+            Action::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            Action::Disconnect => {
+                self.release_all();
+                event_loop.exit();
+            }
+            Action::ToggleViewOnly => {
+                // Let go of everything before the switch, or it would stay held on the host.
+                self.release_all();
+                self.options.view_only = !self.options.view_only;
+            }
+            Action::PickFiles => {
+                for path in rfd::FileDialog::new().pick_files().unwrap_or_default() {
+                    self.send_file(path);
+                }
+            }
+            Action::Retry(path) => self.send_file(path),
+            Action::Cancel(id) => {
+                if let Some(tx) = &self.options.input {
+                    let _ = tx.send(Outgoing::CancelFile(id));
+                }
+            }
+            Action::HandleMoved(handle_at) => {
+                if let Some(path) = &self.options.prefs_path {
+                    if let Err(e) = prefs::save(path, &Prefs { handle_at }) {
+                        log::warn!("could not remember where the full-screen tab was left ({}): {e}", path.display());
+                    }
+                }
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Files go out whether or not the window is view-only: that switch is about the mouse
+    /// and the keyboard.
+    fn send_file(&self, path: PathBuf) {
+        if let Some(tx) = &self.options.input {
+            let _ = tx.send(Outgoing::File(path));
+        }
+    }
+
     fn present_latest(&mut self, event_loop: &ActiveEventLoop) {
+        let overlay = self.paint_overlay(event_loop);
         let Some(renderer) = self.renderer.as_mut() else { return };
         let first = renderer.picture_size().is_none();
         let shared = &self.shared;
         // Several wake-ups can be queued for one picture; the extra ones find nothing to show.
-        let Some(decoded) = renderer.render_latest(|| shared.take_frame()) else { return };
+        let Some(decoded) = renderer.render_latest(|| shared.take_frame(), overlay) else { return };
         self.presented += 1;
 
         if first {
@@ -197,7 +349,7 @@ impl App {
         self.report_stats();
 
         if let (Some(path), 30) = (&self.options.test_send_file, self.presented) {
-            self.send(Outgoing::File(path.clone()));
+            self.send_file(path.clone());
         }
         if let (Some((x, y)), 30) = (self.options.test_pointer, self.presented) {
             self.send(Outgoing::Pointer(proto::Body::MouseMove(proto::MouseMove { x, y })));
@@ -250,15 +402,20 @@ impl App {
         let Some(monitor) = window.current_monitor() else { return };
         let available = monitor.size();
         let (max_w, max_h) = (available.width as f64 * 0.9, available.height as f64 * 0.85);
-        let scale = (max_w / width as f64).min(max_h / height as f64).min(1.0);
-        let size = PhysicalSize::new((width as f64 * scale).round() as u32, (height as f64 * scale).round() as u32);
+        // The toolbar sits above the picture, so the window is that much taller than the picture.
+        let toolbar = TOOLBAR_HEIGHT as f64 * window.scale_factor();
+        let scale = (max_w / width as f64).min((max_h - toolbar) / height as f64).min(1.0);
+        let size = PhysicalSize::new(
+            (width as f64 * scale).round() as u32,
+            (height as f64 * scale + toolbar).round() as u32,
+        );
         let _ = window.request_inner_size(size);
     }
 
-    fn set_cursor(&self, event_loop: &ActiveEventLoop, shape: proto::CursorShape) {
-        let Some(window) = &self.window else { return };
+    fn set_cursor(&mut self, event_loop: &ActiveEventLoop, shape: proto::CursorShape) {
         if shape.rgba.is_empty() || shape.width == 0 || shape.height == 0 {
-            window.set_cursor_visible(false);
+            self.remote_cursor = None;
+            self.apply_cursor();
             return;
         }
         let (Ok(w), Ok(h)) = (u16::try_from(shape.width), u16::try_from(shape.height)) else { return };
@@ -268,8 +425,8 @@ impl App {
         match CustomCursor::from_rgba(shape.rgba, w, h, shape.hot_x.min(w as u32 - 1) as u16, shape.hot_y.min(h as u32 - 1) as u16)
         {
             Ok(source) => {
-                window.set_cursor(event_loop.create_custom_cursor(source));
-                window.set_cursor_visible(true);
+                self.remote_cursor = Some(event_loop.create_custom_cursor(source));
+                self.apply_cursor();
             }
             Err(e) => log::debug!("unusable cursor image: {e}"),
         }
@@ -292,6 +449,8 @@ impl ApplicationHandler<UiEvent> for App {
                 return;
             }
         };
+        let remembered = self.options.prefs_path.as_deref().map(prefs::load).unwrap_or_default();
+        self.overlay = Some(OverlayUi::new(&window, remembered.handle_at));
         match Renderer::new(window.clone()) {
             Ok(renderer) => self.renderer = Some(renderer),
             Err(e) => {
@@ -303,6 +462,16 @@ impl ApplicationHandler<UiEvent> for App {
         self.window = Some(window);
     }
 
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        // The time a frame asked to be woken at has come: draw once, then sleep as usual.
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         match event {
             UiEvent::Frame => self.present_latest(event_loop),
@@ -310,10 +479,19 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::Status(status) => {
                 self.status = status;
                 self.update_title();
+                if let Some(window) = &self.window { window.request_redraw(); }
             }
             UiEvent::Notice(notice) => {
                 self.notice = notice;
                 self.update_title();
+            }
+            UiEvent::Transfer(update) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.apply(update);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             UiEvent::Quit(reason) => {
                 self.exit_reason = Some(reason);
@@ -323,6 +501,22 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // The toolbar and panel see every event first, to track the pointer and their buttons.
+        if let (Some(overlay), Some(window)) = (self.overlay.as_mut(), &self.window) {
+            let repaint = overlay.on_window_event(window, &event, self.fullscreen);
+            // Both events already draw below. Queuing another redraw here keeps rendering
+            // indefinitely, including when the host is waiting for consent.
+            if repaint && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_)) {
+                window.request_redraw();
+            }
+        }
+        self.update_pointer_target();
+        // What the pointer does on the toolbar or panel is not for the remote screen.
+        let for_ui = self.pointer_on_ui
+            && matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::MouseWheel { .. });
+        if for_ui {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.release_all();
@@ -331,26 +525,45 @@ impl ApplicationHandler<UiEvent> for App {
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
-                    renderer.render();
+                }
+                let overlay = self.paint_overlay(event_loop);
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.render(overlay);
                 }
             }
             WindowEvent::RedrawRequested => {
+                let overlay = self.paint_overlay(event_loop);
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.render();
+                    renderer.render(overlay);
                 }
             }
-            WindowEvent::Focused(false) => self.release_all(),
-            WindowEvent::DroppedFile(path) => self.send(Outgoing::File(path)),
+            WindowEvent::Focused(false) => {
+                self.release_all();
+                self.modifiers = ModifiersState::empty();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::DroppedFile(path) => self.send_file(path),
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.pointer_on_ui {
+                    return;
+                }
                 if let Some((x, y)) = self.to_remote(position) {
                     self.pointer = Some((x, y));
                     self.send(Outgoing::Pointer(proto::Body::MouseMove(proto::MouseMove { x, y })));
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let (Some(button), Some((x, y))) = (input::button(button), self.pointer) else { return };
+                if self.options.view_only { return; }
+                let Some(button) = input::button(button) else { return };
                 let button = button as i32;
                 let down = state == ElementState::Pressed;
+                let current = self.current_remote_position();
+                let Some((x, y)) = (if down { current } else { current.or(self.pointer) }) else { return };
                 // A release is only forwarded for a press that was forwarded, and vice versa.
                 if down {
                     self.held_buttons.insert(button);
@@ -360,6 +573,7 @@ impl ApplicationHandler<UiEvent> for App {
                 self.send(Outgoing::Control(proto::Body::MouseButton(proto::MouseButton { button, down, x, y })));
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.current_remote_position().is_none() { return; }
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     // Trackpads report pixels; treat a typical line height as one notch.
@@ -370,8 +584,15 @@ impl ApplicationHandler<UiEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let Some(usb) = input::usb_code(event.physical_key) else { return };
                 let down = event.state == ElementState::Pressed;
+                // Handled here and not sent on; its release is dropped below because the press
+                // was never recorded as held.
+                if down && !event.repeat && is_fullscreen_shortcut(self.modifiers, event.physical_key) {
+                    self.set_fullscreen(!self.fullscreen);
+                    return;
+                }
+                let Some(usb) = input::usb_code(event.physical_key) else { return };
+                if self.options.view_only || (event.repeat && !self.held_keys.contains(&usb)) { return; }
                 if down {
                     self.held_keys.insert(usb);
                 } else if !self.held_keys.remove(&usb) {

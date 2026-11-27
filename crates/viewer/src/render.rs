@@ -75,6 +75,13 @@ struct Picture {
     height: u32,
 }
 
+/// One frame of the user interface drawn over the picture.
+pub struct Overlay {
+    pub jobs: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -86,6 +93,10 @@ pub struct Renderer {
     params: wgpu::Buffer,
     picture: Option<Picture>,
     linearize: bool,
+    ui: egui_wgpu::Renderer,
+    /// The part of the window the picture may use, in physical pixels: (x, y, width, height).
+    /// `None` is the whole window. The rest belongs to the toolbar and the side panel.
+    content: Option<(f32, f32, f32, f32)>,
 }
 
 impl Renderer {
@@ -234,6 +245,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let ui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         Ok(Self {
             surface,
             device,
@@ -245,6 +257,8 @@ impl Renderer {
             params,
             picture: None,
             linearize: format.is_srgb(),
+            ui,
+            content: None,
         })
     }
 
@@ -262,14 +276,24 @@ impl Renderer {
         self.picture.as_ref().map(|p| (p.width, p.height))
     }
 
+    /// Reserves part of the window for the picture; `None` gives it the whole window.
+    pub fn set_content(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        self.content = rect;
+    }
+
+    /// The picture's share of the window, clamped to the surface and never empty.
+    fn content_rect(&self) -> (f32, f32, f32, f32) {
+        content_within(self.content, self.config.width, self.config.height)
+    }
+
     /// Where the picture sits inside the window, in physical pixels: (x, y, width, height).
     /// Pointer coordinates are mapped through this rectangle.
     pub fn picture_rect(&self) -> Option<(f64, f64, f64, f64)> {
         let (pw, ph) = self.picture_size()?;
-        let (sx, sy) = letterbox(pw, ph, self.config.width, self.config.height);
-        let (ww, wh) = (self.config.width as f64, self.config.height as f64);
-        let (w, h) = (ww * sx as f64, wh * sy as f64);
-        Some(((ww - w) / 2.0, (wh - h) / 2.0, w, h))
+        let (cx, cy, cw, ch) = self.content_rect();
+        let (sx, sy) = letterbox(pw, ph, cw.round() as u32, ch.round() as u32);
+        let (w, h) = (cw as f64 * sx as f64, ch as f64 * sy as f64);
+        Some((cx as f64 + (cw as f64 - w) / 2.0, cy as f64 + (ch as f64 - h) / 2.0, w, h))
     }
 
     fn create_picture(&self, width: u32, height: u32) -> Picture {
@@ -332,15 +356,28 @@ impl Renderer {
     }
 
     /// Draws the current picture (or black, before the first frame) and presents it.
-    pub fn render(&mut self) {
-        self.render_latest(|| None::<Frame>);
+    pub fn render(&mut self, overlay: Option<Overlay>) {
+        self.render_latest(|| None::<Frame>, overlay);
     }
 
     /// Like [`Renderer::render`], but asks `latest` for a new frame at the last possible moment:
     /// after the swap chain has handed out a back buffer. Acquiring the buffer can block until
     /// the display is ready for another frame, and whatever arrives during that wait should be
     /// the picture that gets shown. Returns the frame that was uploaded, if any.
-    pub fn render_latest<F: std::borrow::Borrow<Frame>>(&mut self, latest: impl FnOnce() -> Option<F>) -> Option<F> {
+    pub fn render_latest<F: std::borrow::Borrow<Frame>>(
+        &mut self,
+        latest: impl FnOnce() -> Option<F>,
+        overlay: Option<Overlay>,
+    ) -> Option<F> {
+        // The interface's textures (its font atlas, mostly) must reach the GPU even on a frame
+        // that cannot be presented; egui only sends each change once.
+        if let Some(overlay) = &overlay {
+            for (id, deltas) in &overlay.textures.set {
+                for delta in deltas {
+                    self.ui.update_texture(&self.device, &self.queue, *id, delta);
+                }
+            }
+        }
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -357,8 +394,9 @@ impl Renderer {
         }
         let Some(surface_texture) = surface_texture else { return frame };
 
+        let (cx, cy, cw, ch) = self.content_rect();
         if let Some(picture) = &self.picture {
-            let scale = letterbox(picture.width, picture.height, self.config.width, self.config.height);
+            let scale = letterbox(picture.width, picture.height, cw.round() as u32, ch.round() as u32);
             let params = Params {
                 scale: [scale.0, scale.1],
                 linearize: if self.linearize { 1.0 } else { 0.0 },
@@ -369,6 +407,14 @@ impl Renderer {
 
         let view = surface_texture.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: overlay.as_ref().map_or(1.0, |o| o.pixels_per_point),
+        };
+        let mut before = Vec::new();
+        if let Some(overlay) = &overlay {
+            before = self.ui.update_buffers(&self.device, &self.queue, &mut encoder, &overlay.jobs, &screen);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present"),
@@ -381,15 +427,37 @@ impl Renderer {
                 ..Default::default()
             });
             if let Some(picture) = &self.picture {
+                // The picture is letterboxed inside its share of the window.
+                pass.set_viewport(cx, cy, cw, ch, 0.0, 1.0);
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &picture.bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
+            if let Some(overlay) = &overlay {
+                pass.set_viewport(0.0, 0.0, self.config.width as f32, self.config.height as f32, 0.0, 1.0);
+                let mut pass = pass.forget_lifetime();
+                self.ui.render(&mut pass, &overlay.jobs, &screen);
+            }
         }
-        self.queue.submit([encoder.finish()]);
+        self.queue.submit(before.into_iter().chain([encoder.finish()]));
         self.queue.present(surface_texture);
+        if let Some(overlay) = &overlay {
+            for id in &overlay.textures.free {
+                self.ui.free_texture(id);
+            }
+        }
         frame
     }
+}
+
+/// Clamps the picture's share of a `width` x `height` surface so that it lies inside the surface
+/// and is at least one pixel each way.
+fn content_within(content: Option<(f32, f32, f32, f32)>, width: u32, height: u32) -> (f32, f32, f32, f32) {
+    let (sw, sh) = (width.max(1) as f32, height.max(1) as f32);
+    let Some((x, y, w, h)) = content else { return (0.0, 0.0, sw, sh) };
+    let x = x.clamp(0.0, sw - 1.0);
+    let y = y.clamp(0.0, sh - 1.0);
+    (x, y, w.clamp(1.0, sw - x), h.clamp(1.0, sh - y))
 }
 
 /// Clip-space scale that fits a `pw` x `ph` picture inside a `ww` x `wh` window, preserving the
@@ -409,7 +477,19 @@ fn letterbox(pw: u32, ph: u32, ww: u32, wh: u32) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::letterbox;
+    use super::{content_within, letterbox};
+
+    #[test]
+    fn the_pictures_share_of_the_window_stays_inside_it() {
+        assert_eq!(content_within(None, 1280, 800), (0.0, 0.0, 1280.0, 800.0));
+        // Below a 96-pixel toolbar and left of a 680-pixel panel.
+        assert_eq!(content_within(Some((0.0, 96.0, 600.0, 704.0)), 1280, 800), (0.0, 96.0, 600.0, 704.0));
+        // A window too small for the toolbar and panel still leaves a sliver, not a negative size.
+        let (x, y, w, h) = content_within(Some((0.0, 96.0, -80.0, -16.0)), 600, 80);
+        assert!(x >= 0.0 && y < 80.0 && w >= 1.0 && h >= 1.0 && y + h <= 80.0);
+        // A minimised window has no size at all.
+        assert_eq!(content_within(Some((0.0, 96.0, 10.0, 10.0)), 0, 0), (0.0, 0.0, 1.0, 1.0));
+    }
 
     #[test]
     fn letterbox_preserves_aspect() {

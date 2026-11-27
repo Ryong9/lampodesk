@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::Sender as StdSender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use webrtc::peer_connection::{
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::{Outgoing, UiEvent};
+use crate::overlay::TransferUpdate;
 use crate::pipeline::{AccessUnit, Shared};
 use crate::rtp::FrameAssembler;
 
@@ -245,6 +247,8 @@ pub async fn run(
     let mut uploads: HashMap<u64, mpsc::UnboundedSender<Body>> = HashMap::new();
     let mut next_upload = 0u64;
     // Files from the host are only taken if this viewer's configuration says so.
+    // One flag per file being sent, raised to stop it.
+    let mut cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
     let mut downloads = params
         .config
         .viewer
@@ -448,11 +452,19 @@ pub async fn run(
                         next_upload += 1;
                         let (to_sender, replies) = mpsc::unbounded_channel();
                         uploads.insert(next_upload, to_sender);
+                        // Flags of transfers that are over are only held here.
+                        cancels.retain(|_, flag| Arc::strong_count(flag) > 1);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        cancels.insert(next_upload, cancel.clone());
                         let (id, ui) = (next_upload, ui.clone());
                         tokio::spawn(async move {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             let _ = ui.send_event(UiEvent::Notice(format!("sending {name}…")));
-                            let notice = match send_file(file, &path, id, replies).await {
+                            let report = |update: TransferUpdate| {
+                                let _ = ui.send_event(UiEvent::Transfer(update));
+                            };
+                            let outcome = send_file(file, &path, id, replies, &cancel, &report).await;
+                            let notice = match &outcome {
                                 Ok(stored) => {
                                     log::info!("sent {} → {stored}", path.display());
                                     format!("sent {name}")
@@ -462,8 +474,14 @@ pub async fn run(
                                     format!("{name} failed: {e}")
                                 }
                             };
+                            report(TransferUpdate::Finished { id, result: outcome.map(|_| ()).map_err(|e| e.to_string()) });
                             let _ = ui.send_event(UiEvent::Notice(notice));
                         });
+                    }
+                    Some(Outgoing::CancelFile(id)) => {
+                        if let Some(flag) = cancels.get(&id) {
+                            flag.store(true, Ordering::Relaxed);
+                        }
                     }
                 },
                 local = local_clipboard.recv() => {
@@ -511,11 +529,20 @@ async fn send_file(
     path: &Path,
     id: u64,
     mut replies: mpsc::UnboundedReceiver<Body>,
+    cancel: &AtomicBool,
+    report: &(dyn Fn(TransferUpdate) + Send + Sync),
 ) -> Result<String> {
     const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
     const RESULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Announced before the file is even opened, so that a file that cannot be read still shows
+    // up in the list, with the reason.
+    let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    report(TransferUpdate::Started { id, path: path.to_path_buf(), name, total });
+
     let (mut reader, offer) = FileReader::open(path, id)?;
+    let mut progress = Progress::new(total);
     peer::send(&channel, offer).await?;
     match tokio::time::timeout(ACCEPT_TIMEOUT, replies.recv()).await {
         Ok(Some(Body::FileAccept(_))) => {}
@@ -527,6 +554,15 @@ async fn send_file(
         // The host reports a failure as soon as it sees one; stop sending if it has.
         if let Ok(Body::FileResult(early)) = replies.try_recv() {
             bail!("{}", early.detail);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = peer::send(&channel, Body::FileCancel(proto::FileCancel { id, reason: "cancelled".into() })).await;
+            bail!("cancelled");
+        }
+        if let Body::FileChunk(chunk) = &message {
+            if let Some(sent) = progress.add(chunk.data.len() as u64) {
+                report(TransferUpdate::Progress { id, sent });
+            }
         }
         if let Err(e) = peer::send(&channel, message).await {
             let _ = peer::send(&channel, Body::FileCancel(proto::FileCancel { id, reason: "send failed".into() })).await;
@@ -541,9 +577,52 @@ async fn send_file(
     }
 }
 
+/// Decides when a transfer's progress is worth telling the window about: often enough to look
+/// alive, rarely enough not to flood its event queue with one message per 16 KB chunk.
+struct Progress {
+    sent: u64,
+    reported: u64,
+    step: u64,
+}
+
+impl Progress {
+    fn new(total: u64) -> Self {
+        // About two hundred updates for a file, and never more than one per megabyte.
+        Self { sent: 0, reported: 0, step: (total / 200).max(1024 * 1024) }
+    }
+
+    /// Counts `bytes` more as sent. Returns the running total when it should be reported.
+    fn add(&mut self, bytes: u64) -> Option<u64> {
+        self.sent += bytes;
+        if self.sent - self.reported >= self.step {
+            self.reported = self.sent;
+            Some(self.sent)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_reported_in_steps_not_per_chunk() {
+        const CHUNK: u64 = 16 * 1024;
+        // A 10 MB file: one report per megabyte.
+        let mut progress = Progress::new(10 * 1024 * 1024);
+        let reports: Vec<u64> = (0..640).filter_map(|_| progress.add(CHUNK)).collect();
+        assert_eq!(reports.len(), 10);
+        assert_eq!(reports.last(), Some(&(10 * 1024 * 1024)));
+        // A 4 GB file: about two hundred reports, not a quarter of a million.
+        let mut progress = Progress::new(4 * 1024 * 1024 * 1024);
+        let reports = (0..262_144).filter_map(|_| progress.add(CHUNK)).count();
+        assert!((190..=210).contains(&reports), "{reports}");
+        // A small file finishes without any; its end is reported separately.
+        let mut progress = Progress::new(100);
+        assert_eq!(progress.add(100), None);
+    }
 
     #[test]
     fn clock_offset_is_recovered_from_a_symmetric_round_trip() {

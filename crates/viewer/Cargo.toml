@@ -28,6 +28,12 @@ rtc.workspace = true
 webrtc.workspace = true
 winit = "0.30"
 wgpu = "30"
+# The session toolbar and the file panel drawn over the picture. Versions are tied to the
+# wgpu and winit above: egui-wgpu 0.37 is built for wgpu 30 and egui-winit 0.37 for winit 0.30.
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.37", default-features = false }
+egui-wgpu = { version = "0.37", default-features = false }
+rfd = "0.18"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
