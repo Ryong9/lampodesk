@@ -17,6 +17,9 @@ use rtc::rtp::packetizer::Depacketizer;
 const REORDER_WAIT: Duration = Duration::from_millis(60);
 /// Packets held behind a gap before the gap is declared lost regardless of time.
 const MAX_HELD: usize = 512;
+/// The largest access unit that is put together. A keyframe of a 4K screen at the highest
+/// bitrate is well under a megabyte; nothing honest comes near this.
+const MAX_UNIT_BYTES: usize = 8 * 1024 * 1024;
 
 struct Held {
     timestamp: u32,
@@ -152,7 +155,13 @@ impl FrameAssembler {
             return;
         }
 
-        match self.depacketizer.depacketize(&packet.payload) {
+        let piece = match self.depacketizer.depacketize(&packet.payload) {
+            // A sender that never marks the end of a picture would have this grow for ever.
+            Ok(nal) if self.current.len() + nal.len() > MAX_UNIT_BYTES => Err("access unit too large".to_string()),
+            Ok(nal) => Ok(nal),
+            Err(e) => Err(e.to_string()),
+        };
+        match piece {
             Ok(nal) => self.current.extend_from_slice(&nal),
             Err(e) => {
                 log::debug!("undecodable RTP payload: {e}");

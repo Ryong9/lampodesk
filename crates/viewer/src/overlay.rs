@@ -83,6 +83,10 @@ struct Transfer {
     state: TransferState,
 }
 
+/// How many transfers the panel lists. Older ones that are finished are forgotten first; every
+/// row is laid out for every frame, so a list without end would end up costing each frame.
+const MAX_LISTED: usize = 200;
+
 /// The list of this session's transfers, newest first.
 #[derive(Default)]
 struct Transfers(Vec<Transfer>);
@@ -92,6 +96,11 @@ impl Transfers {
         match update {
             TransferUpdate::Started { id, path, name, total } => {
                 self.0.insert(0, Transfer { id, path, name, total, sent: 0, state: TransferState::Sending });
+                while self.0.len() > MAX_LISTED {
+                    // Never one that is still being sent: its progress and its end are yet to come.
+                    let Some(oldest_done) = self.0.iter().rposition(|t| t.state != TransferState::Sending) else { break };
+                    self.0.remove(oldest_done);
+                }
             }
             TransferUpdate::Progress { id, sent } => {
                 if let Some(transfer) = self.0.iter_mut().find(|t| t.id == id) {
@@ -776,6 +785,20 @@ mod tests {
         transfers.apply(TransferUpdate::Progress { id: 9, sent: 1 });
         transfers.apply(TransferUpdate::Finished { id: 9, result: Ok(()) });
         assert_eq!(transfers.0.len(), 2);
+    }
+
+    #[test]
+    fn the_list_forgets_old_finished_transfers_and_keeps_those_under_way() {
+        let mut transfers = Transfers::default();
+        transfers.apply(started(0, 10));
+        for id in 1..=(MAX_LISTED as u64 + 50) {
+            transfers.apply(started(id, 10));
+            transfers.apply(TransferUpdate::Finished { id, result: Ok(()) });
+        }
+        assert_eq!(transfers.0.len(), MAX_LISTED);
+        assert_eq!(transfers.0[0].id, MAX_LISTED as u64 + 50, "the newest is still first");
+        assert!(transfers.0.iter().any(|t| t.id == 0), "the one still being sent is kept, old as it is");
+        assert_eq!(transfers.sending(), 1);
     }
 
     #[test]

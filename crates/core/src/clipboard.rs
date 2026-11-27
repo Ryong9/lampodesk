@@ -63,7 +63,13 @@ impl ClipboardSync {
             let mut state = ClipState::new(clipboard.get_text().unwrap_or_default());
             loop {
                 match from_owner.recv_timeout(POLL_INTERVAL) {
-                    Ok(remote) => {
+                    Ok(mut remote) => {
+                        // Only the newest of what has arrived is worth setting; a peer that
+                        // sends faster than the clipboard can be set would otherwise have all
+                        // of it wait here.
+                        while let Ok(newer) = from_owner.try_recv() {
+                            remote = newer;
+                        }
                         if let Some(text) = state.accept_remote(&remote) {
                             if let Err(e) = clipboard.set_text(text) {
                                 log::debug!("could not set the clipboard: {e}");
