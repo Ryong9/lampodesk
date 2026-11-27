@@ -85,14 +85,14 @@ fn main() -> Result<()> {
     }
 }
 
-/// What shares the screen in this build: the Windows host, or nothing.
+/// What shares the screen in this build: the host of this system, or nothing where there is none.
 fn host_backend() -> Box<dyn backend::HostBackend> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         lampodesk_host::init_process();
         Box::new(backend::LocalHost::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Box::new(backend::Unsupported)
     }
