@@ -1,7 +1,9 @@
 //! What the controller knows and how it words it. No drawing and no I/O, so it can be tested.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Datelike, TimeZone, Timelike};
-use lampodesk_control::{AgentState, ConsentInfo, LogEntry, LogKind, Settings, SettingsPatch, Status};
+use lampodesk_control::{AgentState, ConsentInfo, LogEntry, LogKind, SessionInfo, Settings, SettingsPatch, Status};
 
 /// The languages the controller speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +253,37 @@ pub fn consent_armed(shown: std::time::Duration) -> bool {
     shown >= CONSENT_ARMING
 }
 
+/// The viewers that connected since the last look.
+///
+/// `known` is who was connected then. `None` means nothing has been heard from this agent yet,
+/// and whoever is connected at that first look is not news: the controller has only just
+/// started, or has just found its agent again, and its window shows them.
+pub fn newly_connected(known: &mut Option<HashSet<String>>, status: Option<&Status>) -> Vec<SessionInfo> {
+    let Some(status) = status else {
+        *known = None;
+        return Vec::new();
+    };
+    let new = match known.as_ref() {
+        Some(before) => status.sessions.iter().filter(|s| !before.contains(&s.session)).cloned().collect(),
+        None => Vec::new(),
+    };
+    *known = Some(status.sessions.iter().map(|s| s.session.clone()).collect());
+    new
+}
+
+/// The title and the line of a notification that a viewer has connected.
+pub fn session_notice(session: &SessionInfo, lang: Lang) -> (&'static str, String) {
+    let title = lang.pick("원격 접속 시작", "Remote session started");
+    let address = session.address.trim();
+    let body = match (lang, address.is_empty()) {
+        (Lang::Ko, false) => format!("{address}에서 이 PC에 접속했습니다. 트레이 아이콘의 메뉴에서 끊을 수 있습니다."),
+        (Lang::Ko, true) => "다른 PC에서 이 PC에 접속했습니다. 트레이 아이콘의 메뉴에서 끊을 수 있습니다.".to_string(),
+        (Lang::En, false) => format!("{address} is connected to this machine. The tray icon's menu can disconnect it."),
+        (Lang::En, true) => "Another machine is connected to this one. The tray icon's menu can disconnect it.".to_string(),
+    };
+    (title, body)
+}
+
 /// Seconds left to answer a waiting viewer before the host refuses it.
 pub fn seconds_left(request: &ConsentInfo, now_unix: u64) -> u64 {
     request.expires_unix.saturating_sub(now_unix)
@@ -294,7 +327,7 @@ pub fn recent_failures(entries: &[LogEntry], now_unix: u64) -> Option<(usize, us
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
-    use lampodesk_control::{Mode, SessionInfo};
+    use lampodesk_control::Mode;
 
     use super::*;
 
@@ -414,6 +447,46 @@ mod tests {
             agent_version: "0.1.0".into(),
             mode: Mode::User,
         }
+    }
+
+    fn connected(ids: &[&str]) -> Status {
+        let mut status = status(AgentState::InSession);
+        status.sessions =
+            ids.iter().map(|id| SessionInfo { session: id.to_string(), address: format!("203.0.113.{id}"), started_unix: 1 }).collect();
+        status
+    }
+
+    #[test]
+    fn a_viewer_is_news_once_and_only_if_it_came_while_watching() {
+        let mut known = None;
+        // Whoever is there when the controller starts is on its window, not in a notification.
+        assert!(newly_connected(&mut known, Some(&connected(&["1"]))).is_empty());
+        assert!(newly_connected(&mut known, Some(&connected(&["1"]))).is_empty());
+
+        let new = newly_connected(&mut known, Some(&connected(&["1", "2", "3"])));
+        assert_eq!(new.iter().map(|s| s.session.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+        assert!(newly_connected(&mut known, Some(&connected(&["1", "2", "3"]))).is_empty(), "said once");
+
+        // One leaving is not news; one coming back under a new session is.
+        assert!(newly_connected(&mut known, Some(&connected(&["3"]))).is_empty());
+        assert_eq!(newly_connected(&mut known, Some(&connected(&["3", "4"]))).len(), 1);
+
+        // After losing the agent nothing is known again, so the first look is quiet again.
+        assert!(newly_connected(&mut known, None).is_empty());
+        assert!(newly_connected(&mut known, Some(&connected(&["5"]))).is_empty());
+        assert_eq!(newly_connected(&mut known, Some(&connected(&["5", "6"]))).len(), 1);
+    }
+
+    #[test]
+    fn the_notice_names_the_address_when_there_is_one() {
+        let mut session = SessionInfo { session: "s".into(), address: " 203.0.113.24 ".into(), started_unix: 1 };
+        let (title, body) = session_notice(&session, Lang::Ko);
+        assert_eq!(title, "원격 접속 시작");
+        assert!(body.starts_with("203.0.113.24에서 이 PC에 접속했습니다."), "{body}");
+        assert!(session_notice(&session, Lang::En).1.starts_with("203.0.113.24 is connected"));
+        session.address.clear();
+        assert!(session_notice(&session, Lang::Ko).1.starts_with("다른 PC에서"));
+        assert!(session_notice(&session, Lang::En).1.starts_with("Another machine"));
     }
 
     fn saved() -> Settings {
