@@ -120,6 +120,11 @@ impl Client {
         self.call(Request::SetPassword { password }).await
     }
 
+    /// The connection log, newest first.
+    pub async fn recent_log(&self) -> Result<LogReply, ControlError> {
+        self.call(Request::RecentLog).await
+    }
+
     /// Starts the event stream. Only the first call gets the receiver.
     pub async fn subscribe(&self) -> Result<Option<mpsc::UnboundedReceiver<Event>>, ControlError> {
         self.request(Request::Subscribe).await?;

@@ -1,0 +1,322 @@
+//! The connection log: who connected to this machine, who tried and failed, and for how long.
+//!
+//! It is kept in a file beside the configuration so that it survives the agent, and holds
+//! addresses and times only. Old entries are dropped after [`KEEP_FOR_SECS`]; when there are
+//! too many, failed attempts go first, so that someone hammering the password cannot push the
+//! record of real sessions out.
+
+use std::path::{Path, PathBuf};
+
+use lampodesk_control::{LogEntry, LogKind, LogReply};
+
+/// How long an entry is kept: 90 days.
+pub const KEEP_FOR_SECS: u64 = 90 * 24 * 60 * 60;
+/// Most entries kept.
+const MAX_ENTRIES: usize = 500;
+
+struct Record {
+    entry: LogEntry,
+    /// The session this entry is waiting on, while it is connected.
+    session: Option<String>,
+}
+
+pub struct History {
+    path: PathBuf,
+    /// Oldest first.
+    records: Vec<Record>,
+    /// Whether the last write failed, to complain about it once.
+    write_failed: bool,
+}
+
+fn shortened(text: &str) -> String {
+    text.chars().take(LogReply::MAX_TEXT_CHARS).collect()
+}
+
+impl History {
+    /// Reads the log kept at `path`. A session the file still shows as connected belongs to an
+    /// agent that stopped before the session ended; its end is unknown.
+    pub fn load(path: PathBuf, now: u64) -> Self {
+        let mut records = Vec::new();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                    match serde_json::from_str::<LogEntry>(line) {
+                        Ok(mut entry) => {
+                            if entry.ongoing {
+                                entry.ongoing = false;
+                                entry.reason = Some("the agent stopped before this session ended".into());
+                            }
+                            records.push(Record { entry, session: None });
+                        }
+                        Err(e) => log::warn!("skipping an unreadable line in {}: {e}", path.display()),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("could not read the connection log {}: {e}", path.display()),
+        }
+        let mut history = Self { path, records, write_failed: false };
+        history.prune(now);
+        history
+    }
+
+    pub fn session_started(&mut self, session: &str, address: &str, now: u64) {
+        self.records.push(Record {
+            entry: LogEntry {
+                kind: LogKind::Session,
+                at_unix: now,
+                address: shortened(address),
+                ongoing: true,
+                ended_unix: None,
+                reason: None,
+                recent_failures: None,
+            },
+            session: Some(session.to_string()),
+        });
+        self.changed(now);
+    }
+
+    pub fn session_ended(&mut self, session: &str, reason: &str, now: u64) {
+        let Some(record) = self.records.iter_mut().find(|r| r.session.as_deref() == Some(session)) else { return };
+        close(record, reason, now);
+        self.changed(now);
+    }
+
+    /// Ends every session still shown as connected: the host was stopped, which reports no
+    /// endings of its own.
+    pub fn close_all(&mut self, reason: &str, now: u64) {
+        let mut any = false;
+        for record in self.records.iter_mut().filter(|r| r.session.is_some()) {
+            close(record, reason, now);
+            any = true;
+        }
+        if any {
+            self.changed(now);
+        }
+    }
+
+    pub fn auth_failed(&mut self, address: &str, recent_failures: u32, now: u64) {
+        self.records.push(Record {
+            entry: LogEntry {
+                kind: LogKind::AuthFailed,
+                at_unix: now,
+                address: shortened(address),
+                ongoing: false,
+                ended_unix: None,
+                reason: None,
+                recent_failures: Some(recent_failures),
+            },
+            session: None,
+        });
+        self.changed(now);
+    }
+
+    /// The newest entries, newest first.
+    pub fn recent(&self) -> LogReply {
+        let entries: Vec<LogEntry> =
+            self.records.iter().rev().take(LogReply::MAX_ENTRIES).map(|r| r.entry.clone()).collect();
+        let older = (self.records.len() - entries.len()) as u32;
+        LogReply { entries, older }
+    }
+
+    fn changed(&mut self, now: u64) {
+        self.prune(now);
+        self.save();
+    }
+
+    fn prune(&mut self, now: u64) {
+        let oldest_kept = now.saturating_sub(KEEP_FOR_SECS);
+        // A session that is still connected stays however long it has been.
+        self.records.retain(|r| r.session.is_some() || r.entry.at_unix >= oldest_kept);
+        let mut excess = self.records.len().saturating_sub(MAX_ENTRIES);
+        if excess == 0 {
+            return;
+        }
+        self.records.retain(|r| {
+            let drop = excess > 0 && r.entry.kind != LogKind::Session;
+            excess -= drop as usize;
+            !drop
+        });
+        self.records.retain(|r| {
+            let drop = excess > 0 && r.session.is_none();
+            excess -= drop as usize;
+            !drop
+        });
+    }
+
+    fn save(&mut self) {
+        let mut text = String::new();
+        for record in &self.records {
+            match serde_json::to_string(&record.entry) {
+                Ok(line) => {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                Err(e) => log::warn!("could not encode a connection log entry: {e}"),
+            }
+        }
+        match write_private(&self.path, text.as_bytes()) {
+            Ok(()) => self.write_failed = false,
+            Err(e) => {
+                if !self.write_failed {
+                    log::warn!("could not write the connection log {}: {e}", self.path.display());
+                }
+                self.write_failed = true;
+            }
+        }
+    }
+}
+
+fn close(record: &mut Record, reason: &str, now: u64) {
+    record.session = None;
+    record.entry.ongoing = false;
+    record.entry.ended_unix = Some(now);
+    record.entry.reason = Some(shortened(reason));
+}
+
+/// Replaces the file in one step, readable by its owner only: it says who connected and when.
+/// On Windows the per-user profile directory already keeps other accounts out.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let partial = path.with_extension("partial");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&partial)?;
+    // The mode above only applies to a file that did not exist yet.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    drop(file);
+    std::fs::rename(&partial, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ldk-history-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("connections.jsonl")
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_session_is_shown_connected_until_it_ends() {
+        let path = path("session");
+        let mut history = History::load(path.clone(), 1_000);
+        history.session_started("s1", "203.0.113.24", 1_000);
+        let entry = history.recent().entries[0].clone();
+        assert_eq!((entry.kind, entry.ongoing, entry.ended_unix), (LogKind::Session, true, None));
+
+        history.session_ended("s1", "viewer disconnected", 1_600);
+        history.session_ended("s1", "said twice", 1_700);
+        history.session_ended("never-started", "ignored", 1_800);
+        let entries = history.recent().entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].ongoing, entries[0].ended_unix), (false, Some(1_600)));
+        assert_eq!(entries[0].reason.as_deref(), Some("viewer disconnected"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn the_log_survives_the_agent_and_never_keeps_a_ghost_session() {
+        let path = path("restart");
+        let mut history = History::load(path.clone(), 1_000);
+        history.auth_failed("198.51.100.7", 2, 1_000);
+        history.session_started("s1", "203.0.113.24", 1_010);
+        drop(history);
+
+        let history = History::load(path.clone(), 2_000);
+        let entries = history.recent().entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, LogKind::Session, "newest first");
+        assert!(!entries[0].ongoing, "nobody is connected to an agent that has only just started");
+        assert_eq!(entries[0].ended_unix, None, "and when it ended is not known");
+        assert!(entries[0].reason.is_some());
+        assert_eq!((entries[1].kind, entries[1].recent_failures), (LogKind::AuthFailed, Some(2)));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn stopping_the_host_ends_what_was_connected() {
+        let path = path("closeall");
+        let mut history = History::load(path.clone(), 0);
+        history.session_started("s1", "203.0.113.24", 10);
+        history.session_started("s2", "203.0.113.25", 20);
+        history.session_ended("s1", "viewer disconnected", 30);
+        history.close_all("sharing was stopped on this machine", 40);
+        let entries = history.recent().entries;
+        assert_eq!((entries[0].ended_unix, entries[1].ended_unix), (Some(40), Some(30)));
+        assert_eq!(entries[1].reason.as_deref(), Some("viewer disconnected"), "an ended session keeps its reason");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn old_entries_are_dropped_and_failures_go_before_sessions() {
+        let path = path("prune");
+        let mut history = History::load(path.clone(), 0);
+        history.session_started("old", "203.0.113.24", 0);
+        history.session_ended("old", "viewer disconnected", 5);
+        history.auth_failed("198.51.100.7", 1, KEEP_FOR_SECS);
+        assert_eq!(history.recent().entries.len(), 2, "exactly 90 days old is still kept");
+        history.auth_failed("198.51.100.7", 2, KEEP_FOR_SECS + 1);
+        let entries = history.recent().entries;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.kind == LogKind::AuthFailed), "the session from 90 days ago is gone");
+
+        let now = KEEP_FOR_SECS + 10;
+        history.session_started("kept", "203.0.113.24", now);
+        history.session_ended("kept", "viewer disconnected", now + 1);
+        for i in 0..(MAX_ENTRIES as u64 * 2) {
+            history.auth_failed("198.51.100.7", 5, now + 2 + i);
+        }
+        assert_eq!(history.records.len(), MAX_ENTRIES);
+        assert!(
+            history.records.iter().any(|r| r.entry.kind == LogKind::Session),
+            "a flood of failed attempts does not push a real session out"
+        );
+        let reply = history.recent();
+        assert_eq!(reply.entries.len(), LogReply::MAX_ENTRIES);
+        assert_eq!(reply.older as usize, MAX_ENTRIES - LogReply::MAX_ENTRIES);
+        assert!(reply.entries[0].at_unix > reply.entries[1].at_unix, "newest first");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn long_text_from_the_host_is_cut() {
+        let path = path("long");
+        let mut history = History::load(path.clone(), 0);
+        history.session_started("s", &"a".repeat(500), 1);
+        history.session_ended("s", &"r".repeat(500), 2);
+        let entry = &history.recent().entries[0];
+        assert_eq!(entry.address.chars().count(), LogReply::MAX_TEXT_CHARS);
+        assert_eq!(entry.reason.as_ref().unwrap().chars().count(), LogReply::MAX_TEXT_CHARS);
+        cleanup(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = path("mode");
+        let mut history = History::load(path.clone(), 0);
+        history.auth_failed("198.51.100.7", 1, 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        cleanup(&path);
+    }
+}

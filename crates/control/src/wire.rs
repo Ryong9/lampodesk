@@ -95,6 +95,59 @@ pub struct PasswordReply {
     pub generated: Option<String>,
 }
 
+/// What a connection attempt came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// A viewer proved the password and was connected.
+    Session,
+    /// A viewer started authenticating and did not prove the password.
+    AuthFailed,
+    /// Something a newer agent records and this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// One line of the connection log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub kind: LogKind,
+    /// When the attempt was made, in seconds since the Unix epoch.
+    pub at_unix: u64,
+    /// The viewer's address as the host sees it; may be a NAT's or a relay's.
+    pub address: String,
+    /// A session that is still connected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ongoing: bool,
+    /// When a session ended. Absent while it is connected, and for one whose end was never
+    /// recorded because the agent stopped first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_unix: Option<u64>,
+    /// Why a session ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For a failed attempt: how many this address has failed recently, this one included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_failures: Option<u32>,
+}
+
+/// Reply to `recent_log`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogReply {
+    /// Newest first.
+    pub entries: Vec<LogEntry>,
+    /// How many older entries the agent keeps and did not send.
+    #[serde(default)]
+    pub older: u32,
+}
+
+impl LogReply {
+    /// Most entries one reply carries, so that it fits in a line with room to spare.
+    pub const MAX_ENTRIES: usize = 200;
+    /// Longest address or reason an entry carries.
+    pub const MAX_TEXT_CHARS: usize = 80;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "req", rename_all = "snake_case")]
 pub enum Request {
@@ -328,6 +381,51 @@ mod tests {
         assert_eq!(decode_server_line(r#"{"event":"hologram","x":1}"#), ServerLine::Unknown);
         assert_eq!(decode_server_line("garbage"), ServerLine::Unknown);
         assert_eq!(decode_server_line(r#"{"id":1}"#), ServerLine::Unknown);
+    }
+
+    #[test]
+    fn log_entries_are_compact_and_tolerate_a_newer_agent() {
+        let failed = LogEntry {
+            kind: LogKind::AuthFailed,
+            at_unix: 1_795_000_000,
+            address: "198.51.100.7".into(),
+            ongoing: false,
+            ended_unix: None,
+            reason: None,
+            recent_failures: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({ "kind": "auth_failed", "at_unix": 1_795_000_000u64, "address": "198.51.100.7", "recent_failures": 3 })
+        );
+
+        let reply: LogReply = serde_json::from_value(json!({
+            "entries": [
+                { "kind": "session", "at_unix": 10, "address": "203.0.113.24", "ongoing": true },
+                { "kind": "consent_denied", "at_unix": 5, "address": "203.0.113.24", "by": "user" },
+            ],
+        }))
+        .unwrap();
+        assert!(reply.entries[0].ongoing);
+        assert_eq!(reply.entries[1].kind, LogKind::Other);
+        assert_eq!(reply.older, 0);
+    }
+
+    #[test]
+    fn a_full_log_reply_fits_in_one_line() {
+        let longest = "x".repeat(LogReply::MAX_TEXT_CHARS);
+        let entry = LogEntry {
+            kind: LogKind::AuthFailed,
+            at_unix: u64::MAX,
+            address: longest.clone(),
+            ongoing: true,
+            ended_unix: Some(u64::MAX),
+            reason: Some(longest),
+            recent_failures: Some(u32::MAX),
+        };
+        let reply = LogReply { entries: vec![entry; LogReply::MAX_ENTRIES], older: u32::MAX };
+        let line = encode_response(u64::MAX, &Ok(serde_json::to_value(reply).unwrap()));
+        assert!(line.len() < MAX_LINE_BYTES, "{} bytes", line.len());
     }
 
     #[test]

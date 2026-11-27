@@ -6,13 +6,14 @@
 
 mod agent;
 mod backend;
+mod history;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use lampodesk_control::{AgentState, Client, Handler, SettingsPatch, Status};
+use lampodesk_control::{AgentState, Client, Handler, LogKind, SettingsPatch, Status};
 use lampodesk_core::config::{format_device_id, Config};
 
 #[derive(Parser)]
@@ -49,6 +50,8 @@ enum Ctl {
     Off,
     /// Show the settings. Secrets are never shown.
     Settings,
+    /// Show who connected to this machine and who tried and failed, newest first.
+    Log,
     /// Point the agent at a signaling server.
     SetSignalUrl { url: String },
     /// Replace the access password with one typed at a prompt.
@@ -159,6 +162,31 @@ async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
             println!("Input:           {}", if settings.allow_input { "allowed" } else { "not allowed" });
             println!("Clipboard:       {}", if settings.allow_clipboard { "allowed" } else { "not allowed" });
             println!("Receiving files: {}", if settings.allow_file_transfer { "allowed" } else { "not allowed" });
+        }
+        Ctl::Log => {
+            let log = client.recent_log().await?;
+            if log.entries.is_empty() {
+                println!("Nothing has been logged yet.");
+            }
+            for entry in &log.entries {
+                let what = match entry.kind {
+                    LogKind::Session if entry.ongoing => "connected, still on".to_string(),
+                    LogKind::Session => match entry.ended_unix {
+                        Some(ended) => format!("connected for {} s", ended.saturating_sub(entry.at_unix)),
+                        None => "connected".to_string(),
+                    },
+                    LogKind::AuthFailed => match entry.recent_failures {
+                        Some(count) => format!("wrong password ({count} recently)"),
+                        None => "wrong password".to_string(),
+                    },
+                    LogKind::Other => "other".to_string(),
+                };
+                let reason = entry.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                println!("{}  {:<40} {what}{reason}", entry.at_unix, entry.address);
+            }
+            if log.older > 0 {
+                println!("... and {} older entries", log.older);
+            }
         }
         Ctl::SetSignalUrl { url } => {
             let settings = client.set_settings(SettingsPatch { signal_url: Some(url), ..Default::default() }).await?;

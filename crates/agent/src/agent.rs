@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::backend::{BackendEvent, HostBackend};
+use crate::history::History;
 
 pub struct Agent {
     me: Weak<Agent>,
@@ -34,6 +35,16 @@ struct Inner {
     sessions: Vec<SessionInfo>,
     /// Counts starts and stops of the backend. An event from an earlier start is stale.
     generation: u64,
+    history: History,
+}
+
+/// The connection log lives beside the configuration.
+fn history_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connections.jsonl")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn internal(e: anyhow::Error) -> ControlError {
@@ -59,6 +70,7 @@ impl Agent {
             log::info!("created a new host identity in {}", config_path.display());
         }
         let resume = config.host.sharing && backend.supported();
+        let history = History::load(history_path(config_path), unix_now());
         let agent = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             config_path: config_path.to_path_buf(),
@@ -70,6 +82,7 @@ impl Agent {
                 detail: None,
                 sessions: Vec::new(),
                 generation: 0,
+                history,
             }),
         });
         if resume {
@@ -136,6 +149,8 @@ impl Agent {
         inner.generation += 1;
         self.backend.stop();
         inner.sessions.clear();
+        // A stopped host reports no endings of its own.
+        inner.history.close_all("sharing was stopped on this machine", unix_now());
         inner.state = AgentState::Off;
         inner.detail = None;
         self.emit_state(&inner);
@@ -170,13 +185,15 @@ impl Agent {
                 inner.detail = Some(reason);
             }
             BackendEvent::SessionStarted { session, address } => {
-                let started_unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let started_unix = unix_now();
+                inner.history.session_started(&session, &address, started_unix);
                 let info = SessionInfo { session, address, started_unix };
                 inner.sessions.push(info.clone());
                 inner.state = AgentState::InSession;
                 let _ = self.events.send(Event::SessionStarted(info));
             }
             BackendEvent::SessionEnded { session, reason } => {
+                inner.history.session_ended(&session, &reason, unix_now());
                 inner.sessions.retain(|s| s.session != session);
                 if inner.sessions.is_empty() && inner.state == AgentState::InSession {
                     inner.state = AgentState::Waiting;
@@ -184,6 +201,7 @@ impl Agent {
                 let _ = self.events.send(Event::SessionEnded { session, reason });
             }
             BackendEvent::AuthFailed { address, recent_failures } => {
+                inner.history.auth_failed(&address, recent_failures, unix_now());
                 let _ = self.events.send(Event::AuthFailed { address, recent_failures });
                 return;
             }
@@ -303,7 +321,8 @@ impl Handler for Agent {
                 self.backend.disconnect(Some(&session));
                 Ok(json!({}))
             }
-            Request::AnswerConsent { .. } | Request::RecentLog => {
+            Request::RecentLog => reply(self.inner.lock().unwrap().history.recent()),
+            Request::AnswerConsent { .. } => {
                 Err(ControlError::new(ControlError::NOT_IMPLEMENTED, "this agent does not do that yet"))
             }
             // The connection answers these itself.
@@ -321,6 +340,8 @@ impl Handler for Agent {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use lampodesk_control::{LogEntry, LogKind, LogReply};
 
     use super::*;
     use crate::backend::Unsupported;
@@ -583,9 +604,62 @@ mod tests {
     async fn requests_this_agent_does_not_do_yet_say_so() {
         let path = seeded("later", false);
         let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
-        for request in [Request::RecentLog, Request::AnswerConsent { session: "s".into(), allow: true }] {
-            assert_eq!(agent.handle(request).await.unwrap_err().code, ControlError::NOT_IMPLEMENTED);
+        let request = Request::AnswerConsent { session: "s".into(), allow: true };
+        assert_eq!(agent.handle(request).await.unwrap_err().code, ControlError::NOT_IMPLEMENTED);
+        cleanup(&path);
+    }
+
+    async fn log_of(agent: &Agent) -> LogReply {
+        serde_json::from_value(agent.handle(Request::RecentLog).await.unwrap()).unwrap()
+    }
+
+    /// Waits until the newest log entry satisfies `want`.
+    async fn log_settles(agent: &Agent, want: impl Fn(&LogEntry) -> bool) -> LogReply {
+        for _ in 0..200 {
+            let log = log_of(agent).await;
+            if log.entries.first().is_some_and(&want) {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        panic!("the log never got there: {:?}", log_of(agent).await);
+    }
+
+    #[tokio::test]
+    async fn connections_and_failed_attempts_are_logged() {
+        let path = seeded("log", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        assert!(log_of(&agent).await.entries.is_empty());
+
+        fake.send(BackendEvent::Registered);
+        fake.send(BackendEvent::AuthFailed { address: "198.51.100.7".into(), recent_failures: 1 });
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        let log = log_settles(&agent, |e| e.kind == LogKind::Session && e.ongoing).await;
+        assert_eq!(log.entries.len(), 2);
+        assert_eq!(log.entries[0].address, "203.0.113.24");
+        assert_eq!((log.entries[1].kind, log.entries[1].recent_failures), (LogKind::AuthFailed, Some(1)));
+
+        fake.send(BackendEvent::SessionEnded { session: "s1".into(), reason: "viewer disconnected".into() });
+        let log = log_settles(&agent, |e| !e.ongoing).await;
+        assert_eq!(log.entries[0].reason.as_deref(), Some("viewer disconnected"));
+        assert!(log.entries[0].ended_unix.is_some());
+
+        // Switching sharing off stops the host, which reports no endings of its own.
+        fake.send(BackendEvent::SessionStarted { session: "s2".into(), address: "203.0.113.24".into() });
+        log_settles(&agent, |e| e.ongoing).await;
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        let log = log_of(&agent).await;
+        assert_eq!(log.entries.len(), 3);
+        assert!(!log.entries[0].ongoing && log.entries[0].ended_unix.is_some());
+        drop(agent);
+
+        // The log outlives the agent, and holds no secret.
+        let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        assert_eq!(log_of(&agent).await.entries.len(), 3);
+        let stored = std::fs::read_to_string(history_path(&path)).unwrap();
+        let password = Config::load(&path).unwrap().host.password;
+        assert!(!stored.contains(&password) && !stored.contains("password") && !stored.contains("token"), "{stored}");
         cleanup(&path);
     }
 
