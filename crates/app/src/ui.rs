@@ -139,6 +139,8 @@ pub struct Controller {
     consent_seen: Option<String>,
     /// The request an answer was sent for and has not been confirmed yet.
     consent_answered: Option<String>,
+    /// The request on screen and since when, to keep its buttons from taking a click at once.
+    consent_showing: Option<(String, std::time::Instant)>,
     consent_note: Option<Note>,
     /// The tray icon, where there is one. With it, closing the window only hides it.
     tray: Option<Tray>,
@@ -168,6 +170,7 @@ impl Controller {
             log_note: None,
             consent_seen: None,
             consent_answered: None,
+            consent_showing: None,
             consent_note: None,
             tray: None,
             quitting: false,
@@ -894,15 +897,23 @@ impl Controller {
         let waiting: &[ConsentInfo] = snapshot.status.as_ref().map(|s| s.consent_requests.as_slice()).unwrap_or(&[]);
         let Some(request) = waiting.first() else {
             self.consent_answered = None;
+            self.consent_showing = None;
             self.consent_note = None;
             return;
         };
+        // Counted from when this request, not the window, came up: answering one brings the
+        // next one up in its place.
+        if self.consent_showing.as_ref().map(|(session, _)| session.as_str()) != Some(request.session.as_str()) {
+            self.consent_showing = Some((request.session.clone(), std::time::Instant::now()));
+        }
+        let armed = self.consent_showing.as_ref().is_some_and(|(_, since)| model::consent_armed(since.elapsed()));
         // Keeps the countdown moving.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
         let now_unix = u64::try_from(chrono::Local::now().timestamp()).unwrap_or(0);
         let left = model::seconds_left(request, now_unix);
-        let sent = self.consent_answered.as_deref() == Some(request.session.as_str());
+        // "Sent" is how the buttons are told not to take a click.
+        let sent = !armed || self.consent_answered.as_deref() == Some(request.session.as_str());
         let frame = Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0, LINE))

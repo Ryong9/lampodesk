@@ -194,7 +194,15 @@ pub fn format_duration(secs: u64, lang: Lang) -> String {
 
 /// Words one log entry. `now` also says which time zone the times are shown in.
 pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -> LogRow {
-    let when = match i64::try_from(entry.at_unix).ok().and_then(|at| now.timezone().timestamp_opt(at, 0).single()) {
+    // A time the calendar can hold but only just (the last hours it reaches) makes the library
+    // panic when asked for its date. Nothing real is anywhere near; a time past the year 9999 is
+    // shown as the number it is.
+    const LATEST: i64 = 253_402_300_799;
+    let when = match i64::try_from(entry.at_unix)
+        .ok()
+        .filter(|at| *at <= LATEST)
+        .and_then(|at| now.timezone().timestamp_opt(at, 0).single())
+    {
         Some(at) => format_when(&at, now, lang),
         None => entry.at_unix.to_string(),
     };
@@ -228,6 +236,19 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
         LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
     };
     LogRow { when, address: entry.address.clone(), result, tone, duration, note: entry.reason.clone() }
+}
+
+/// How long a request to connect has to be on screen before its buttons take a click.
+///
+/// The window comes to the front by itself, under wherever the pointer happens to be, and when
+/// one request is answered the next one appears in the same place with "Allow" where "Allow"
+/// was. A click meant for something else, or the second half of a double click, would let a
+/// viewer in that nobody looked at.
+pub const CONSENT_ARMING: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Whether a request that has been showing for `shown` may be answered yet.
+pub fn consent_armed(shown: std::time::Duration) -> bool {
+    shown >= CONSENT_ARMING
 }
 
 /// Seconds left to answer a waiting viewer before the host refuses it.
@@ -415,6 +436,23 @@ mod tests {
         assert_eq!(granted(&saved(), Lang::En).len(), 3, "the screen, input and the clipboard; not files");
         let view_only = Settings { allow_input: false, allow_clipboard: false, ..saved() };
         assert_eq!(granted(&view_only, Lang::Ko), vec!["이 PC의 화면 보기"]);
+    }
+
+    #[test]
+    fn a_request_takes_no_click_in_its_first_second_and_times_beyond_the_calendar_do_not_panic() {
+        use std::time::Duration;
+        assert!(!consent_armed(Duration::ZERO));
+        assert!(!consent_armed(Duration::from_millis(999)));
+        assert!(consent_armed(CONSENT_ARMING));
+
+        for at_unix in [u64::MAX, i64::MAX as u64, 253_402_300_800, 8_210_298_412_799] {
+            let row = log_row(&entry(LogKind::Session, at_unix), &now(), Lang::Ko);
+            assert_eq!(row.when, at_unix.to_string());
+        }
+        // The latest time that is still shown as a date is, without a panic; and an ordinary far
+        // one reads as its year.
+        let _ = log_row(&entry(LogKind::Session, 253_402_300_799), &now(), Lang::Ko);
+        assert!(log_row(&entry(LogKind::Session, 4_102_444_800), &now(), Lang::Ko).when.contains("2100"));
     }
 
     #[test]

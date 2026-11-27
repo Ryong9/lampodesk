@@ -15,6 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+# The user this process runs as, to tell its own socket and agent from somebody else's.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Only what the named pipe needs: its access control and the identity of whoever is on it.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

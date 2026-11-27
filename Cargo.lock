@@ -2443,6 +2443,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dirs 6.0.0",
+ "libc",
  "log",
  "serde",
  "serde_json",
