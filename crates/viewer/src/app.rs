@@ -62,11 +62,17 @@ pub struct Options {
     pub test_pointer: Option<(f32, f32)>,
     /// Close the window after this many presented pictures.
     pub exit_after: Option<u64>,
+    /// Test hook: minimise the window after this many presented pictures, and bring it back
+    /// ten seconds later. Pictures are not presented while it is away, so with `exit_after`
+    /// the run only ends if they are again afterwards.
+    pub test_minimize_after: Option<u64>,
     /// Where the window keeps what it remembers between sessions. `None` remembers nothing.
     pub prefs_path: Option<PathBuf>,
 }
 
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the `test_minimize_after` hook keeps the window minimised before bringing it back.
+const TEST_HIDDEN_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Stats {
@@ -105,6 +111,10 @@ struct App {
     pointer_on_ui: bool,
     /// The pointer shown while it is there.
     ui_cursor: CursorIcon,
+    /// When the interface asked to be drawn again, if it did.
+    overlay_wake_at: Option<Instant>,
+    /// When the `test_minimize_after` hook brings the window back.
+    test_restore_at: Option<Instant>,
     /// The remote machine's pointer image, to put back when the pointer returns to the picture.
     /// `None` means the remote pointer is hidden.
     remote_cursor: Option<CustomCursor>,
@@ -148,6 +158,8 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         modifiers: ModifiersState::empty(),
         pointer_on_ui: false,
         ui_cursor: CursorIcon::Default,
+        overlay_wake_at: None,
+        test_restore_at: None,
         remote_cursor: None,
     };
     event_loop.run_app(&mut app)?;
@@ -236,13 +248,20 @@ impl App {
             window.request_redraw();
         }
         // Nothing else may happen before then: a still remote screen sends no pictures.
-        if let Some(at) = painted.wake_at {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
-        }
+        self.overlay_wake_at = painted.wake_at;
+        self.schedule_wake(event_loop);
         for action in painted.actions {
             self.act(event_loop, action);
         }
         Some(painted.overlay)
+    }
+
+    /// Sleeps until the next event, or until the earliest time something asked to be woken at.
+    fn schedule_wake(&self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(match [self.overlay_wake_at, self.test_restore_at].into_iter().flatten().min() {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn update_pointer_target(&mut self) {
@@ -362,6 +381,13 @@ impl App {
                 }
             }
         }
+        if self.options.test_minimize_after == Some(self.presented) {
+            if let Some(window) = &self.window {
+                window.set_minimized(true);
+            }
+            self.test_restore_at = Some(Instant::now() + TEST_HIDDEN_FOR);
+            self.schedule_wake(event_loop);
+        }
         if self.options.exit_after.is_some_and(|n| self.presented >= n) {
             event_loop.exit();
         }
@@ -463,9 +489,17 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        // The time a frame asked to be woken at has come: draw once, then sleep as usual.
+        // A time something asked to be woken at has come: draw once, then sleep as usual.
+        // Whatever still needs waking asks again when it is drawn.
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            self.overlay_wake_at = None;
+            if self.test_restore_at.is_some_and(|at| Instant::now() >= at) {
+                self.test_restore_at = None;
+                if let Some(window) = &self.window {
+                    window.set_minimized(false);
+                }
+            }
+            self.schedule_wake(event_loop);
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -531,10 +565,12 @@ impl ApplicationHandler<UiEvent> for App {
                     renderer.render(overlay);
                 }
             }
-            WindowEvent::RedrawRequested => {
-                let overlay = self.paint_overlay(event_loop);
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.render(overlay);
+            // Also shows a picture that arrived while the window could not be drawn to: the
+            // remote screen may have stood still since, and no newer one will come to show it.
+            WindowEvent::RedrawRequested => self.present_latest(event_loop),
+            WindowEvent::Occluded(false) => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             WindowEvent::Focused(false) => {

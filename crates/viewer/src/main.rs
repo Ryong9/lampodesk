@@ -34,6 +34,10 @@ struct Cli {
     /// Close after displaying this many pictures.
     #[arg(long, global = true)]
     exit_after: Option<u64>,
+    /// Test hook: minimise the window once this many pictures have been displayed. A window
+    /// that is not showing must not cost memory for the pictures that keep arriving.
+    #[arg(long, global = true, hide = true)]
+    test_minimize_after: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -85,9 +89,21 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Connect { id, view_only, test_pointer, test_send_file } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
-            connect(config_path, id, view_only, test_pointer, test_send_file, cli.software_decoder, cli.snapshot, cli.exit_after)
+            connect(
+                config_path,
+                id,
+                view_only,
+                test_pointer,
+                test_send_file,
+                cli.software_decoder,
+                cli.snapshot,
+                cli.exit_after,
+                cli.test_minimize_after,
+            )
         }
-        Command::Play { file, fps } => play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after),
+        Command::Play { file, fps } => {
+            play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after, cli.test_minimize_after)
+        }
         Command::Bench { file } => bench(file, cli.software_decoder),
     }
 }
@@ -122,6 +138,7 @@ fn connect(
     force_software: bool,
     snapshot: Option<(PathBuf, u64)>,
     exit_after: Option<u64>,
+    test_minimize_after: Option<u64>,
 ) -> Result<()> {
     let config = lampodesk_core::config::Config::load(&config_path)?;
     let prefs_path = prefs::path(&config_path);
@@ -166,6 +183,7 @@ fn connect(
         test_send_file,
         snapshot,
         exit_after,
+        test_minimize_after,
         prefs_path: Some(prefs_path),
     };
     let ui_exit = app::run(event_loop, options, shared)?;
@@ -243,6 +261,7 @@ fn play(
     force_software: bool,
     snapshot: Option<(PathBuf, u64)>,
     exit_after: Option<u64>,
+    test_minimize_after: Option<u64>,
 ) -> Result<()> {
     let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
     let units = split_access_units(&data);
@@ -283,6 +302,7 @@ fn play(
         test_send_file: None,
         snapshot,
         exit_after,
+        test_minimize_after,
         // Playing a file back belongs to no configuration.
         prefs_path: None,
     };
