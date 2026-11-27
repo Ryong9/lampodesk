@@ -12,7 +12,10 @@ use std::time::Duration;
 
 /// Larger clips are not synchronised. A megabyte of text is already far beyond normal use, and
 /// an unbounded clip would stall the control channel that input shares.
-pub const MAX_CLIP_BYTES: usize = 1024 * 1024;
+/// One data channel message has to hold it ([`crate::peer::MAX_MESSAGE_BYTES`]); longer text
+/// is not synchronised. It used to be a megabyte, which no message could carry, and copying
+/// that much ended the session.
+pub const MAX_CLIP_BYTES: usize = 56 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Decides what to send and what to ignore. Separate from the OS clipboard so it can be tested.
@@ -63,7 +66,13 @@ impl ClipboardSync {
             let mut state = ClipState::new(clipboard.get_text().unwrap_or_default());
             loop {
                 match from_owner.recv_timeout(POLL_INTERVAL) {
-                    Ok(remote) => {
+                    Ok(mut remote) => {
+                        // Only the newest of what has arrived is worth setting; a peer that
+                        // sends faster than the clipboard can be set would otherwise have all
+                        // of it wait here.
+                        while let Ok(newer) = from_owner.try_recv() {
+                            remote = newer;
+                        }
                         if let Some(text) = state.accept_remote(&remote) {
                             if let Err(e) = clipboard.set_text(text) {
                                 log::debug!("could not set the clipboard: {e}");

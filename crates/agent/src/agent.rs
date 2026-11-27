@@ -33,6 +33,9 @@ struct Inner {
     state: AgentState,
     detail: Option<String>,
     sessions: Vec<SessionInfo>,
+    /// Whether the signaling server knows this machine right now. A session goes on without
+    /// that, but nobody new can connect, and the state must not say "waiting" then.
+    registered: bool,
     /// Viewers that proved the password and wait for this machine's user.
     consents: Vec<ConsentInfo>,
     /// Counts starts and stops of the backend. An event from an earlier start is stale.
@@ -83,6 +86,7 @@ impl Agent {
                 state: AgentState::Off,
                 detail: None,
                 sessions: Vec::new(),
+                registered: false,
                 consents: Vec::new(),
                 generation: 0,
                 history,
@@ -125,6 +129,7 @@ impl Agent {
             let mut inner = self.inner.lock().unwrap();
             inner.generation += 1;
             inner.sessions.clear();
+            inner.registered = false;
             inner.consents.clear();
             match self.backend.start(&inner.config, tx) {
                 Ok(()) => {
@@ -154,6 +159,7 @@ impl Agent {
         inner.generation += 1;
         self.backend.stop();
         inner.sessions.clear();
+        inner.registered = false;
         inner.consents.clear();
         // A stopped host reports no endings of its own.
         inner.history.close_all("sharing was stopped on this machine", unix_now());
@@ -177,11 +183,13 @@ impl Agent {
         }
         match event {
             BackendEvent::Registered => {
+                inner.registered = true;
                 inner.state = if inner.sessions.is_empty() { AgentState::Waiting } else { AgentState::InSession };
                 inner.detail = None;
             }
             // A session is peer to peer and outlives the signaling connection.
             BackendEvent::Reconnecting => {
+                inner.registered = false;
                 if inner.sessions.is_empty() {
                     inner.state = AgentState::Connecting;
                 }
@@ -202,7 +210,8 @@ impl Agent {
                 inner.history.session_ended(&session, &reason, unix_now());
                 inner.sessions.retain(|s| s.session != session);
                 if inner.sessions.is_empty() && inner.state == AgentState::InSession {
-                    inner.state = AgentState::Waiting;
+                    // "Waiting" only if a viewer could in fact connect now.
+                    inner.state = if inner.registered { AgentState::Waiting } else { AgentState::Connecting };
                 }
                 let _ = self.events.send(Event::SessionEnded { session, reason });
             }
@@ -253,16 +262,24 @@ impl Agent {
                 "sharing this machine's screen is not available in this build",
             ));
         }
-        self.update_config(|config| config.host.sharing = on)?;
+        if !on {
+            // Off takes effect first and is written down second. Were it the other way round, a
+            // configuration that could not be written (a full disk, a locked file) would leave
+            // the machine shared after its user had switched sharing off.
+            if self.inner.lock().unwrap().state != AgentState::Off {
+                self.halt();
+            }
+            return self.update_config(|config| config.host.sharing = false);
+        }
+        self.update_config(|config| config.host.sharing = true)?;
         let state = self.inner.lock().unwrap().state;
-        match (on, state) {
-            (true, AgentState::Off) => self.begin(),
+        match state {
+            AgentState::Off => self.begin(),
             // Sharing is on but not working. Asking again is how the user retries.
-            (true, AgentState::Error) => {
+            AgentState::Error => {
                 self.halt();
                 self.begin();
             }
-            (false, state) if state != AgentState::Off => self.halt(),
             _ => {}
         }
         Ok(())
@@ -487,13 +504,42 @@ mod tests {
 
         // Losing the signaling server does not end a session that is already peer to peer.
         fake.send(BackendEvent::Reconnecting);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(agent.status().state, AgentState::InSession);
+        // When that session ends the machine is not waiting for viewers, though: none can
+        // reach it until the server knows it again.
         fake.send(BackendEvent::SessionEnded { session: "s1".into(), reason: "viewer disconnected".into() });
-        let status = settle(&agent, AgentState::Waiting).await;
+        let status = settle(&agent, AgentState::Connecting).await;
         assert!(status.sessions.is_empty());
+        fake.send(BackendEvent::Registered);
+        settle(&agent, AgentState::Waiting).await;
 
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
         let status = agent.status();
         assert_eq!((status.state, status.sharing), (AgentState::Off, false));
+        assert_eq!(fake.0.lock().unwrap().stops, 1);
+        cleanup(&path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sharing_stops_even_when_switching_it_off_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = seeded("offwrite", false);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        fake.send(BackendEvent::Registered);
+        settle(&agent, AgentState::Waiting).await;
+
+        // A directory that takes no new files: the configuration cannot be rewritten.
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = agent.handle(Request::SetSharing { on: false }).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(outcome.is_err(), "the caller is told that it could not be saved");
+        assert_eq!(agent.status().state, AgentState::Off, "and the machine is not shared all the same");
         assert_eq!(fake.0.lock().unwrap().stops, 1);
         cleanup(&path);
     }

@@ -11,7 +11,6 @@ mod rtp;
 mod session;
 
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -34,6 +33,10 @@ struct Cli {
     /// Close after displaying this many pictures.
     #[arg(long, global = true)]
     exit_after: Option<u64>,
+    /// Test hook: minimise the window once this many pictures have been displayed. A window
+    /// that is not showing must not cost memory for the pictures that keep arriving.
+    #[arg(long, global = true, hide = true)]
+    test_minimize_after: Option<u64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -82,13 +85,40 @@ fn parse_snapshot(value: &str) -> Result<(PathBuf, u64), String> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     lampodesk_core::logging::init(None);
+    // A viewer showing a 4K screen uses well under a gigabyte.
+    lampodesk_guard::watch("lampodesk-viewer", 3072);
     match cli.command {
         Command::Connect { id, view_only, test_pointer, test_send_file } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
-            connect(config_path, id, view_only, test_pointer, test_send_file, cli.software_decoder, cli.snapshot, cli.exit_after)
+            connect(
+                config_path,
+                id,
+                view_only,
+                test_pointer,
+                test_send_file,
+                cli.software_decoder,
+                cli.snapshot,
+                cli.exit_after,
+                cli.test_minimize_after,
+            )
         }
-        Command::Play { file, fps } => play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after),
+        Command::Play { file, fps } => {
+            play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after, cli.test_minimize_after)
+        }
         Command::Bench { file } => bench(file, cli.software_decoder),
+    }
+}
+
+/// Closes the window if the thread holding it dies by panicking. Such a thread says nothing on
+/// its way out, and the window would stay as it was: a picture that no longer moves, with the
+/// keyboard and mouse still going to the host.
+struct QuitIfPanicking(winit::event_loop::EventLoopProxy<app::UiEvent>, &'static str);
+
+impl Drop for QuitIfPanicking {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send_event(app::UiEvent::Quit(format!("the {} stopped unexpectedly", self.1)));
+        }
     }
 }
 
@@ -98,6 +128,11 @@ fn main() -> Result<()> {
 fn read_password() -> Result<String> {
     use std::io::IsTerminal;
     if let Ok(password) = std::env::var("LAMPODESK_PASSWORD") {
+        // Taken out of the environment at once: it has no business in what any program started
+        // from here on would inherit, or in a listing of this process.
+        // SAFETY: no other thread exists yet; this runs before any is started.
+        unsafe { std::env::remove_var("LAMPODESK_PASSWORD") };
+        anyhow::ensure!(!password.is_empty(), "a password is required");
         return Ok(password);
     }
     let line = if std::io::stdin().is_terminal() {
@@ -122,6 +157,7 @@ fn connect(
     force_software: bool,
     snapshot: Option<(PathBuf, u64)>,
     exit_after: Option<u64>,
+    test_minimize_after: Option<u64>,
 ) -> Result<()> {
     let config = lampodesk_core::config::Config::load(&config_path)?;
     let prefs_path = prefs::path(&config_path);
@@ -134,13 +170,14 @@ fn connect(
 
     let shared = Shared::new();
     let event_loop = app::event_loop()?;
-    let (units_tx, units_rx) = mpsc::channel::<AccessUnit>();
+    let (units_tx, units_rx) = pipeline::unit_queue();
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<app::Outgoing>();
 
-    let waker = app::frame_waker(event_loop.create_proxy());
+    let waker = app::frame_waker(event_loop.create_proxy(), shared.clone());
     let decoder_shared = shared.clone();
     let decoder_quit = event_loop.create_proxy();
     std::thread::Builder::new().name("decode".into()).spawn(move || {
+        let _guard = QuitIfPanicking(decoder_quit.clone(), "decoder");
         if let Err(e) = pipeline::run_decoder(units_rx, decoder_shared, force_software, waker) {
             let _ = decoder_quit.send_event(app::UiEvent::Quit(format!("decoder failed: {e:#}")));
         }
@@ -149,6 +186,7 @@ fn connect(
     let session_shared = shared.clone();
     let ui = event_loop.create_proxy();
     let network = std::thread::Builder::new().name("network".into()).spawn(move || -> Result<String> {
+        let _guard = QuitIfPanicking(ui.clone(), "network session");
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let quit = ui.clone();
         let params = session::Params { config, device_id, password, view_only };
@@ -166,6 +204,7 @@ fn connect(
         test_send_file,
         snapshot,
         exit_after,
+        test_minimize_after,
         prefs_path: Some(prefs_path),
     };
     let ui_exit = app::run(event_loop, options, shared)?;
@@ -243,6 +282,7 @@ fn play(
     force_software: bool,
     snapshot: Option<(PathBuf, u64)>,
     exit_after: Option<u64>,
+    test_minimize_after: Option<u64>,
 ) -> Result<()> {
     let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
     let units = split_access_units(&data);
@@ -251,9 +291,9 @@ fn play(
 
     let shared = Shared::new();
     let event_loop = app::event_loop()?;
-    let (tx, rx) = mpsc::channel::<AccessUnit>();
+    let (tx, rx) = pipeline::unit_queue();
 
-    let waker = app::frame_waker(event_loop.create_proxy());
+    let waker = app::frame_waker(event_loop.create_proxy(), shared.clone());
     let decoder_shared = shared.clone();
     let quit = event_loop.create_proxy();
     std::thread::Builder::new().name("decode".into()).spawn(move || {
@@ -270,7 +310,9 @@ fn play(
             if tx.send(AccessUnit { data: unit.clone(), received: Instant::now() }).is_err() {
                 break;
             }
-            next += interval;
+            // After a stall, carry on from now: sending everything that was missed at once
+            // would not be the stream it stands in for.
+            next = (next + interval).max(Instant::now());
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     })?;
@@ -283,6 +325,7 @@ fn play(
         test_send_file: None,
         snapshot,
         exit_after,
+        test_minimize_after,
         // Playing a file back belongs to no configuration.
         prefs_path: None,
     };

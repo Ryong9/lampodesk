@@ -306,7 +306,8 @@ pub(crate) enum Event {
     LocalCandidate(RTCIceCandidateInit),
     State(RTCPeerConnectionState),
     Opened(&'static str),
-    Message(&'static str, Envelope),
+    /// A message from the viewer, with its place in [`peer::message_room`].
+    Message(&'static str, Envelope, tokio::sync::OwnedSemaphorePermit),
     ChannelClosed(&'static str),
     /// The capture thread has finished, with an error if it failed.
     VideoEnded(Option<String>),
@@ -336,14 +337,55 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
+/// The most pixel data sent for a mouse pointer: what one message holds, with room for the rest
+/// of it. A pointer of 96x96 fits as it is.
+const MAX_CURSOR_BYTES: usize = peer::MAX_MESSAGE_BYTES - 1024;
+
+/// Makes a pointer image small enough to send by keeping every second (third, ...) pixel. The
+/// viewer then shows a smaller pointer than the host has, which is better than none, and better
+/// than what it was: a message too large for the channel, which ended the session.
+fn fit_cursor(shape: proto::CursorShape, max_bytes: usize) -> proto::CursorShape {
+    let (w, h) = (shape.width as usize, shape.height as usize);
+    // Hidden, or not what it says it is: passed on as it came, for the viewer to judge.
+    if shape.rgba.len() <= max_bytes || w == 0 || h == 0 || shape.rgba.len() != w * h * 4 {
+        return shape;
+    }
+    let step = (2..).find(|step| w.div_ceil(*step) * h.div_ceil(*step) * 4 <= max_bytes).expect("a step this large exists");
+    let (small_w, small_h) = (w.div_ceil(step), h.div_ceil(step));
+    let mut rgba = Vec::with_capacity(small_w * small_h * 4);
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            let at = (y * w + x) * 4;
+            rgba.extend_from_slice(&shape.rgba[at..at + 4]);
+        }
+    }
+    proto::CursorShape {
+        width: small_w as u32,
+        height: small_h as u32,
+        hot_x: (shape.hot_x as usize / step).min(small_w - 1) as u32,
+        hot_y: (shape.hot_y as usize / step).min(small_h - 1) as u32,
+        rgba,
+    }
+}
+
 /// Forwards one data channel's events into the session's event queue.
-fn pump_channel(label: &'static str, dc: Arc<dyn DataChannel>, events: mpsc::UnboundedSender<Event>) {
+fn pump_channel(
+    label: &'static str,
+    dc: Arc<dyn DataChannel>,
+    events: mpsc::UnboundedSender<Event>,
+    room: Arc<tokio::sync::Semaphore>,
+) {
     tokio::spawn(async move {
         while let Some(event) = dc.poll().await {
             let forwarded = match event {
                 DataChannelEvent::OnOpen => events.send(Event::Opened(label)),
                 DataChannelEvent::OnMessage(message) => match Envelope::decode_bytes(&message.data) {
-                    Ok(envelope) => events.send(Event::Message(label, envelope)),
+                    Ok(envelope) => {
+                        // Waits here while the session is behind, and the channel is not read
+                        // meanwhile, so the sender is slowed down instead of this side filling up.
+                        let Ok(held) = room.clone().acquire_owned().await else { break };
+                        events.send(Event::Message(label, envelope, held))
+                    }
                     Err(e) => {
                         log::debug!("undecodable message on '{label}': {e}");
                         Ok(())
@@ -426,11 +468,11 @@ pub(crate) async fn run(
     let config = &shared.config;
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
 
-    let bitrates = Bitrates {
-        start: config.host.start_bitrate_kbps as u64 * 1000,
-        min: config.host.min_bitrate_kbps as u64 * 1000,
-        max: config.host.max_bitrate_kbps as u64 * 1000,
-    };
+    // A configuration with the smallest above the largest made the rate control panic, for
+    // every viewer that connected, while the host went on saying it was waiting.
+    let max = (config.host.max_bitrate_kbps as u64).max(1) * 1000;
+    let min = (config.host.min_bitrate_kbps as u64 * 1000).min(max);
+    let bitrates = Bitrates { start: (config.host.start_bitrate_kbps as u64 * 1000).clamp(min, max), min, max };
     let Peer { pc, target_bitrate } =
         peer::build_peer(&config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
     // Anything below that fails before the session proper must not leave the connection open.
@@ -477,9 +519,10 @@ pub(crate) async fn run(
         .create_data_channel(channel::FILE, None)
         .await
         .map_err(|e| anyhow!("creating the file channel: {e}"))?;
-    pump_channel(channel::CONTROL, control.clone(), events_tx.clone());
-    pump_channel(channel::POINTER, pointer.clone(), events_tx.clone());
-    pump_channel(channel::FILE, file.clone(), events_tx.clone());
+    let room = peer::message_room();
+    pump_channel(channel::CONTROL, control.clone(), events_tx.clone(), room.clone());
+    pump_channel(channel::POINTER, pointer.clone(), events_tx.clone(), room.clone());
+    pump_channel(channel::FILE, file.clone(), events_tx.clone(), room);
 
     // Offer.
     let offer = pc.create_offer(None).await.map_err(|e| anyhow!("creating the offer: {e}"))?;
@@ -489,6 +532,7 @@ pub(crate) async fn run(
 
     let mut remote_sdp: Option<String> = None;
     let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let mut remote_candidates = 0usize;
     let mut auth = AuthState::AwaitHello;
     let mut video: Option<Video> = None;
     // Encoded frames and stream events of the running capture, straight from its bounded queue.
@@ -529,6 +573,11 @@ pub(crate) async fn run(
                     // the authentication deadline ends the attempt.
                     None => signaling_open = false,
                     Some(SignalMsg::Sdp { kind: SdpKind::Answer, sdp, .. }) => {
+                        // One answer. A second one would replace the SDP the password proof is
+                        // made over, after the connection was made with the first.
+                        if remote_sdp.is_some() {
+                            bail!("the viewer answered twice");
+                        }
                         let answer = RTCSessionDescription::answer(sdp.clone())
                             .map_err(|e| anyhow!("malformed answer: {e}"))?;
                         pc.set_remote_description(answer).await.map_err(|e| anyhow!("applying the answer: {e}"))?;
@@ -541,7 +590,13 @@ pub(crate) async fn run(
                     }
                     Some(SignalMsg::Ice { candidate, sdp_mid, sdp_mline_index, .. }) => {
                         let init = RTCIceCandidateInit { candidate, sdp_mid, sdp_mline_index, ..Default::default() };
-                        if remote_sdp.is_none() {
+                        remote_candidates += 1;
+                        if remote_candidates > peer::MAX_REMOTE_CANDIDATES {
+                            // More than any machine has. The rest are not taken.
+                            if remote_candidates == peer::MAX_REMOTE_CANDIDATES + 1 {
+                                log::warn!("ignoring further candidates: over {} were sent", peer::MAX_REMOTE_CANDIDATES);
+                            }
+                        } else if remote_sdp.is_none() {
                             early_candidates.push(init);
                         } else if let Err(e) = pc.add_ice_candidate(init).await {
                             log::debug!("remote candidate rejected: {e}");
@@ -593,7 +648,8 @@ pub(crate) async fn run(
                             return Ok("viewer closed the control channel");
                         }
                     }
-                    Event::Message(label, envelope) => {
+                    // `_held` is the message's place in the queue, given back when this arm is done.
+                    Event::Message(label, envelope, _held) => {
                         let Some(body) = envelope.body else { continue };
                         match (&auth, body) {
                             (AuthState::AwaitHello, Body::AuthHello(hello)) if label == channel::CONTROL => {
@@ -759,13 +815,17 @@ pub(crate) async fn run(
                             peer::send(&control, Body::VideoConfig(proto::VideoConfig { width, height, fps, encoder })).await?;
                         }
                         VideoEvent::Cursor(cursor) => {
-                            peer::send(&control, Body::CursorShape(proto::CursorShape {
-                                width: cursor.width,
-                                height: cursor.height,
-                                hot_x: cursor.hot_x,
-                                hot_y: cursor.hot_y,
-                                rgba: cursor.rgba,
-                            })).await?;
+                            let shape = fit_cursor(
+                                proto::CursorShape {
+                                    width: cursor.width,
+                                    height: cursor.height,
+                                    hot_x: cursor.hot_x,
+                                    hot_y: cursor.hot_y,
+                                    rgba: cursor.rgba,
+                                },
+                                MAX_CURSOR_BYTES,
+                            );
+                            peer::send(&control, Body::CursorShape(shape)).await?;
                         }
                         VideoEvent::Frame(frame) => {
                             // RTP timestamps advance by real elapsed time, so they stay
@@ -844,14 +904,20 @@ async fn handle_message(
     injector: Option<&mut (dyn Injector + 'static)>,
 ) -> Result<()> {
     let display = video.map(|v| v.control.display_rect()).unwrap_or_default();
+    // Until the capture has opened, which can take seconds, where the screen is is not known.
+    // A position cannot be placed on it then, and placing it anyway put it in the corner of
+    // the desktop: a click there is a click on whatever is in that corner.
+    let placed = display.width > 0 && display.height > 0;
     match body {
         Body::MouseMove(m) => {
-            if let Some(injector) = injector {
+            if let (Some(injector), true) = (injector, placed) {
                 injector.mouse_move(display, m.x, m.y);
             }
         }
         Body::MouseButton(b) if label == channel::CONTROL => {
-            if let (Some(injector), Ok(button)) = (injector, proto::Button::try_from(b.button)) {
+            // A release still goes through: the button it lets go of was pressed on a screen
+            // that was known.
+            if let (Some(injector), Ok(button), true) = (injector, proto::Button::try_from(b.button), placed || !b.down) {
                 injector.mouse_button(display, button, b.down, b.x, b.y);
             }
         }
@@ -896,9 +962,12 @@ fn begin_video(
     let (frames_tx, frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
 
     let thread_control = control.clone();
+    let unstarted = events.clone();
     let spawned = std::thread::Builder::new().name("capture".into()).spawn(move || {
         let sink_control = thread_control.clone();
-        let result = video::run(settings, thread_control, move |event| {
+        // However the capture ends, the session hears of it. If it ended by panicking and
+        // nothing said so, the session would stay: no picture, and a viewer still able to type.
+        let run = std::panic::AssertUnwindSafe(|| video::run(settings, thread_control, move |event| {
             encoder_bitrate
                 .store((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64, Ordering::Relaxed);
             let event = match event {
@@ -909,12 +978,17 @@ fn begin_video(
                 other => other,
             };
             deliver(&frames_tx, &sink_control, event);
-        });
-        let _ = events.send(Event::VideoEnded(result.err().map(|e| format!("{e:#}"))));
+        }));
+        let ended = match std::panic::catch_unwind(run) {
+            Ok(result) => result.err().map(|e| format!("{e:#}")),
+            Err(_) => Some("the screen capture stopped unexpectedly".to_string()),
+        };
+        let _ = events.send(Event::VideoEnded(ended));
     });
     if let Err(e) = spawned {
         log::error!("could not start the capture thread: {e}");
         control.stop();
+        let _ = unstarted.send(Event::VideoEnded(Some(format!("could not start the screen capture: {e}"))));
     }
     (Video { control, track, ssrc, payload_type, last_frame: None, stats: SendStats::default() }, frames_rx)
 }
@@ -1046,6 +1120,37 @@ mod tests {
 
     const SOURCE: &str = "198.51.100.7";
 
+    #[test]
+    fn a_large_pointer_is_shrunk_to_fit_a_message_and_keeps_its_point() {
+        let pointer = |w: u32, h: u32| proto::CursorShape {
+            width: w,
+            height: h,
+            hot_x: w - 1,
+            hot_y: h / 2,
+            rgba: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w) as u8, 7, 255]).collect(),
+        };
+        // An ordinary pointer goes as it is.
+        assert_eq!(fit_cursor(pointer(32, 32), MAX_CURSOR_BYTES), pointer(32, 32));
+        assert_eq!(fit_cursor(pointer(96, 96), MAX_CURSOR_BYTES), pointer(96, 96));
+
+        // The largest the capture hands over, and the first size that did not fit.
+        for (w, h) in [(128, 128), (512, 512), (500, 37), (129, 255)] {
+            let small = fit_cursor(pointer(w, h), MAX_CURSOR_BYTES);
+            assert!(small.rgba.len() <= MAX_CURSOR_BYTES, "{w}x{h} -> {} bytes", small.rgba.len());
+            assert_eq!(small.rgba.len() as u32, small.width * small.height * 4);
+            assert!(small.width > 0 && small.hot_x < small.width && small.hot_y < small.height);
+            // The pixel it starts with is the one the original started with.
+            assert_eq!(small.rgba[..4], pointer(w, h).rgba[..4]);
+        }
+        assert_eq!(fit_cursor(pointer(128, 128), MAX_CURSOR_BYTES).width, 64);
+
+        // A hidden pointer, and one whose data does not match its size, are left alone.
+        let hidden = proto::CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() };
+        assert_eq!(fit_cursor(hidden.clone(), MAX_CURSOR_BYTES), hidden);
+        let odd = proto::CursorShape { width: 400, height: 400, hot_x: 0, hot_y: 0, rgba: vec![0; 70_000] };
+        assert_eq!(fit_cursor(odd.clone(), MAX_CURSOR_BYTES), odd);
+    }
+
     fn transcript() -> Transcript {
         Transcript::from_sdp("a=fingerprint:sha-256 aa:bb\r\n", "a=fingerprint:sha-256 cc:dd\r\n").unwrap()
     }
@@ -1105,7 +1210,7 @@ mod tests {
         let Peer { pc: viewer, .. } =
             peer::build_peer(&[], Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
         let control = host.create_data_channel(channel::CONTROL, None).await.unwrap();
-        pump_channel(channel::CONTROL, control, host_tx);
+        pump_channel(channel::CONTROL, control, host_tx, peer::message_room());
 
         let offer = host.create_offer(None).await.unwrap();
         host.set_local_description(offer).await.unwrap();

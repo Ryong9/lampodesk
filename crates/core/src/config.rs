@@ -115,7 +115,16 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 restrict_to_owner(path);
-                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+                // The error is worded here rather than passed on: the library's own text quotes
+                // the offending line, and that line may be the password, the token or a
+                // credential.
+                toml::from_str(&text).map_err(|e| {
+                    let line = e.span().map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+                    match line {
+                        Some(line) => anyhow::anyhow!("parsing {}: line {line}: {}", path.display(), e.message()),
+                        None => anyhow::anyhow!("parsing {}: {}", path.display(), e.message()),
+                    }
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -175,7 +184,9 @@ impl Config {
             self.host.token = random_token();
             changed = true;
         }
-        if self.host.password.is_empty() {
+        // Spaces alone count as none: the password is compared without the spaces around it,
+        // so a password of spaces would be an empty one that anybody can give.
+        if self.host.password.trim().is_empty() {
             self.host.password = random_password();
             changed = true;
         }
@@ -291,6 +302,28 @@ mod tests {
         assert!(c.check_host_password().is_ok());
         c.host.password = random_password();
         assert!(c.check_host_password().is_ok());
+    }
+
+    #[test]
+    fn a_password_of_spaces_is_no_password_and_is_replaced() {
+        // It is compared without the spaces around it, so it would be the empty password.
+        let mut c = Config::default();
+        c.host.password = "   \t ".into();
+        assert!(c.ensure_host_identity());
+        assert!(c.host.password.trim().chars().count() >= MIN_PASSWORD_LEN);
+    }
+
+    #[test]
+    fn a_broken_configuration_is_reported_without_quoting_it() {
+        let dir = std::env::temp_dir().join(format!("lampodesk-config-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // A slip on the very line that holds the secret.
+        std::fs::write(&path, "signal_url = \"wss://signal.example.com\"\n[host]\npassword = \"hunter2-secret\n").unwrap();
+        let error = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("line 3"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

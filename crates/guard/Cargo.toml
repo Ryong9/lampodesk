@@ -1,0 +1,14 @@
+[package]
+name = "lampodesk-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# A limit on what one lampodesk program may use of the machine, enforced by the program itself.
+# It depends on next to nothing so that every program can use it, the controller and the
+# signaling server included.
+[dependencies]
+log.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

@@ -203,7 +203,50 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// How long one message may wait for room in a data channel's send buffer. The buffer holds
+/// [`DATA_CHANNEL_BUFFER`]; it only stays full this long if the other side has stopped taking
+/// anything.
+pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How many candidates for a path are taken from the other side in one session. A machine has a
+/// handful per network interface; every one taken costs memory and connectivity checks, and they
+/// arrive before the other side has proven anything.
+pub const MAX_REMOTE_CANDIDATES: usize = 128;
+
+/// How many messages from the other side may be waiting to be handled. Past this the channel is
+/// not read, which makes the sender wait: without a limit a session that handles messages
+/// slower than they arrive (a file written to a slow disk) keeps the difference in memory.
+pub const MESSAGE_ROOM: usize = 256;
+
+/// The room for messages from the other side that have not been handled yet. Whoever reads a
+/// channel takes a permit for each message and hands it on with the message; it is given back
+/// when the message has been dealt with and dropped.
+pub fn message_room() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(MESSAGE_ROOM))
+}
+
+/// The largest message put on a data channel. The transport refuses anything over 64 KiB unless
+/// the other side said it takes more, and it refuses by failing the send.
+pub const MAX_MESSAGE_BYTES: usize = 60 * 1024;
+
 /// Sends one protocol message on a data channel.
+///
+/// A message too large for the channel is not sent, and that is not an error: the only messages
+/// that can be that large are a cursor image and clipboard text, and a session is not worth
+/// ending over either. (It used to end: a large mouse pointer on the host, as accessibility
+/// settings make it, ended every session as it began.)
+///
+/// A send waits while the channel's buffer is full, and a session waiting here does nothing
+/// else: it cannot be stopped, taken over or disconnected. So the wait has an end, and a side
+/// that takes nothing for [`SEND_TIMEOUT`] fails the send.
 pub async fn send(dc: &Arc<dyn DataChannel>, msg: impl Into<Envelope>) -> Result<()> {
-    dc.send(msg.into().encode_bytes()).await.map_err(|e| anyhow::anyhow!("data channel send: {e}"))
+    let bytes = msg.into().encode_bytes();
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        log::warn!("not sending a message of {} bytes: a data channel carries at most {MAX_MESSAGE_BYTES}", bytes.len());
+        return Ok(());
+    }
+    match tokio::time::timeout(SEND_TIMEOUT, dc.send(bytes)).await {
+        Ok(sent) => sent.map_err(|e| anyhow::anyhow!("data channel send: {e}")),
+        Err(_) => anyhow::bail!("data channel send: the other side took nothing for {} s", SEND_TIMEOUT.as_secs()),
+    }
 }

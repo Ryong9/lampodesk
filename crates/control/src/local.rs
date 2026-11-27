@@ -27,6 +27,28 @@ mod imp {
 
     use super::*;
 
+    /// The user this process runs as.
+    fn me() -> u32 {
+        // SAFETY: takes nothing and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Refuses a socket directory that somebody else owns or may write to. Whoever can put a
+    /// socket of their own at the agent's path is taken for the agent by the controller, which
+    /// then hands them the next access password. The usual place is inside the user's home and
+    /// passes; this is for the places it can fall back to and the ones named on a command line.
+    fn private_dir(endpoint: &Path) -> Result<()> {
+        let dir = match endpoint.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let meta = std::fs::metadata(dir).with_context(|| format!("looking at {}", dir.display()))?;
+        if meta.uid() != me() || meta.mode() & 0o022 != 0 {
+            bail!("{} is not this user's alone (it must be owned by this user and writable by nobody else)", dir.display());
+        }
+        Ok(())
+    }
+
     /// Binds the socket, replacing one a dead agent left behind and refusing to replace a live
     /// one: there is one agent per user.
     pub(super) async fn bind(endpoint: &Path) -> Result<UnixListener> {
@@ -39,6 +61,7 @@ mod imp {
                     .with_context(|| format!("creating {}", dir.display()))?;
             }
         }
+        private_dir(endpoint)?;
         if endpoint.exists() {
             if UnixStream::connect(endpoint).await.is_ok() {
                 bail!("an agent is already running on {}", endpoint.display());
@@ -53,10 +76,19 @@ mod imp {
 
     pub(super) async fn serve(endpoint: &Path, handler: Arc<dyn Handler>) -> Result<()> {
         let listener = bind(endpoint).await?;
-        let owner = std::fs::metadata(endpoint)?.uid();
+        let owner = me();
         log::info!("control channel on {}", endpoint.display());
         loop {
-            let (stream, _) = listener.accept().await.context("accepting a control connection")?;
+            // A failed accept is the system being short of something. That passes; ending here
+            // would end the agent, and with it the sharing it runs.
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    log::warn!("could not accept a control connection: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             // The file mode already keeps other users out; this also covers a socket that was
             // somehow made reachable to them.
             match stream.peer_cred() {
@@ -77,9 +109,15 @@ mod imp {
     }
 
     pub(super) async fn connect(endpoint: &Path) -> Result<Client> {
+        private_dir(endpoint)?;
         let stream = UnixStream::connect(endpoint)
             .await
             .with_context(|| format!("no agent is listening on {}", endpoint.display()))?;
+        // Before anything is sent: a password may be the first thing this connection carries.
+        let server = stream.peer_cred().with_context(|| format!("identifying the agent on {}", endpoint.display()))?;
+        if server.uid() != me() {
+            bail!("what listens on {} belongs to another user", endpoint.display());
+        }
         Client::over(stream).await
     }
 }
@@ -508,6 +546,35 @@ mod tests {
         assert!(name.starts_with(&format!(r"\\.\pipe\lampodesk-agent-{me}-")), "{name}");
         assert_ne!(name, imp::pipe_name(&endpoint("other")).unwrap());
         assert_eq!(name, imp::pipe_name(Path::new(&path.to_string_lossy().to_uppercase().replace('\\', "/"))).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_others_can_write_to_is_refused_by_both_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = endpoint("open");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        // Anybody could put a socket of their own at the agent's path here.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = serve(&path, echo()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("not this user's alone"), "{refused:#}");
+        assert!(connect(&path).await.is_err(), "and the controller does not look for an agent there");
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let server = tokio::spawn({
+            let path = path.clone();
+            async move { serve(&path, echo()).await }
+        });
+        for _ in 0..100 {
+            if connect(&path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(connect(&path).await.is_ok(), "the same place, once it is private, is fine");
+        server.abort();
+        clean(&path);
     }
 
     #[tokio::test]

@@ -364,11 +364,15 @@ impl Renderer {
     /// after the swap chain has handed out a back buffer. Acquiring the buffer can block until
     /// the display is ready for another frame, and whatever arrives during that wait should be
     /// the picture that gets shown. Returns the frame that was uploaded, if any.
+    ///
+    /// While the window cannot be drawn to, `latest` is not asked at all, and the caller's
+    /// newest frame stays with the caller until it can be shown.
     pub fn render_latest<F: std::borrow::Borrow<Frame>>(
         &mut self,
         latest: impl FnOnce() -> Option<F>,
         overlay: Option<Overlay>,
     ) -> Option<F> {
+        let mut overlay = overlay;
         // The interface's textures (its font atlas, mostly) must reach the GPU even on a frame
         // that cannot be presented; egui only sends each change once.
         if let Some(overlay) = &overlay {
@@ -384,15 +388,25 @@ impl Renderer {
                 self.surface.configure(&self.device, &self.config);
                 None
             }
-            // Minimised or momentarily unavailable.
+            // Not showing: minimised, behind other windows, on another desktop, or the display
+            // is off. Or momentarily unavailable.
             _ => None,
         };
-        // Keep the picture current even when it cannot be shown right now.
+        let Some(surface_texture) = surface_texture else {
+            // Nothing can be drawn, so nothing is uploaded either. What `write_texture` is given
+            // is kept in staging memory until the next submit, and a frame that is not drawn
+            // has none: uploading each picture here "to keep it current" kept every one of them
+            // in memory for as long as the window was out of sight. At 1920x1080 and 60 pictures
+            // a second that measured 190 MB a second.
+            // The interface's textures above were staged the same way; send those on.
+            self.settle_textures(&mut overlay);
+            self.queue.submit([]);
+            return None;
+        };
         let frame = latest();
         if let Some(frame) = &frame {
             self.upload(frame.borrow());
         }
-        let Some(surface_texture) = surface_texture else { return frame };
 
         let (cx, cy, cw, ch) = self.content_rect();
         if let Some(picture) = &self.picture {
@@ -441,12 +455,20 @@ impl Renderer {
         }
         self.queue.submit(before.into_iter().chain([encoder.finish()]));
         self.queue.present(surface_texture);
-        if let Some(overlay) = &overlay {
+        self.settle_textures(&mut overlay);
+        frame
+    }
+
+    /// Lets go of the textures the interface no longer uses and marks its texture changes as
+    /// dealt with. egui checks that they were, in debug builds, when the changes are dropped:
+    /// without this a debug build of the viewer stopped at its first frame.
+    fn settle_textures(&mut self, overlay: &mut Option<Overlay>) {
+        if let Some(overlay) = overlay {
             for id in &overlay.textures.free {
                 self.ui.free_texture(id);
             }
+            overlay.textures.clear();
         }
-        frame
     }
 }
 

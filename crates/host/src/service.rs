@@ -15,6 +15,8 @@ use crate::session::{self, Shared};
 use crate::HostEvent;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long the signaling server has to answer a registration.
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Runs until the host is stopped. Network trouble is retried with backoff; only errors that
 /// retrying cannot fix (the server refusing this host's identity) end the loop with an error.
@@ -64,7 +66,18 @@ async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
     let mut registered = false;
     let mut sessions: HashMap<String, mpsc::UnboundedSender<SignalMsg>> = HashMap::new();
 
-    while let Some(msg) = rx.recv().await {
+    loop {
+        // A server that takes the connection and then says nothing would otherwise keep the
+        // host here, connected and never online, with no retry.
+        let msg = if registered {
+            rx.recv().await
+        } else {
+            match tokio::time::timeout(REGISTER_TIMEOUT, rx.recv()).await {
+                Ok(msg) => msg,
+                Err(_) => bail!("the signaling server did not answer the registration"),
+            }
+        };
+        let Some(msg) = msg else { break };
         match msg {
             SignalMsg::Registered => {
                 registered = true;
@@ -75,6 +88,13 @@ async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
             SignalMsg::Error { reason } => log::debug!("signaling error: {reason}"),
             SignalMsg::Incoming { session } => {
                 sessions.retain(|_, to_session| !to_session.is_closed());
+                // The server names the session. One name for two sessions would make the second
+                // take the first one's place in every table, and the first could then no longer
+                // be disconnected by name.
+                if sessions.contains_key(&session) {
+                    log::warn!("[{session}] the signaling server introduced a session that is already running; ignored");
+                    continue;
+                }
                 let (to_session, from_viewer) = mpsc::unbounded_channel();
                 sessions.insert(session.clone(), to_session);
                 log::info!("[{session}] incoming viewer");

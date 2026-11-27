@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(not(windows))]
+use std::fs::rename as move_without_link;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -32,37 +34,107 @@ pub fn sanitize_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut clean: String = base
         .chars()
-        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .map(|c| if c.is_control() || is_direction_mark(c) || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     // Windows silently strips trailing dots and spaces, which could turn one name into another.
     while clean.ends_with(['.', ' ']) {
         clean.pop();
     }
-    let clean = clean.trim_start().to_string();
-    let stem = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
-    let mut clean = if clean.is_empty() || clean == "." || clean == ".." {
-        "file".to_string()
-    } else if reserved {
-        format!("_{clean}")
-    } else {
-        clean
-    };
+    let mut clean = clean.trim_start().to_string();
     if clean.len() > 200 {
         let mut cut = 200;
         while !clean.is_char_boundary(cut) {
             cut -= 1;
         }
         clean.truncate(cut);
+        // Cutting can bring a dot or a space to the end again.
+        while clean.ends_with(['.', ' ']) {
+            clean.pop();
+        }
     }
-    clean
+    // Windows decides that a name is a device by what stands before the first dot, ignoring
+    // spaces there, and counts the superscript digits as digits.
+    let stem: Vec<char> = clean.split('.').next().unwrap_or("").trim_end().to_uppercase().chars().collect();
+    let word: String = stem.iter().take(3).collect();
+    let reserved = match stem.len() {
+        3 => matches!(word.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
+        4 => matches!(word.as_str(), "COM" | "LPT") && (stem[3].is_ascii_digit() || matches!(stem[3], '\u{b9}' | '\u{b2}' | '\u{b3}')),
+        _ => false,
+    };
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "file".to_string()
+    } else if reserved || clean.starts_with('.') {
+        // A name that starts with a dot is a hidden file, and in a home directory may be one
+        // that programs read when they start.
+        format!("_{clean}")
+    } else {
+        clean
+    }
+}
+
+/// Marks that change the direction text is shown in. In a file name they can make
+/// `photo<mark>gpj.exe` read as `photoexe.jpg`.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether something is at `path`, a link that leads nowhere included.
+fn taken(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Gives a finished file its name without replacing whatever has appeared under that name since
+/// it was chosen: a transfer can take long, and the name was only free when it began. Returns
+/// the name the file got.
+fn move_into_place(part: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
+    let dir = wanted.parent().unwrap_or(Path::new("."));
+    let name = wanted.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut target = wanted.to_path_buf();
+    for _ in 0..100 {
+        // A link is made only if nothing is there, in one step.
+        match std::fs::hard_link(part, &target) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok(target);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => target = unique_path(dir, &name),
+            Err(_) if taken(&target) => target = unique_path(dir, &name),
+            Err(_) => match move_without_link(part, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => target = unique_path(dir, &name),
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    Err(std::io::Error::other("no free name for the file"))
+}
+
+/// Publish within the download directory on Windows volumes without hard links. MoveFileW
+/// also refuses a name taken between selecting the destination and making this call.
+#[cfg(windows)]
+fn move_without_link(part: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    // Canonicalizing the existing directory supplies a long-path prefix for both siblings.
+    let dir = std::fs::canonicalize(part.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let wide = |file: &Path| -> Vec<u16> {
+        dir.join(file.file_name().expect("a file in the download directory"))
+            .as_os_str().encode_wide().chain([0]).collect()
+    };
+    let from = wide(part);
+    let to = wide(target);
+    // SAFETY: both buffers are NUL-terminated and live across this synchronous call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Picks a path in `dir` that does not exist yet: `name`, `name (1)`, `name (2)`, ...
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let candidate = dir.join(name);
-    if !candidate.exists() && !part_path(&candidate).exists() {
+    if !taken(&candidate) && !taken(&part_path(&candidate)) {
         return candidate;
     }
     let (stem, extension) = match name.rfind('.') {
@@ -71,7 +143,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     };
     (1..)
         .map(|n| dir.join(format!("{stem} ({n}){extension}")))
-        .find(|p| !p.exists() && !part_path(p).exists())
+        .find(|p| !taken(p) && !taken(&part_path(p)))
         .expect("an unused name exists")
 }
 
@@ -128,7 +200,8 @@ impl FileReceiver {
                 let opened = std::fs::create_dir_all(&self.dir).and_then(|()| {
                     let final_path = unique_path(&self.dir, &name);
                     let part = part_path(&final_path);
-                    File::create(&part).map(|file| (final_path, part, file))
+                    // Only if nothing is there, a link included: the name was just found free.
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map(|file| (final_path, part, file))
                 });
                 match opened {
                     Ok((final_path, part, file)) => {
@@ -162,24 +235,27 @@ impl FileReceiver {
                 let flushed = file.flush().and_then(|()| file.sync_all());
                 drop(file);
                 let digest = hasher.finalize();
-                let problem = if let Err(e) = flushed {
-                    Some(format!("write failed: {e}"))
+                let finished = if let Err(e) = flushed {
+                    Err(format!("write failed: {e}"))
                 } else if received != expected {
-                    Some(format!("incomplete: {received} of {expected} bytes"))
+                    Err(format!("incomplete: {received} of {expected} bytes"))
                 } else if digest.as_slice() != end.sha256.as_slice() {
-                    Some("checksum mismatch".to_string())
+                    Err("checksum mismatch".to_string())
                 } else {
-                    std::fs::rename(&part, &final_path).err().map(|e| format!("cannot finish the file: {e}"))
+                    move_into_place(&part, &final_path).map_err(|e| format!("cannot finish the file: {e}"))
                 };
-                Some(Body::FileResult(match problem {
-                    Some(detail) => {
+                Some(Body::FileResult(match finished {
+                    Err(detail) => {
                         let _ = std::fs::remove_file(&part);
                         log::warn!("transfer {id} failed: {detail}");
                         proto::FileResult { id, ok: false, detail }
                     }
-                    None => {
-                        log::info!("received {}", final_path.display());
-                        proto::FileResult { id, ok: true, detail: final_path.display().to_string() }
+                    Ok(saved) => {
+                        log::info!("received {}", saved.display());
+                        // The sender is told the name the file got, not where it is: the path
+                        // would give away the user's name and folders to the other side.
+                        let name = saved.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        proto::FileResult { id, ok: true, detail: name }
                     }
                 }))
             }
@@ -281,6 +357,108 @@ mod tests {
         assert_eq!(sanitize_file_name("trailing. . "), "trailing");
         assert_eq!(sanitize_file_name("한글 문서.hwp"), "한글 문서.hwp");
         assert!(sanitize_file_name(&"가".repeat(300)).len() <= 200);
+    }
+
+    #[test]
+    fn names_that_windows_or_a_shell_would_read_differently_are_defused() {
+        // Device names, however Windows would still recognise them.
+        for device in ["NUL .txt", "com1 .log", "COM\u{b9}", "lpt\u{b2}.txt", "aux", "PRN.tar.gz"] {
+            assert!(sanitize_file_name(device).starts_with('_'), "{device:?}");
+        }
+        // Not devices, though they begin like one.
+        for plain in ["console.txt", "nullable.rs", "COM10", "communication.doc", "com.txt"] {
+            assert_eq!(sanitize_file_name(plain), plain);
+        }
+        // Hidden files, and files a shell reads when it starts.
+        assert_eq!(sanitize_file_name(".zshenv"), "_.zshenv");
+        assert_eq!(sanitize_file_name("  .bashrc"), "_.bashrc");
+        // Text direction marks, which can show an executable under another ending.
+        assert_eq!(sanitize_file_name("photo\u{202e}gpj.exe"), "photo_gpj.exe");
+        // Cutting a long name must not bring back an ending that Windows strips.
+        let cut = sanitize_file_name(&format!("{}. .x", "a".repeat(198)));
+        assert!(!cut.ends_with(['.', ' ']) && cut.len() <= 200, "{cut:?}");
+    }
+
+    fn receive(receiver: &mut FileReceiver, id: u64, name: &str, data: &[u8]) -> proto::FileResult {
+        let offer = proto::FileOffer { id, name: name.into(), size: data.len() as u64 };
+        assert!(matches!(receiver.handle(Body::FileOffer(offer)), Some(Body::FileAccept(_))));
+        assert!(receiver.handle(Body::FileChunk(proto::FileChunk { id, data: data.to_vec() })).is_none());
+        let sha256 = Sha256::digest(data).to_vec();
+        match receiver.handle(Body::FileEnd(proto::FileEnd { id, sha256 })) {
+            Some(Body::FileResult(result)) => result,
+            other => panic!("no result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn receiving_an_existing_name_preserves_it_and_reports_the_new_name() {
+        let dir = temp_dir("existing");
+        std::fs::write(dir.join("notes.txt"), b"old").unwrap();
+        let mut receiver = FileReceiver::new(dir.clone());
+        let result = receive(&mut receiver, 1, "notes.txt", b"new");
+        assert!(result.ok, "{}", result.detail);
+        assert_eq!(result.detail, "notes (1).txt");
+        assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join(result.detail)).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publishing_without_a_hard_link_refuses_an_existing_name() {
+        let dir = temp_dir("no-hard-link");
+        let part = dir.join("한글.txt.part");
+        let target = dir.join("한글.txt");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        assert_eq!(move_without_link(&part, &target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        let other = dir.join("한글 (1).txt");
+        move_without_link(&part, &other).unwrap();
+        assert_eq!(std::fs::read(other).unwrap(), b"new");
+        assert!(!part.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_appears_under_the_chosen_name_meanwhile_is_not_replaced() {
+        let dir = temp_dir("meanwhile");
+        let mut receiver = FileReceiver::new(dir.clone());
+        // The name is free when the transfer begins...
+        let offer = proto::FileOffer { id: 1, name: "notes.txt".into(), size: 3 };
+        assert!(matches!(receiver.handle(Body::FileOffer(offer)), Some(Body::FileAccept(_))));
+        // ...and taken by the time it ends.
+        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        receiver.handle(Body::FileChunk(proto::FileChunk { id: 1, data: b"new".to_vec() }));
+        let result = match receiver.handle(Body::FileEnd(proto::FileEnd { id: 1, sha256: Sha256::digest(b"new").to_vec() })) {
+            Some(Body::FileResult(result)) => result,
+            other => panic!("no result: {other:?}"),
+        };
+        assert!(result.ok, "{}", result.detail);
+        assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"mine", "what was there is untouched");
+        assert_eq!(result.detail, "notes (1).txt", "the sender learns the name, not the folder");
+        assert_eq!(std::fs::read(dir.join("notes (1).txt")).unwrap(), b"new");
+        assert!(!dir.join("notes.txt.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_lying_in_wait_is_neither_followed_nor_replaced() {
+        let dir = temp_dir("link");
+        let outside = temp_dir("link-outside").join("target.txt");
+        // Links that lead nowhere yet: one where the file would go, one where it is written first.
+        std::os::unix::fs::symlink(&outside, dir.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("b.txt.part")).unwrap();
+        let mut receiver = FileReceiver::new(dir.clone());
+        for (id, name) in [(1, "a.txt"), (2, "b.txt")] {
+            let result = receive(&mut receiver, id, name, b"data");
+            assert!(result.ok, "{}", result.detail);
+            assert_ne!(result.detail, name, "the name with a link on it is passed over");
+            assert_eq!(std::fs::read(dir.join(&result.detail)).unwrap(), b"data");
+        }
+        assert!(!outside.exists(), "nothing was written through the links");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -12,6 +12,7 @@ name = "lampodesk"
 path = "src/main.rs"
 
 [dependencies]
+lampodesk-guard.workspace = true
 lampodesk-control.workspace = true
 anyhow.workspace = true
 log.workspace = true

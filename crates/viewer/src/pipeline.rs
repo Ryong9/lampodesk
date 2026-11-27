@@ -1,6 +1,7 @@
 //! The decode thread and the state it shares with the window.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,6 +28,15 @@ impl std::borrow::Borrow<Frame> for Decoded {
     }
 }
 
+/// How many access units may wait for the decoder: two seconds' worth at 60 a second. A decoder
+/// that falls further behind than this is not going to catch up by decoding all of it.
+pub const UNIT_QUEUE: usize = 120;
+
+/// The queue of access units from the network (or a file) to the decoder.
+pub fn unit_queue() -> (SyncSender<AccessUnit>, Receiver<AccessUnit>) {
+    std::sync::mpsc::sync_channel(UNIT_QUEUE)
+}
+
 /// State shared between the network, decode and UI threads.
 pub struct Shared {
     /// The newest decoded picture. The decoder overwrites it: if the UI falls behind, stale
@@ -37,6 +47,10 @@ pub struct Shared {
     clock_offset_us: AtomicI64,
     /// Set by the decoder when it cannot continue without a fresh keyframe.
     keyframe_needed: AtomicBool,
+    /// Set when access units were dropped before they reached the decoder.
+    gap: AtomicBool,
+    /// Set while the window has been told of a new picture and has not looked yet.
+    wake_pending: AtomicBool,
     decoder_name: Mutex<&'static str>,
 }
 
@@ -46,6 +60,8 @@ impl Shared {
             latest: Mutex::new(None),
             clock_offset_us: AtomicI64::new(i64::MIN),
             keyframe_needed: AtomicBool::new(false),
+            gap: AtomicBool::new(false),
+            wake_pending: AtomicBool::new(false),
             decoder_name: Mutex::new("none"),
         })
     }
@@ -74,6 +90,29 @@ impl Shared {
         self.keyframe_needed.swap(false, Ordering::Relaxed)
     }
 
+    /// Notes that access units were dropped on their way to the decoder. What follows cannot be
+    /// decoded until the next keyframe, which is asked for.
+    pub fn note_gap(&self) {
+        self.gap.store(true, Ordering::Relaxed);
+        self.request_keyframe();
+    }
+
+    fn take_gap(&self) -> bool {
+        self.gap.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the window has to be told of a new picture: false while it has been told and
+    /// has not looked. One wake-up serves any number of pictures, since the window only ever
+    /// takes the newest; one for each would queue up behind a window that is busy.
+    pub fn wake_needed(&self) -> bool {
+        !self.wake_pending.swap(true, Ordering::AcqRel)
+    }
+
+    /// The window is about to look; the next picture needs a wake-up of its own.
+    pub fn wake_taken(&self) {
+        self.wake_pending.store(false, Ordering::Release);
+    }
+
     pub fn decoder_name(&self) -> &'static str {
         *self.decoder_name.lock().unwrap()
     }
@@ -97,6 +136,9 @@ pub fn run_decoder(
     let mut synced = false;
 
     while let Ok(unit) = units.recv() {
+        if shared.take_gap() {
+            synced = false;
+        }
         if !synced {
             if !lampodesk_core::h264::has_sps(&unit.data) {
                 shared.keyframe_needed.store(true, Ordering::Relaxed);
