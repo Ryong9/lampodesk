@@ -1,16 +1,19 @@
-//! H.264 decoding with Apple's VideoToolbox, the hardware decoder on every Mac.
+//! H.264 with Apple's VideoToolbox, the hardware codec on every Mac: decoding for the viewer and
+//! encoding for the host.
 //!
 //! The crate is empty on other platforms so the workspace builds everywhere, and it depends on
 //! nothing that needs a C toolchain, so it can be type-checked from any host with
 //! `cargo check -p lampodesk-vt --target aarch64-apple-darwin`.
 //!
-//! STATUS: written against the documented C API and type-checked for macOS, but not yet run on a
-//! Mac. The viewer falls back to the software decoder if this one reports an error, and
-//! `--software-decoder` bypasses it entirely.
+//! The viewer falls back to the software decoder if the decoder here reports an error, and
+//! `--software-decoder` bypasses it entirely. The host has no such fallback: see [`Encoder::new`].
 
 #![cfg(target_os = "macos")]
 
+mod encode;
 mod ffi;
+
+pub use encode::{avcc_to_annex_b, sample_number, Encoded, Encoder, PixelBuffer};
 
 use std::ffi::c_void;
 use std::ptr;
