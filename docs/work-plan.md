@@ -88,7 +88,7 @@
 
 | 항목 | 내용 | 담당 | 브랜치 | 상태 |
 |---|---|---|---|---|
-| 세션 시작 알림 | 뷰어 접속 시 OS 알림 표시. 현재는 트레이 아이콘 색 변경만 있음 | macOS 구현, Windows 확인 | `session-notification` | 대기 |
+| 세션 시작 알림 | 뷰어 접속 시 OS 알림 표시. Windows는 토스트 알림, macOS는 7단계에서 구현. Windows 11에서 컨트롤러를 트레이에 숨긴 상태의 배너와 알림 센터 기록, 알리는 경우와 알리지 않는 경우의 횟수를 확인 | macOS 구현, Windows 확인 | `session-notification` | 완료 |
 | 접속 기록의 주소 잠금 표시 | 비밀번호 실패로 주소가 잠긴 시도 구분. 호스트의 잠금 사실을 기록에 전달하는 항목 추가 필요 | macOS 구현, Windows 확인 | `log-lockout` | 대기 |
 | 뷰어의 클립보드 켜기·끄기 | 도구 막대 버튼. 뷰어 쪽 송수신 중단만으로 가능한지 먼저 확인 | macOS 구현, Windows 확인 | `viewer-clipboard-toggle` | 대기 |
 | 설정의 ICE 서버 항목 | STUN·TURN 주소와 자격 증명 입력. 자격 증명은 비밀번호처럼 화면에 다시 표시 안 함 | macOS 구현, Windows 확인 | `settings-ice-servers` | 대기 |
@@ -227,7 +227,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 | 클립보드와 파일 받기 | Windows 호스트와 같은 동작 | macOS | `macos-host` | 대기 |
 | 권한 안내 | 화면 기록, 손쉬운 사용 권한의 상태 확인과 안내 화면. 권한이 없을 때의 상태 표시 | macOS | `macos-host` | 대기 |
 | 에이전트 연결 | `crates/agent/src/backend.rs`에 macOS 백엔드. 공유 스위치, 접속 수락, 접속 기록, 트레이가 Windows와 같게 동작 | macOS | `macos-host` | 대기 |
-| 앱 번들과 공증 | 권한이 앱 단위로 부여되므로 번들 필요. 공증은 Apple 개발자 계정 필요 | macOS, 사용자 | `macos-bundle` | 보류 |
+| 앱 번들과 공증 | 권한이 앱 단위로 부여되므로 번들 필요. 공증은 Apple 개발자 계정 필요. 세션 시작 알림의 macOS 구현도 번들이 있어야 가능 | macOS, 사용자 | `macos-bundle` | 보류 |
 | 실사용 확인 | Windows 뷰어에서 맥 접속: 화면, 입력, 클립보드, 파일, 수락, 다른 네트워크. fps·지연·CPU 측정. Windows 호스트에서 한 시험을 맥 호스트에서 반복: FAT32·exFAT로 파일 받기(링크를 못 만드는 디스크에서 덮어쓰지 않는지), 대소문자만 다른 이름과 한글 이름의 자모 분리, 받은 파일의 격리 표시, 뷰어가 멈췄을 때 15초 뒤 세션 종료, 느린 디스크로 큰 파일을 받을 때의 메모리, 저장 실패 때의 공유 끄기, 호스트로 동작할 때의 메모리 사용량과 한도, 큰 마우스 포인터, 캡처가 열리기 전의 클릭 | Windows, 사용자 | `macos-host` | 대기 |
 
 **완료 기준**

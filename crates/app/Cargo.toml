@@ -28,6 +28,10 @@ eframe = { version = "0.37", default-features = false, features = ["clipboard", 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.27"
 
+# Toast notifications, and the registry entry that names where they come from.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_Registry"] }
+
 # To make the controller the active application when its window has to come to the front.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

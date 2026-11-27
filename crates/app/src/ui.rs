@@ -1,5 +1,6 @@
 //! The controller's window.
 
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use lampodesk_control::{AgentState, ConsentInfo, Mode, Settings, Status};
 use crate::launch::{self, ViewerEnd};
 use crate::link::{Command, Done, Link, Outcome, Snapshot};
 use crate::model::{self, Lang, LogFilter, SettingsDraft, Tone};
+use crate::notify;
 use crate::tray::{self, Tray};
 
 const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
@@ -142,6 +144,9 @@ pub struct Controller {
     /// The request on screen and since when, to keep its buttons from taking a click at once.
     consent_showing: Option<(String, std::time::Instant)>,
     consent_note: Option<Note>,
+    /// Who was connected at the last look, to tell when somebody new is. `None` until the agent
+    /// has been heard from.
+    known_sessions: Option<HashSet<String>>,
     /// The tray icon, where there is one. With it, closing the window only hides it.
     tray: Option<Tray>,
     /// Set once the user has chosen to quit, so that the window may really close.
@@ -172,6 +177,7 @@ impl Controller {
             consent_answered: None,
             consent_showing: None,
             consent_note: None,
+            known_sessions: None,
             tray: None,
             quitting: false,
         }
@@ -207,6 +213,21 @@ impl Controller {
             self.consent_note = None;
             Self::bring_to_front(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+    }
+
+    /// Says, outside the window, that a viewer has connected: the window may be hidden.
+    /// Runs whether or not the window is showing, and before the request it may have answered
+    /// is forgotten.
+    fn announce_sessions(&mut self, snapshot: &Snapshot) {
+        for session in model::newly_connected(&mut self.known_sessions, snapshot.status.as_ref()) {
+            // A viewer that had to be let in was asked about with the window in front; whoever
+            // answered knows it is here.
+            if self.consent_seen.as_deref() == Some(session.session.as_str()) {
+                continue;
+            }
+            let (title, body) = model::session_notice(&session, self.lang);
+            notify::show(title, &body);
         }
     }
 
@@ -307,6 +328,7 @@ impl eframe::App for Controller {
     /// Runs before every frame, and also while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snapshot = self.link.snapshot();
+        self.announce_sessions(&snapshot);
         self.attend_to_consent(ctx, &snapshot);
         self.tend_tray(ctx, &snapshot);
     }
