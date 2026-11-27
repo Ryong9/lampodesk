@@ -1,0 +1,49 @@
+//! lampodesk: the controller.
+//!
+//! The window a person uses to see what the agent is doing, switch sharing on and off, change
+//! its settings and password, and connect to another machine. It talks to the agent over the
+//! local control channel and starts the viewer for each connection; it never opens the
+//! configuration itself.
+
+// A release build on Windows is a windowed program: no console window behind it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod launch;
+mod link;
+mod model;
+mod ui;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    // `--endpoint PATH` points the controller at an agent somewhere other than the default place.
+    let mut args = std::env::args().skip(1);
+    let mut endpoint = lampodesk_control::default_endpoint();
+    while let Some(arg) = args.next() {
+        if arg == "--endpoint" {
+            if let Some(path) = args.next() {
+                endpoint = path.into();
+            }
+        }
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("lampodesk")
+            .with_inner_size([980.0, 700.0])
+            .with_min_inner_size([760.0, 540.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "lampodesk",
+        options,
+        Box::new(move |cc| {
+            let lang = ui::install_fonts(&cc.egui_ctx);
+            ui::apply_style(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let link = link::Link::start(endpoint, move || ctx.request_repaint());
+            Ok(Box::new(ui::Controller::new(link, lang)))
+        }),
+    )
+}

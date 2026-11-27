@@ -1,0 +1,22 @@
+[package]
+name = "lampodesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The controller: the window a person uses to see and steer the agent, and to connect to other
+# machines. It talks to the agent over the control channel only and never opens the
+# configuration itself.
+[[bin]]
+name = "lampodesk"
+path = "src/main.rs"
+
+[dependencies]
+lampodesk-control.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+tokio.workspace = true
+# `clipboard` is what connects copy and paste to the system clipboard; without it they only work
+# inside the window.
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }

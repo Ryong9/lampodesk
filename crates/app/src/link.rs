@@ -1,0 +1,211 @@
+//! The controller's connection to the agent, kept alive on a background thread.
+//!
+//! The window never waits on the agent. It reads the latest [`Snapshot`] every frame and posts
+//! [`Command`]s; this thread does the talking and asks the window to repaint when something
+//! changed.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lampodesk_control::{Client, ControlError, HelloReply, Settings, SettingsPatch, Status};
+use tokio::sync::mpsc;
+
+/// What the window asks the agent to do.
+#[derive(Debug)]
+pub enum Command {
+    SetSharing(bool),
+    Disconnect(String),
+    SaveSettings(SettingsPatch),
+    /// Replace the access password: with this one, or with a generated one when `None`.
+    SetPassword(Option<String>),
+}
+
+/// What happened to the last thing the user asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Done(Done),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Done {
+    Sharing,
+    Disconnected,
+    SettingsSaved,
+    PasswordChanged,
+    /// The agent generated this password; it can be shown once.
+    PasswordGenerated(String),
+}
+
+/// Everything the window shows about the agent.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    /// `None` while there is no connection to an agent.
+    pub agent: Option<HelloReply>,
+    /// Why there is no connection, when there is none.
+    pub problem: Option<String>,
+    pub status: Option<Status>,
+    pub settings: Option<Settings>,
+    /// Result of the latest command, until the window takes it.
+    pub outcome: Option<Outcome>,
+}
+
+#[derive(Clone)]
+pub struct Link {
+    snapshot: Arc<Mutex<Snapshot>>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl Link {
+    /// Starts the background thread. `repaint` is called whenever the snapshot changed.
+    pub fn start(endpoint: PathBuf, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let shared = snapshot.clone();
+        std::thread::Builder::new()
+            .name("agent-link".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        shared.lock().unwrap().problem = Some(format!("could not start: {e}"));
+                        return;
+                    }
+                };
+                runtime.block_on(run(endpoint, shared, inbox, Arc::new(repaint)));
+            })
+            .expect("spawning the agent link thread");
+        Self { snapshot, commands }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    /// Takes the result of the latest command, if one has arrived.
+    pub fn take_outcome(&self) -> Option<Outcome> {
+        self.snapshot.lock().unwrap().outcome.take()
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+}
+
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+fn update(shared: &Mutex<Snapshot>, repaint: &Repaint, change: impl FnOnce(&mut Snapshot)) {
+    change(&mut shared.lock().unwrap());
+    repaint();
+}
+
+async fn run(
+    endpoint: PathBuf,
+    shared: Arc<Mutex<Snapshot>>,
+    mut inbox: mpsc::UnboundedReceiver<Command>,
+    repaint: Repaint,
+) {
+    const RETRY: Duration = Duration::from_secs(1);
+    /// Also notices an agent that died without closing the channel.
+    const REFRESH: Duration = Duration::from_secs(2);
+
+    loop {
+        match lampodesk_control::connect(&endpoint).await {
+            Ok(client) => {
+                update(&shared, &repaint, |s| {
+                    s.agent = Some(client.agent.clone());
+                    s.problem = None;
+                });
+                serve(&client, &shared, &mut inbox, &repaint, REFRESH).await;
+                update(&shared, &repaint, |s| {
+                    *s = Snapshot { problem: Some("the agent went away".into()), outcome: s.outcome.take(), ..Snapshot::default() };
+                });
+            }
+            Err(e) => update(&shared, &repaint, |s| s.problem = Some(format!("{e:#}"))),
+        }
+        // Commands given while there is no agent cannot be carried out; say so instead of
+        // letting them fire later, when the user no longer expects it.
+        let wait = tokio::time::sleep(RETRY);
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                _ = &mut wait => break,
+                command = inbox.recv() => match command {
+                    Some(_) => update(&shared, &repaint, |s| {
+                        s.outcome = Some(Outcome::Failed("no agent is running".into()));
+                    }),
+                    None => return,
+                },
+            }
+        }
+    }
+}
+
+async fn refresh(client: &Client, shared: &Mutex<Snapshot>, repaint: &Repaint) -> Result<(), ControlError> {
+    let status = client.status().await?;
+    let settings = client.settings().await?;
+    update(shared, repaint, |s| {
+        s.status = Some(status);
+        s.settings = Some(settings);
+    });
+    Ok(())
+}
+
+async fn carry_out(client: &Client, command: Command) -> Result<Done, ControlError> {
+    match command {
+        Command::SetSharing(on) => client.set_sharing(on).await.map(|()| Done::Sharing),
+        Command::Disconnect(session) => client
+            .request(lampodesk_control::Request::DisconnectSession { session })
+            .await
+            .map(|_| Done::Disconnected),
+        Command::SaveSettings(patch) => client.set_settings(patch).await.map(|_| Done::SettingsSaved),
+        Command::SetPassword(password) => client.set_password(password).await.map(|reply| match reply.generated {
+            Some(generated) => Done::PasswordGenerated(generated),
+            None => Done::PasswordChanged,
+        }),
+    }
+}
+
+/// Talks to one agent until the connection is lost.
+async fn serve(
+    client: &Client,
+    shared: &Mutex<Snapshot>,
+    inbox: &mut mpsc::UnboundedReceiver<Command>,
+    repaint: &Repaint,
+    every: Duration,
+) {
+    let Ok(Some(mut events)) = client.subscribe().await else { return };
+    if refresh(client, shared, repaint).await.is_err() {
+        return;
+    }
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                // Events say that something changed; the status says what is true now.
+                if event.is_none() || refresh(client, shared, repaint).await.is_err() {
+                    return;
+                }
+            }
+            _ = tick.tick() => {
+                if refresh(client, shared, repaint).await.is_err() {
+                    return;
+                }
+            }
+            command = inbox.recv() => {
+                let Some(command) = command else { return };
+                let outcome = match carry_out(client, command).await {
+                    Ok(done) => Outcome::Done(done),
+                    Err(e) if e.code == ControlError::DISCONNECTED => return,
+                    Err(e) => Outcome::Failed(e.message),
+                };
+                update(shared, repaint, |s| s.outcome = Some(outcome));
+                if refresh(client, shared, repaint).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}

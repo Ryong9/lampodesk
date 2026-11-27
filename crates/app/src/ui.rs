@@ -1,0 +1,593 @@
+//! The controller's window.
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Button, CentralPanel, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
+    Panel, RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, Ui, Vec2,
+};
+use lampodesk_control::{AgentState, Mode, Status};
+
+use crate::launch::{self, ViewerEnd};
+use crate::link::{Command, Done, Link, Outcome, Snapshot};
+use crate::model::{self, Lang, SettingsDraft};
+
+const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
+const SURFACE: Color32 = Color32::WHITE;
+const LINE: Color32 = Color32::from_rgb(0xD9, 0xDC, 0xE3);
+const INK: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
+const MUTED: Color32 = Color32::from_rgb(0x4B, 0x52, 0x61);
+const ACCENT: Color32 = Color32::from_rgb(0x33, 0x40, 0xB8);
+const ACCENT_TINT: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xFB);
+const ACCENT_DEEP: Color32 = Color32::from_rgb(0x23, 0x2C, 0x85);
+const GOOD: Color32 = Color32::from_rgb(0x0B, 0x6B, 0x4F);
+const GOOD_TINT: Color32 = Color32::from_rgb(0xE6, 0xF4, 0xEE);
+const BAD: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
+const BAD_TINT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xE8);
+const QUIET_TINT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF2);
+const TRACK_OFF: Color32 = Color32::from_rgb(0x6B, 0x72, 0x83);
+
+/// Loads a system font that has Korean glyphs and decides the language.
+///
+/// The bundled fonts cover Latin only. Without a Korean font the window speaks English rather
+/// than show boxes. `LAMPODESK_LANG=en` or `ko` overrides the choice.
+pub fn install_fonts(ctx: &egui::Context) -> Lang {
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "C:\\Windows\\Fonts\\malgun.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ];
+    let korean = CANDIDATES.iter().find_map(|path| std::fs::read(path).ok());
+    let has_korean = korean.is_some();
+    if let Some(bytes) = korean {
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert("korean".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("korean".to_owned());
+        }
+        ctx.set_fonts(fonts);
+    }
+    match std::env::var("LAMPODESK_LANG").ok().as_deref() {
+        Some("en") => Lang::En,
+        Some("ko") if has_korean => Lang::Ko,
+        _ if has_korean => Lang::Ko,
+        _ => Lang::En,
+    }
+}
+
+pub fn apply_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Light);
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
+        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(14.0));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(13.0));
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(14.0, 9.0);
+        style.spacing.interact_size.y = 36.0;
+        style.visuals.panel_fill = GROUND;
+        style.visuals.override_text_color = Some(INK);
+        style.visuals.selection.bg_fill = ACCENT_TINT;
+        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        for widget in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+            &mut style.visuals.widgets.open,
+        ] {
+            widget.corner_radius = CornerRadius::same(8);
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Settings,
+}
+
+/// A line of feedback under a form: what was done, or why it was not.
+#[derive(Clone)]
+struct Note {
+    good: bool,
+    text: String,
+}
+
+impl Note {
+    fn good(text: impl Into<String>) -> Self {
+        Self { good: true, text: text.into() }
+    }
+    fn bad(text: impl Into<String>) -> Self {
+        Self { good: false, text: text.into() }
+    }
+}
+
+pub struct Controller {
+    link: Link,
+    lang: Lang,
+    page: Page,
+    // Connecting to another machine.
+    peer_id: String,
+    peer_password: String,
+    view_only: bool,
+    viewer: Option<Receiver<ViewerEnd>>,
+    connect_note: Option<Note>,
+    // Settings.
+    draft: Option<SettingsDraft>,
+    settings_note: Option<Note>,
+    new_password: String,
+    new_password_again: String,
+    /// A password the agent generated, on show until dismissed.
+    generated: Option<String>,
+    password_note: Option<Note>,
+    // Anything else worth saying on the home screen.
+    home_note: Option<Note>,
+}
+
+impl Controller {
+    pub fn new(link: Link, lang: Lang) -> Self {
+        Self {
+            link,
+            lang,
+            page: Page::Home,
+            peer_id: String::new(),
+            peer_password: String::new(),
+            view_only: false,
+            viewer: None,
+            connect_note: None,
+            draft: None,
+            settings_note: None,
+            new_password: String::new(),
+            new_password_again: String::new(),
+            generated: None,
+            password_note: None,
+            home_note: None,
+        }
+    }
+
+    fn t(&self, ko: &'static str, en: &'static str) -> &'static str {
+        self.lang.pick(ko, en)
+    }
+
+    /// Files the result of the latest command under the form it belongs to.
+    fn take_outcome(&mut self) {
+        let Some(outcome) = self.link.take_outcome() else { return };
+        match outcome {
+            Outcome::Done(Done::Sharing | Done::Disconnected) => self.home_note = None,
+            Outcome::Done(Done::SettingsSaved) => {
+                self.draft = None;
+                self.settings_note = Some(Note::good(self.t("저장했습니다.", "Saved.")));
+            }
+            Outcome::Done(Done::PasswordChanged) => {
+                self.new_password.clear();
+                self.new_password_again.clear();
+                self.password_note = Some(Note::good(self.t(
+                    "비밀번호를 바꿨습니다. 접속 중이던 뷰어는 끊겼습니다.",
+                    "The password was changed. Connected viewers were disconnected.",
+                )));
+            }
+            Outcome::Done(Done::PasswordGenerated(password)) => {
+                self.generated = Some(password);
+                self.password_note = None;
+            }
+            Outcome::Failed(message) => {
+                let note = Some(Note::bad(message));
+                match self.page {
+                    Page::Home => self.home_note = note,
+                    Page::Settings => self.settings_note = note,
+                }
+            }
+        }
+    }
+
+    fn watch_viewer(&mut self) {
+        let Some(viewer) = &self.viewer else { return };
+        match viewer.try_recv() {
+            Ok(end) => {
+                self.viewer = None;
+                self.connect_note = end.map(Note::bad);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.viewer = None,
+        }
+    }
+}
+
+impl eframe::App for Controller {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.take_outcome();
+        self.watch_viewer();
+        if self.viewer.is_some() {
+            // The viewer's exit arrives on a plain channel that cannot wake the window.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        let snapshot = self.link.snapshot();
+
+        Panel::left("nav")
+            .exact_size(220.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(SURFACE).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| self.nav(ui, &snapshot));
+
+        CentralPanel::default().frame(Frame::new().fill(GROUND).inner_margin(Margin::same(28))).show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(ui.available_width().min(900.0));
+                match self.page {
+                    Page::Home => self.home(ui, &snapshot),
+                    Page::Settings => self.settings(ui, &snapshot),
+                }
+            });
+        });
+    }
+}
+
+// ───────────────────────────── pieces ─────────────────────────────
+
+fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(22))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+fn pill(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) {
+    Frame::new().fill(fill).corner_radius(CornerRadius::same(255)).inner_margin(Margin::symmetric(12, 5)).show(ui, |ui| {
+        ui.label(RichText::new(text).color(ink).strong());
+    });
+}
+
+fn primary(text: &str) -> Button<'_> {
+    Button::new(RichText::new(text).color(Color32::WHITE).strong())
+        .fill(ACCENT)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 40.0))
+}
+
+fn quiet(text: &str) -> Button<'_> {
+    Button::new(text).fill(SURFACE).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 40.0))
+}
+
+fn show_note(ui: &mut Ui, note: &Option<Note>) {
+    if let Some(note) = note {
+        let (fill, ink) = if note.good { (GOOD_TINT, GOOD) } else { (BAD_TINT, BAD) };
+        Frame::new().fill(fill).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.label(RichText::new(&note.text).color(ink));
+        });
+    }
+}
+
+fn muted(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).color(MUTED).small());
+}
+
+/// An on/off switch. Returns true when it was clicked.
+fn switch(ui: &mut Ui, on: bool, enabled: bool, label: &str) -> bool {
+    let size = Vec2::new(56.0, 30.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, label));
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool(response.id, on);
+        let track = if !enabled {
+            LINE
+        } else if on {
+            GOOD
+        } else {
+            TRACK_OFF
+        };
+        let radius = rect.height() / 2.0;
+        ui.painter().rect_filled(rect, radius, track);
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        ui.painter().circle_filled(egui::pos2(x, rect.center().y), radius - 3.0, Color32::WHITE);
+    }
+    response.clicked()
+}
+
+// ───────────────────────────── navigation ─────────────────────────────
+
+impl Controller {
+    fn nav(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("lampodesk").size(18.0).strong());
+        ui.add_space(14.0);
+        for (page, label) in [(Page::Home, self.t("홈", "Home")), (Page::Settings, self.t("설정", "Settings"))] {
+            let selected = self.page == page;
+            let text = if selected { RichText::new(label).color(ACCENT_DEEP).strong() } else { RichText::new(label) };
+            let button = Button::new(text)
+                .fill(if selected { ACCENT_TINT } else { SURFACE })
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(ui.available_width(), 40.0));
+            if ui.add(button).clicked() {
+                self.page = page;
+            }
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            Frame::new().fill(GROUND).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match &snapshot.agent {
+                    Some(agent) => {
+                        ui.label(RichText::new(self.t("에이전트 연결됨", "Agent connected")).color(GOOD).strong());
+                        let mode = match agent.mode {
+                            Mode::User => self.t("사용자 모드", "user mode"),
+                            Mode::Service => self.t("서비스 모드", "service mode"),
+                        };
+                        muted(ui, &format!("{} · {mode}", agent.agent_version));
+                    }
+                    None => {
+                        ui.label(RichText::new(self.t("에이전트 없음", "No agent")).color(BAD).strong());
+                    }
+                }
+            });
+        });
+    }
+}
+
+// ───────────────────────────── home ─────────────────────────────
+
+impl Controller {
+    fn home(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        ui.heading(self.t("홈", "Home"));
+        ui.add_space(6.0);
+
+        match &snapshot.status {
+            Some(status) => {
+                self.this_machine(ui, status);
+                ui.add_space(6.0);
+                self.viewers(ui, status);
+            }
+            None => self.no_agent(ui, snapshot),
+        }
+        ui.add_space(6.0);
+        self.connect(ui);
+    }
+
+    fn no_agent(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("에이전트가 실행되고 있지 않습니다", "The agent is not running")).strong());
+            ui.label(self.t(
+                "이 PC를 공유하거나 설정을 바꾸려면 에이전트가 필요합니다. 다른 PC로 접속하는 것은 에이전트 없이도 됩니다.",
+                "The agent is needed to share this machine or change settings. Connecting to another machine works without it.",
+            ));
+            if let Some(problem) = &snapshot.problem {
+                muted(ui, problem);
+            }
+            if ui.add(primary(self.t("에이전트 시작", "Start the agent"))).clicked() {
+                self.home_note = match launch::start_agent() {
+                    Ok(()) => None,
+                    Err(e) => Some(Note::bad(format!("{e:#}"))),
+                };
+            }
+            show_note(ui, &self.home_note);
+        });
+    }
+
+    fn this_machine(&mut self, ui: &mut Ui, status: &Status) {
+        let (label, detail) = model::describe_state(status, self.lang);
+        let (fill, ink) = match status.state {
+            AgentState::Waiting => (GOOD_TINT, GOOD),
+            AgentState::InSession | AgentState::Connecting => (ACCENT_TINT, ACCENT_DEEP),
+            AgentState::Off => (QUIET_TINT, MUTED),
+            AgentState::Error => (BAD_TINT, BAD),
+        };
+        card(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    muted(ui, self.t("이 PC의 ID", "This machine's ID"));
+                    let id = model::format_device_id(&status.device_id);
+                    ui.label(RichText::new(&id).monospace().size(34.0));
+                    ui.horizontal(|ui| {
+                        pill(ui, label, fill, ink);
+                        if ui.add(quiet(self.t("ID 복사", "Copy ID"))).clicked() {
+                            ui.ctx().copy_text(id.clone());
+                        }
+                    });
+                    ui.label(RichText::new(detail).color(MUTED));
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let caption = self.t("원격 접속 받기", "Accept connections");
+                            ui.label(RichText::new(caption).strong());
+                            if switch(ui, status.sharing, status.host_supported, caption) {
+                                self.link.send(Command::SetSharing(!status.sharing));
+                            }
+                        });
+                        if !status.host_supported {
+                            muted(ui, self.t("이 빌드에서는 화면을 공유할 수 없습니다.", "This build cannot share the screen."));
+                        } else if status.sharing {
+                            muted(ui, self.t("이 창을 닫아도 계속 접속을 받습니다.", "Stays on after this window closes."));
+                        } else {
+                            muted(ui, self.t("비밀번호가 맞아도 접속할 수 없습니다.", "Nobody can connect, even with the password."));
+                        }
+                    });
+                });
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                muted(ui, self.t("시그널링 서버", "Signaling server"));
+                ui.label(RichText::new(&status.signal_url).monospace());
+            });
+            show_note(ui, &self.home_note);
+        });
+    }
+
+    fn viewers(&mut self, ui: &mut Ui, status: &Status) {
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("접속 중인 뷰어", "Connected viewers")).strong().size(17.0));
+            if status.sessions.is_empty() {
+                ui.label(RichText::new(self.t("접속 중인 뷰어가 없습니다.", "Nobody is connected.")).color(MUTED));
+            }
+            for session in &status.sessions {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&session.address).monospace().size(16.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cut = Button::new(RichText::new(self.t("끊기", "Disconnect")).color(BAD).strong())
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0, BAD))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(0.0, 36.0));
+                        if ui.add(cut).clicked() {
+                            self.link.send(Command::Disconnect(session.session.clone()));
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn connect(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("다른 PC로 접속", "Connect to another machine")).strong().size(17.0));
+            ui.label(self.t("상대 PC의 ID", "The other machine's ID"));
+            ui.add(TextEdit::singleline(&mut self.peer_id).hint_text("123-456-789").font(TextStyle::Monospace).desired_width(320.0));
+            ui.label(self.t("접속 비밀번호", "Access password"));
+            ui.add(TextEdit::singleline(&mut self.peer_password).password(true).desired_width(320.0));
+            muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
+            let view_only_label = self.t("보기 전용 (마우스와 키보드를 보내지 않음)", "View only (no mouse or keyboard)");
+            ui.checkbox(&mut self.view_only, view_only_label);
+
+            let busy = self.viewer.is_some();
+            let ready = !busy && model::plausible_device_id(&self.peer_id) && !self.peer_password.is_empty();
+            let caption = if busy { self.t("접속 중…", "Connected…") } else { self.t("접속", "Connect") };
+            if ui.add_enabled(ready, primary(caption)).clicked() {
+                let id = model::normalize_device_id(&self.peer_id);
+                match launch::start_viewer(&id, &self.peer_password, self.view_only) {
+                    Ok(viewer) => {
+                        self.viewer = Some(viewer);
+                        self.connect_note = None;
+                    }
+                    Err(e) => self.connect_note = Some(Note::bad(format!("{e:#}"))),
+                }
+                // The password has done its job; do not keep it in the window.
+                self.peer_password.clear();
+            }
+            show_note(ui, &self.connect_note);
+        });
+    }
+}
+
+// ───────────────────────────── settings ─────────────────────────────
+
+impl Controller {
+    fn settings(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        ui.heading(self.t("설정", "Settings"));
+        ui.add_space(6.0);
+        let Some(saved) = &snapshot.settings else {
+            card(ui, |ui| {
+                ui.label(self.t("설정은 에이전트가 관리합니다. 에이전트를 먼저 시작하세요.", "The agent keeps the settings. Start it first."));
+            });
+            return;
+        };
+        let in_session = snapshot.status.as_ref().is_some_and(|s| !s.sessions.is_empty());
+        let service = snapshot.agent.as_ref().is_some_and(|a| a.mode == Mode::Service);
+
+        let mut draft = self.draft.take().unwrap_or_else(|| SettingsDraft::from_settings(saved));
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
+            ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
+            ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
+            muted(ui, self.t(
+                "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
+                "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
+            ));
+        });
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("뷰어에게 허용할 것", "What viewers may do")).strong().size(17.0));
+            ui.checkbox(&mut draft.allow_input, self.t("마우스와 키보드 조작", "Use the mouse and keyboard"));
+            ui.checkbox(&mut draft.allow_clipboard, self.t("클립보드 공유", "Share the clipboard"));
+            ui.checkbox(&mut draft.allow_file_transfer, self.t("파일 받기 (다운로드 폴더에 저장)", "Receive files (into Downloads)"));
+        });
+        ui.add_space(6.0);
+
+        let changes = draft.changes_from(saved);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(changes.is_some(), primary(self.t("저장", "Save"))).clicked() {
+                if let Some(patch) = changes.clone() {
+                    self.settings_note = None;
+                    self.link.send(Command::SaveSettings(patch));
+                }
+            }
+            if ui.add_enabled(changes.is_some(), quiet(self.t("되돌리기", "Revert"))).clicked() {
+                draft = SettingsDraft::from_settings(saved);
+            }
+            if changes.is_some() && in_session {
+                ui.label(RichText::new(self.t("저장하면 접속 중인 뷰어가 끊깁니다.", "Saving disconnects the connected viewer.")).color(BAD));
+            }
+        });
+        show_note(ui, &self.settings_note);
+        self.draft = Some(draft);
+
+        ui.add_space(6.0);
+        self.password(ui, in_session, service);
+    }
+
+    fn password(&mut self, ui: &mut Ui, in_session: bool, service: bool) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(self.t("접속 비밀번호", "Access password")).strong().size(17.0));
+                if service {
+                    pill(ui, self.t("관리자 권한 필요", "Administrator rights needed"), QUIET_TINT, MUTED);
+                }
+            });
+            ui.label(RichText::new(self.t(
+                "비밀번호는 다시 표시되지 않습니다. 바꾸면 접속 중인 뷰어가 모두 끊깁니다.",
+                "The password is never shown again. Changing it disconnects every viewer.",
+            )).color(MUTED));
+
+            if let Some(generated) = self.generated.clone() {
+                Frame::new().fill(ACCENT_TINT).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
+                    ui.label(self.t("새 비밀번호입니다. 지금만 볼 수 있습니다.", "The new password. This is the only time it is shown."));
+                    ui.label(RichText::new(&generated).monospace().size(22.0));
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet(self.t("복사", "Copy"))).clicked() {
+                            ui.ctx().copy_text(generated.clone());
+                        }
+                        if ui.add(quiet(self.t("확인했습니다", "I have it"))).clicked() {
+                            self.generated = None;
+                        }
+                    });
+                });
+                return;
+            }
+
+            ui.label(self.t("새 비밀번호 (8자 이상)", "New password (at least 8 characters)"));
+            ui.add(TextEdit::singleline(&mut self.new_password).password(true).desired_width(320.0));
+            ui.label(self.t("한 번 더", "Once more"));
+            ui.add(TextEdit::singleline(&mut self.new_password_again).password(true).desired_width(320.0));
+
+            let typed = !self.new_password.is_empty() || !self.new_password_again.is_empty();
+            let problem = model::password_problem(&self.new_password, &self.new_password_again, self.lang);
+            if let (true, Some(problem)) = (typed, problem) {
+                muted(ui, problem);
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(problem.is_none(), primary(self.t("비밀번호 변경", "Change password"))).clicked() {
+                    self.password_note = None;
+                    self.link.send(Command::SetPassword(Some(self.new_password.trim().to_string())));
+                }
+                if ui.add(quiet(self.t("무작위로 만들고 한 번 보기", "Generate one and show it once"))).clicked() {
+                    self.password_note = None;
+                    self.link.send(Command::SetPassword(None));
+                }
+            });
+            if in_session {
+                muted(ui, self.t("지금 접속 중인 뷰어가 있습니다.", "A viewer is connected right now."));
+            }
+            show_note(ui, &self.password_note);
+        });
+    }
+}
