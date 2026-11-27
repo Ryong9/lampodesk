@@ -90,7 +90,7 @@ fn host_backend() -> Box<dyn backend::HostBackend> {
     #[cfg(windows)]
     {
         lampodesk_host::init_process();
-        Box::new(backend::WindowsHost::new())
+        Box::new(backend::LocalHost::new())
     }
     #[cfg(not(windows))]
     {

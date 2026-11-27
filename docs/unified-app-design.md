@@ -334,7 +334,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 네임드 파이프 통로 | 구현. 소유자와 ACL을 현재 사용자로 한정, 원격 클라이언트 거부, 접속자 확인, 에이전트 중복 실행 거부. 클라이언트는 파이프 소유자를 확인. 다른 사용자 계정에서의 접속 거부는 시험할 계정이 없어 확인하지 못함 | `crates/control/src/local.rs` |
 | 에이전트 상태 관리 | 구현, 가짜 백엔드로 테스트 | `crates/agent/src/agent.rs` |
 | 호스트 라이브러리 | 구현. 세션·캡처·입력 코드를 라이브러리로 옮기고 `Host`(시작, 중지, 세션 끊기, 이벤트)로 묶음. `lampodesk-host` 실행 파일은 명령줄 해석만 담당. Windows에서만 빌드와 테스트 확인 | `crates/host/src/lib.rs` |
-| 호스트 백엔드 연결 | Windows에서 구현. `WindowsHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
+| 호스트 백엔드 연결 | Windows에서 구현. `LocalHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
 | 요청 `status`, `set_sharing`, `get_settings`, `set_settings`, `set_password`, `disconnect_session` | 구현 | |
 | 요청 `recent_log` | 구현. 최신 순 200건까지와 보내지 않은 이전 기록 수 응답 | `crates/control/src/wire.rs` |
 | 요청 `answer_consent` | 구현. 기다리는 뷰어가 없으면 `invalid` 응답 | `crates/agent/src/agent.rs` |

@@ -80,9 +80,12 @@ impl HostBackend for Unsupported {
     }
 }
 
-/// The Windows host, driven as a library.
+/// The host of this machine, driven as a library inside the agent: the user-mode way of
+/// sharing, in the session of whoever started the agent. It is named for where it runs, not for
+/// a system: Windows has it today and macOS gets the same one, while a Windows service that
+/// shares from outside the user's session will be another backend beside it.
 #[cfg(windows)]
-pub struct WindowsHost {
+pub struct LocalHost {
     /// Failed authentication attempts, kept across restarts: applying a setting or changing the
     /// password restarts the host, and that must not clear a guesser's record.
     guard: std::sync::Arc<lampodesk_host::AuthGuard>,
@@ -90,14 +93,14 @@ pub struct WindowsHost {
 }
 
 #[cfg(windows)]
-impl WindowsHost {
+impl LocalHost {
     pub fn new() -> Self {
         Self { guard: lampodesk_host::AuthGuard::new(), running: std::sync::Mutex::new(None) }
     }
 }
 
 #[cfg(windows)]
-impl HostBackend for WindowsHost {
+impl HostBackend for LocalHost {
     fn supported(&self) -> bool {
         true
     }
