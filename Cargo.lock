@@ -2410,6 +2410,7 @@ dependencies = [
  "clap",
  "lampodesk-control",
  "lampodesk-core",
+ "lampodesk-guard",
  "lampodesk-host",
  "log",
  "rpassword",
@@ -2427,6 +2428,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "lampodesk-control",
+ "lampodesk-guard",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2475,6 +2477,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lampodesk-guard"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "lampodesk-host"
 version = "0.1.0"
 dependencies = [
@@ -2486,6 +2496,7 @@ dependencies = [
  "futures-util",
  "keycode",
  "lampodesk-core",
+ "lampodesk-guard",
  "lampodesk-proto",
  "log",
  "rand 0.9.5",
@@ -2515,6 +2526,7 @@ dependencies = [
  "clap",
  "env_logger",
  "futures-util",
+ "lampodesk-guard",
  "lampodesk-proto",
  "log",
  "rand 0.9.5",
@@ -2539,6 +2551,7 @@ dependencies = [
  "egui-winit",
  "keycode",
  "lampodesk-core",
+ "lampodesk-guard",
  "lampodesk-proto",
  "lampodesk-vt",
  "log",

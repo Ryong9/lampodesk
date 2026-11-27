@@ -125,6 +125,8 @@ fn valid_device_id(id: &str) -> bool {
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
+    // It holds a few hundred bytes for each machine it knows of and each connection.
+    lampodesk_guard::watch("lampodesk-signal", 1024);
 
     let mut state = State { state_file: cli.state.clone(), ..Default::default() };
     if let Some(path) = &cli.state {

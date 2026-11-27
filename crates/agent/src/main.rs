@@ -76,6 +76,8 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => {
+            // With the host inside it, it holds what capturing and encoding a screen takes.
+            lampodesk_guard::watch("lampodesk-agent", 3072);
             let config_path = cli.config.unwrap_or_else(Config::default_path);
             runtime.block_on(run(config_path, endpoint))
         }

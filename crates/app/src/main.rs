@@ -29,6 +29,8 @@ fn main() -> eframe::Result {
             }
         }
     }
+    // The controller is a window and an icon; it stays up for weeks.
+    lampodesk_guard::watch("lampodesk", 1536);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("lampodesk")

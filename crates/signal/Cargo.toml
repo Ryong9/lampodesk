@@ -9,6 +9,7 @@ name = "lampodesk-signal"
 path = "src/main.rs"
 
 [dependencies]
+lampodesk-guard.workspace = true
 lampodesk-proto.workspace = true
 anyhow.workspace = true
 clap.workspace = true

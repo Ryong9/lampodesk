@@ -77,7 +77,10 @@ fn main() -> Result<()> {
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
 
     match cli.command.unwrap_or(Command::Run { display: 0 }) {
-        Command::Run { display } => run(config_path, display),
+        Command::Run { display } => {
+            lampodesk_guard::watch("lampodesk-host", 3072);
+            run(config_path, display)
+        }
         Command::Info => {
             let config = load_config(&config_path)?;
             print_identity(&config, true);

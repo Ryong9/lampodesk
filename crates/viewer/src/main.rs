@@ -86,6 +86,8 @@ fn parse_snapshot(value: &str) -> Result<(PathBuf, u64), String> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     lampodesk_core::logging::init(None);
+    // A viewer showing a 4K screen uses well under a gigabyte.
+    lampodesk_guard::watch("lampodesk-viewer", 3072);
     match cli.command {
         Command::Connect { id, view_only, test_pointer, test_send_file } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
