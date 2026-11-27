@@ -12,6 +12,7 @@ use lampodesk_control::{AgentState, ConsentInfo, Mode, Settings, Status};
 use crate::launch::{self, ViewerEnd};
 use crate::link::{Command, Done, Link, Outcome, Snapshot};
 use crate::model::{self, Lang, LogFilter, SettingsDraft, Tone};
+use crate::tray::{self, Tray};
 
 const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
 const SURFACE: Color32 = Color32::WHITE;
@@ -139,6 +140,10 @@ pub struct Controller {
     /// The request an answer was sent for and has not been confirmed yet.
     consent_answered: Option<String>,
     consent_note: Option<Note>,
+    /// The tray icon, where there is one. With it, closing the window only hides it.
+    tray: Option<Tray>,
+    /// Set once the user has chosen to quit, so that the window may really close.
+    quitting: bool,
 }
 
 impl Controller {
@@ -164,6 +169,76 @@ impl Controller {
             consent_seen: None,
             consent_answered: None,
             consent_note: None,
+            tray: None,
+            quitting: false,
+        }
+    }
+
+    /// Puts the tray icon up. Without one (it could not be created, or this platform has none)
+    /// the controller is its window, and closing that quits.
+    pub fn install_tray(&mut self, ctx: &egui::Context) {
+        let wake = ctx.clone();
+        match Tray::new(self.lang, move || wake.request_repaint()) {
+            Ok(tray) => self.tray = Some(tray),
+            Err(e) => log::warn!("running without a tray icon: {e}"),
+        }
+    }
+
+    fn bring_to_front(ctx: &egui::Context) {
+        tray::activate_app();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Comes to the front once for each new viewer that waits to be let in: somebody is waiting
+    /// on a clock. Runs whether or not the window is showing.
+    fn attend_to_consent(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        let first = snapshot.status.as_ref().and_then(|s| s.consent_requests.first());
+        let Some(request) = first else {
+            self.consent_seen = None;
+            return;
+        };
+        if self.consent_seen.as_deref() != Some(request.session.as_str()) {
+            self.consent_seen = Some(request.session.clone());
+            self.consent_note = None;
+            Self::bring_to_front(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+    }
+
+    /// Keeps the tray icon current and carries out what was chosen from it.
+    fn tend_tray(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        let Some(tray) = self.tray.as_mut() else { return };
+        let model = tray::model_of(snapshot, &chrono::Local::now(), self.lang);
+        // Before the menu is made current: what was clicked is read off the menu as it was.
+        let actions = tray.actions();
+        tray.show(&model);
+        for action in actions {
+            match action {
+                tray::Action::Open => Self::bring_to_front(ctx),
+                tray::Action::DisconnectAll => {
+                    for session in &model.sessions {
+                        self.link.send(Command::Disconnect(session.clone()));
+                    }
+                }
+                tray::Action::SetSharing(on) => self.link.send(Command::SetSharing(on)),
+                tray::Action::CopyId => {
+                    if let Some(id) = &model.device_id {
+                        ctx.copy_text(id.clone());
+                    }
+                }
+                tray::Action::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        // Closing the window leaves the controller behind its icon, where it can still ask
+        // about a viewer that wants in. Quitting is in the icon's menu.
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
     }
 
@@ -226,6 +301,13 @@ impl Controller {
 }
 
 impl eframe::App for Controller {
+    /// Runs before every frame, and also while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let snapshot = self.link.snapshot();
+        self.attend_to_consent(ctx, &snapshot);
+        self.tend_tray(ctx, &snapshot);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.take_outcome();
         self.watch_viewer();
@@ -811,19 +893,10 @@ impl Controller {
     fn consent(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
         let waiting: &[ConsentInfo] = snapshot.status.as_ref().map(|s| s.consent_requests.as_slice()).unwrap_or(&[]);
         let Some(request) = waiting.first() else {
-            self.consent_seen = None;
             self.consent_answered = None;
             self.consent_note = None;
             return;
         };
-        if self.consent_seen.as_deref() != Some(request.session.as_str()) {
-            self.consent_seen = Some(request.session.clone());
-            self.consent_note = None;
-            // Somebody is waiting on a clock: come to the front.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-        }
         // Keeps the countdown moving.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
@@ -984,7 +1057,15 @@ mod tests {
         };
         let draw = |controller: &mut Controller, snapshot: &Snapshot| {
             let ctx = egui::Context::default();
-            for _ in 0..3 {
+            let first = snapshot.status.as_ref().unwrap().consent_requests.first();
+            let new_request = first.is_some_and(|r| Some(r.session.as_str()) != controller.consent_seen.as_deref());
+            for frame in 0..3 {
+                let logic = ctx.run_logic(&egui::RawInput::default(), |ctx| controller.attend_to_consent(ctx, snapshot));
+                let commands = logic.viewport_commands.get(&egui::ViewportId::ROOT).map(Vec::as_slice).unwrap_or_default();
+                // A hidden window only runs logic. Restore and focus it once, without needing a paint.
+                for command in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
+                    assert_eq!(commands.contains(&command), new_request && frame == 0);
+                }
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.consent(ui.ctx(), snapshot));
                 output.textures_delta.clear();
             }

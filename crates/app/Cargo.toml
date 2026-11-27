@@ -22,3 +22,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `clipboard` is what connects copy and paste to the system clipboard; without it they only work
 # inside the window.
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+
+# The tray icon. Linux would pull in GTK for it, and nothing there is tested, so it is left out.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.27"
+
+# To make the controller the active application when its window has to come to the front.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }

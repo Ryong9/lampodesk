@@ -11,6 +11,7 @@
 mod launch;
 mod link;
 mod model;
+mod tray;
 mod ui;
 
 use eframe::egui;
@@ -43,7 +44,9 @@ fn main() -> eframe::Result {
             ui::apply_style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let link = link::Link::start(endpoint, move || ctx.request_repaint());
-            Ok(Box::new(ui::Controller::new(link, lang)))
+            let mut controller = ui::Controller::new(link, lang);
+            controller.install_tray(&cc.egui_ctx);
+            Ok(Box::new(controller))
         }),
     )
 }
