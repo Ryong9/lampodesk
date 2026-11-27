@@ -17,6 +17,8 @@ anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 tokio.workspace = true
+# Local time for the connection log.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `clipboard` is what connects copy and paste to the system clipboard; without it they only work
 # inside the window.
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }

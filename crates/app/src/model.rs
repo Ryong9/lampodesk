@@ -1,6 +1,7 @@
 //! What the controller knows and how it words it. No drawing and no I/O, so it can be tested.
 
-use lampodesk_control::{AgentState, Settings, SettingsPatch, Status};
+use chrono::{DateTime, Datelike, TimeZone, Timelike};
+use lampodesk_control::{AgentState, LogEntry, LogKind, Settings, SettingsPatch, Status};
 
 /// The languages the controller speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,11 +118,242 @@ pub fn password_problem(first: &str, second: &str, lang: Lang) -> Option<&'stati
     }
 }
 
+/// Which lines of the connection log are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    /// Viewers that got in.
+    Connected,
+    /// Attempts that did not.
+    Refused,
+}
+
+impl LogFilter {
+    pub fn admits(self, entry: &LogEntry) -> bool {
+        match self {
+            LogFilter::All => true,
+            LogFilter::Connected => entry.kind == LogKind::Session,
+            LogFilter::Refused => entry.kind != LogKind::Session,
+        }
+    }
+}
+
+/// How a result is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Bad,
+    Quiet,
+}
+
+/// One line of the connection log, worded for the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRow {
+    pub when: String,
+    pub address: String,
+    pub result: String,
+    pub tone: Tone,
+    pub duration: String,
+    /// Why a session ended, in the host's words.
+    pub note: Option<String>,
+}
+
+/// `Today 14:36`, `Yesterday 21:40`, then the date; the year only when it is not this one.
+pub fn format_when<Tz: TimeZone>(at: &DateTime<Tz>, now: &DateTime<Tz>, lang: Lang) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (day, today) = (at.date_naive(), now.date_naive());
+    let time = format!("{:02}:{:02}", at.hour(), at.minute());
+    match (today - day).num_days() {
+        0 => format!("{} {time}", lang.pick("오늘", "Today")),
+        1 => format!("{} {time}", lang.pick("어제", "Yesterday")),
+        _ if day.year() == today.year() => match lang {
+            Lang::Ko => format!("{}월 {}일 {time}", day.month(), day.day()),
+            Lang::En => format!("{} {} {time}", day.day(), MONTHS[day.month0() as usize]),
+        },
+        _ => format!("{:04}-{:02}-{:02} {time}", day.year(), day.month(), day.day()),
+    }
+}
+
+/// A length of time to the precision a person cares about.
+pub fn format_duration(secs: u64, lang: Lang) -> String {
+    let (hours, minutes) = (secs / 3600, secs % 3600 / 60);
+    match lang {
+        Lang::Ko if hours > 0 && minutes > 0 => format!("{hours}시간 {minutes}분"),
+        Lang::Ko if hours > 0 => format!("{hours}시간"),
+        Lang::Ko if minutes > 0 => format!("{minutes}분"),
+        Lang::Ko => format!("{secs}초"),
+        Lang::En if hours > 0 && minutes > 0 => format!("{hours} h {minutes} min"),
+        Lang::En if hours > 0 => format!("{hours} h"),
+        Lang::En if minutes > 0 => format!("{minutes} min"),
+        Lang::En => format!("{secs} s"),
+    }
+}
+
+/// Words one log entry. `now` also says which time zone the times are shown in.
+pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -> LogRow {
+    let when = match i64::try_from(entry.at_unix).ok().and_then(|at| now.timezone().timestamp_opt(at, 0).single()) {
+        Some(at) => format_when(&at, now, lang),
+        None => entry.at_unix.to_string(),
+    };
+    let dash = || "-".to_string();
+    let (result, tone, duration) = match entry.kind {
+        LogKind::Session => {
+            let duration = if entry.ongoing {
+                let so_far = u64::try_from(now.timestamp()).unwrap_or(0).saturating_sub(entry.at_unix);
+                match lang {
+                    Lang::Ko => format!("진행 중 ({})", format_duration(so_far, lang)),
+                    Lang::En => format!("Still on ({})", format_duration(so_far, lang)),
+                }
+            } else {
+                match entry.ended_unix {
+                    Some(ended) => format_duration(ended.saturating_sub(entry.at_unix), lang),
+                    None => lang.pick("알 수 없음", "Unknown").to_string(),
+                }
+            };
+            (lang.pick("접속", "Connected").to_string(), Tone::Good, duration)
+        }
+        LogKind::AuthFailed => {
+            let result = match (entry.recent_failures, lang) {
+                (Some(count), Lang::Ko) if count > 1 => format!("비밀번호 실패 (최근 {count}번째)"),
+                (Some(count), Lang::En) if count > 1 => format!("Wrong password (no. {count} lately)"),
+                _ => lang.pick("비밀번호 실패", "Wrong password").to_string(),
+            };
+            (result, Tone::Bad, dash())
+        }
+        LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
+    };
+    LogRow { when, address: entry.address.clone(), result, tone, duration, note: entry.reason.clone() }
+}
+
+/// How far back [`recent_failures`] looks: ten minutes.
+pub const RECENT_FAILURE_WINDOW_SECS: u64 = 600;
+/// Fewer failed attempts than this are a typing mistake, not something to warn about.
+const FAILURES_WORTH_A_WARNING: usize = 3;
+
+/// Failed attempts in the last ten minutes, when there are enough to warn about: how many, and
+/// from how many addresses.
+pub fn recent_failures(entries: &[LogEntry], now_unix: u64) -> Option<(usize, usize)> {
+    let since = now_unix.saturating_sub(RECENT_FAILURE_WINDOW_SECS);
+    let mut addresses: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.kind == LogKind::AuthFailed && e.at_unix >= since)
+        .map(|e| e.address.as_str())
+        .collect();
+    let count = addresses.len();
+    addresses.sort_unstable();
+    addresses.dedup();
+    (count >= FAILURES_WORTH_A_WARNING).then_some((count, addresses.len()))
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::FixedOffset;
     use lampodesk_control::{Mode, SessionInfo};
 
     use super::*;
+
+    /// 2026-11-26 14:40 in Seoul.
+    fn now() -> DateTime<FixedOffset> {
+        FixedOffset::east_opt(9 * 3600).unwrap().with_ymd_and_hms(2026, 11, 26, 14, 40, 0).unwrap()
+    }
+
+    fn at(hours_ago: i64, minutes_ago: i64) -> u64 {
+        (now().timestamp() - hours_ago * 3600 - minutes_ago * 60) as u64
+    }
+
+    fn entry(kind: LogKind, at_unix: u64) -> LogEntry {
+        LogEntry {
+            kind,
+            at_unix,
+            address: "203.0.113.24".into(),
+            ongoing: false,
+            ended_unix: None,
+            reason: None,
+            recent_failures: None,
+        }
+    }
+
+    #[test]
+    fn times_read_as_today_yesterday_or_a_date() {
+        let zone = now().timezone();
+        let when = |y, m, d, h, min| format_when(&zone.with_ymd_and_hms(y, m, d, h, min, 0).unwrap(), &now(), Lang::Ko);
+        assert_eq!(when(2026, 11, 26, 14, 36), "오늘 14:36");
+        assert_eq!(when(2026, 11, 26, 0, 5), "오늘 00:05");
+        assert_eq!(when(2026, 11, 25, 23, 59), "어제 23:59", "yesterday goes by the calendar, not by 24 hours");
+        assert_eq!(when(2026, 11, 24, 9, 12), "11월 24일 09:12");
+        assert_eq!(when(2025, 12, 31, 9, 12), "2025-12-31 09:12");
+        let english = format_when(&zone.with_ymd_and_hms(2026, 9, 3, 7, 5, 0).unwrap(), &now(), Lang::En);
+        assert_eq!(english, "3 Sep 07:05");
+    }
+
+    #[test]
+    fn durations_are_rounded_to_what_matters() {
+        assert_eq!(format_duration(0, Lang::Ko), "0초");
+        assert_eq!(format_duration(59, Lang::Ko), "59초");
+        assert_eq!(format_duration(60, Lang::Ko), "1분");
+        assert_eq!(format_duration(48 * 60 + 30, Lang::Ko), "48분");
+        assert_eq!(format_duration(3600, Lang::Ko), "1시간");
+        assert_eq!(format_duration(2 * 3600 + 5 * 60, Lang::Ko), "2시간 5분");
+        assert_eq!(format_duration(2 * 3600 + 5 * 60, Lang::En), "2 h 5 min");
+        assert_eq!(format_duration(45, Lang::En), "45 s");
+    }
+
+    #[test]
+    fn log_rows_say_what_happened() {
+        let mut session = entry(LogKind::Session, at(0, 14));
+        session.ongoing = true;
+        let row = log_row(&session, &now(), Lang::Ko);
+        assert_eq!((row.when.as_str(), row.result.as_str(), row.tone), ("오늘 14:26", "접속", Tone::Good));
+        assert_eq!(row.duration, "진행 중 (14분)");
+
+        session.ongoing = false;
+        session.ended_unix = Some(session.at_unix + 48 * 60);
+        session.reason = Some("viewer disconnected".into());
+        let row = log_row(&session, &now(), Lang::Ko);
+        assert_eq!((row.duration.as_str(), row.note.as_deref()), ("48분", Some("viewer disconnected")));
+
+        // The agent stopped before the session ended.
+        session.ended_unix = None;
+        assert_eq!(log_row(&session, &now(), Lang::Ko).duration, "알 수 없음");
+
+        let mut failed = entry(LogKind::AuthFailed, at(0, 5));
+        failed.recent_failures = Some(1);
+        let row = log_row(&failed, &now(), Lang::Ko);
+        assert_eq!((row.result.as_str(), row.tone, row.duration.as_str()), ("비밀번호 실패", Tone::Bad, "-"));
+        failed.recent_failures = Some(4);
+        assert_eq!(log_row(&failed, &now(), Lang::Ko).result, "비밀번호 실패 (최근 4번째)");
+
+        let newer = entry(LogKind::Other, at(30, 0));
+        let row = log_row(&newer, &now(), Lang::En);
+        assert_eq!((row.when.as_str(), row.result.as_str(), row.tone), ("Yesterday 08:40", "Other", Tone::Quiet));
+    }
+
+    #[test]
+    fn the_log_filter_separates_those_who_got_in_from_those_who_did_not() {
+        let (session, failed, other) =
+            (entry(LogKind::Session, 1), entry(LogKind::AuthFailed, 2), entry(LogKind::Other, 3));
+        assert!([&session, &failed, &other].iter().all(|e| LogFilter::All.admits(e)));
+        assert!(LogFilter::Connected.admits(&session) && !LogFilter::Connected.admits(&failed));
+        assert!(!LogFilter::Refused.admits(&session) && LogFilter::Refused.admits(&failed));
+        assert!(LogFilter::Refused.admits(&other));
+    }
+
+    #[test]
+    fn a_burst_of_failed_attempts_is_worth_a_warning() {
+        let now_unix = now().timestamp() as u64;
+        let failed_at = |minutes_ago, address: &str| LogEntry { address: address.into(), ..entry(LogKind::AuthFailed, at(0, minutes_ago)) };
+        let two = [failed_at(1, "198.51.100.7"), failed_at(2, "198.51.100.7"), entry(LogKind::Session, at(0, 1))];
+        assert_eq!(recent_failures(&two, now_unix), None, "a couple of slips are not an attack");
+
+        let burst = [
+            failed_at(1, "198.51.100.7"),
+            failed_at(2, "198.51.100.7"),
+            failed_at(3, "198.51.100.9"),
+            failed_at(11, "198.51.100.9"),
+        ];
+        assert_eq!(recent_failures(&burst, now_unix), Some((3, 2)), "the one from eleven minutes ago is not counted");
+        assert_eq!(recent_failures(&burst, now_unix + 3600), None, "and the warning goes away on its own");
+    }
 
     fn status(state: AgentState) -> Status {
         Status {

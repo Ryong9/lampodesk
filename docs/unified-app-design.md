@@ -180,6 +180,9 @@ TCP 포트는 쓰지 않는다. 같은 PC의 다른 사용자나 웹 페이지�
 **접속 기록**
 
 - 시각, 주소, 성공·실패, 지속 시간
+- 결과로 걸러 보기: 전체, 성공, 실패·거부
+- 짧은 시간에 실패가 몰릴 때의 경고와 원격 접속 끄기 버튼
+- 기록 위치와 보관 기간 안내: 이 PC에만 저장, 90일 뒤 삭제
 
 **트레이 아이콘**
 
@@ -299,7 +302,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 
 ## 구현 현황
 
-2026-11-25 기준이다.
+2026-11-26 기준이다.
 
 | 항목 | 상태 | 위치 |
 |---|---|---|
@@ -310,13 +313,16 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 호스트 라이브러리 | 구현. 세션·캡처·입력 코드를 라이브러리로 옮기고 `Host`(시작, 중지, 세션 끊기, 이벤트)로 묶음. `lampodesk-host` 실행 파일은 명령줄 해석만 담당. Windows에서만 빌드와 테스트 확인 | `crates/host/src/lib.rs` |
 | 호스트 백엔드 연결 | Windows에서 구현. `WindowsHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
 | 요청 `status`, `set_sharing`, `get_settings`, `set_settings`, `set_password`, `disconnect_session` | 구현 | |
-| 요청 `answer_consent`, `recent_log` | 규격만 정의. `not_implemented` 응답 | |
+| 요청 `recent_log` | 구현. 최신 순 200건까지와 보내지 않은 이전 기록 수 응답 | `crates/control/src/wire.rs` |
+| 요청 `answer_consent` | 규격만 정의. `not_implemented` 응답 | |
+| 접속 기록 보관 | 구현. 설정 파일 옆 `connections.jsonl`, 소유자만 읽기. 90일 보관, 최대 500건, 초과 시 실패 기록부터 삭제. 에이전트 종료로 끝을 모르는 세션은 지속 시간 미상으로 표시 | `crates/agent/src/history.rs` |
 | 설정 항목 | 시그널링 주소와 허용 항목 셋. ICE 서버와 수락 방식은 이후 추가 | |
-| 명령줄 | `lampodesk-agent ctl status·on·off·settings·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
-| 컨트롤러 창 | 홈과 설정 화면 구현. macOS에서 빌드와 실행 확인, Windows 미확인 | `crates/app` |
+| 명령줄 | `lampodesk-agent ctl status·on·off·settings·log·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
+| 컨트롤러 창 | 홈, 설정, 접속 기록 화면 구현. macOS에서 빌드와 실행 확인, Windows 미확인 | `crates/app` |
 | 컨트롤러의 홈 | ID와 상태, 공유 스위치, 접속 중인 뷰어와 끊기, 다른 PC로 접속(뷰어 실행), 에이전트 시작 | `crates/app/src/ui.rs` |
 | 컨트롤러의 설정 | 시그널링 주소, 허용 항목 셋, 비밀번호 변경과 무작위 생성(한 번 표시) | `crates/app/src/ui.rs` |
-| 컨트롤러의 접속 기록, 트레이, 접속 수락, 수락 방식 설정 | 미구현 | |
+| 컨트롤러의 접속 기록 | 시각, 주소, 결과, 지속 시간 표. 성공·실패 걸러 보기. 최근 10분 실패 3회 이상 경고와 원격 접속 끄기. 창 없는 그리기 테스트 통과, 창에서의 표시와 실제 접속으로 쌓인 기록은 미확인. 주소 잠금 표시와 수락 거부·시간 초과 기록은 미구현 | `crates/app/src/ui.rs` |
+| 컨트롤러의 트레이, 접속 수락, 수락 방식 설정 | 미구현 | |
 | 뷰어 창의 도구 막대, 파일 보내기 패널, 전체 화면 | 미구현 | |
 
 `lampodesk-host`가 에이전트에 명령을 전달하는 부분은 아직 없다. `lampodesk-host`는 지금도 에이전트와 무관하게

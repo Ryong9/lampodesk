@@ -11,7 +11,7 @@ use lampodesk_control::{AgentState, Mode, Status};
 
 use crate::launch::{self, ViewerEnd};
 use crate::link::{Command, Done, Link, Outcome, Snapshot};
-use crate::model::{self, Lang, SettingsDraft};
+use crate::model::{self, Lang, LogFilter, SettingsDraft, Tone};
 
 const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
 const SURFACE: Color32 = Color32::WHITE;
@@ -27,6 +27,9 @@ const BAD: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
 const BAD_TINT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xE8);
 const QUIET_TINT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF2);
 const TRACK_OFF: Color32 = Color32::from_rgb(0x6B, 0x72, 0x83);
+const WARN: Color32 = Color32::from_rgb(0x6B, 0x42, 0x00);
+const WARN_TINT: Color32 = Color32::from_rgb(0xFF, 0xF1, 0xD6);
+const WARN_LINE: Color32 = Color32::from_rgb(0xE2, 0xC2, 0x7A);
 
 /// Loads a system font that has Korean glyphs and decides the language.
 ///
@@ -88,6 +91,7 @@ pub fn apply_style(ctx: &egui::Context) {
 enum Page {
     Home,
     Settings,
+    Log,
 }
 
 /// A line of feedback under a form: what was done, or why it was not.
@@ -126,6 +130,9 @@ pub struct Controller {
     password_note: Option<Note>,
     // Anything else worth saying on the home screen.
     home_note: Option<Note>,
+    // The connection log.
+    log_filter: LogFilter,
+    log_note: Option<Note>,
 }
 
 impl Controller {
@@ -146,6 +153,8 @@ impl Controller {
             generated: None,
             password_note: None,
             home_note: None,
+            log_filter: LogFilter::All,
+            log_note: None,
         }
     }
 
@@ -157,7 +166,10 @@ impl Controller {
     fn take_outcome(&mut self) {
         let Some(outcome) = self.link.take_outcome() else { return };
         match outcome {
-            Outcome::Done(Done::Sharing | Done::Disconnected) => self.home_note = None,
+            Outcome::Done(Done::Sharing | Done::Disconnected) => {
+                self.home_note = None;
+                self.log_note = None;
+            }
             Outcome::Done(Done::SettingsSaved) => {
                 self.draft = None;
                 self.settings_note = Some(Note::good(self.t("저장했습니다.", "Saved.")));
@@ -179,6 +191,7 @@ impl Controller {
                 match self.page {
                     Page::Home => self.home_note = note,
                     Page::Settings => self.settings_note = note,
+                    Page::Log => self.log_note = note,
                 }
             }
         }
@@ -220,6 +233,7 @@ impl eframe::App for Controller {
                 match self.page {
                     Page::Home => self.home(ui, &snapshot),
                     Page::Settings => self.settings(ui, &snapshot),
+                    Page::Log => self.log(ui, &snapshot),
                 }
             });
         });
@@ -301,7 +315,11 @@ impl Controller {
         ui.add_space(4.0);
         ui.label(RichText::new("lampodesk").size(18.0).strong());
         ui.add_space(14.0);
-        for (page, label) in [(Page::Home, self.t("홈", "Home")), (Page::Settings, self.t("설정", "Settings"))] {
+        for (page, label) in [
+            (Page::Home, self.t("홈", "Home")),
+            (Page::Settings, self.t("설정", "Settings")),
+            (Page::Log, self.t("접속 기록", "Connection log")),
+        ] {
             let selected = self.page == page;
             let text = if selected { RichText::new(label).color(ACCENT_DEEP).strong() } else { RichText::new(label) };
             let button = Button::new(text)
@@ -589,5 +607,247 @@ impl Controller {
             }
             show_note(ui, &self.password_note);
         });
+    }
+}
+
+// ───────────────────────────── connection log ─────────────────────────────
+
+impl Controller {
+    fn log(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        ui.horizontal(|ui| {
+            ui.heading(self.t("접속 기록", "Connection log"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Laid out from the right, so the last one listed ends up first.
+                for (filter, label) in [
+                    (LogFilter::Refused, self.t("실패·거부", "Refused")),
+                    (LogFilter::Connected, self.t("성공", "Connected")),
+                    (LogFilter::All, self.t("전체", "All")),
+                ] {
+                    let selected = self.log_filter == filter;
+                    let text = if selected { RichText::new(label).color(ACCENT_DEEP).strong() } else { RichText::new(label) };
+                    let button = Button::new(text)
+                        .fill(if selected { ACCENT_TINT } else { SURFACE })
+                        .stroke(Stroke::new(1.0, if selected { ACCENT_DEEP } else { LINE }))
+                        .corner_radius(CornerRadius::same(255))
+                        .selected(selected)
+                        .min_size(Vec2::new(0.0, 36.0));
+                    if ui.add(button).clicked() {
+                        self.log_filter = filter;
+                    }
+                }
+            });
+        });
+        ui.label(RichText::new(self.t(
+            "이 PC로 들어온 접속 시도입니다. 성공하지 못한 시도도 남습니다.",
+            "Attempts to connect to this machine, including the ones that did not get in.",
+        )).color(MUTED));
+        ui.add_space(6.0);
+
+        let Some(status) = &snapshot.status else {
+            card(ui, |ui| {
+                ui.label(self.t("기록은 에이전트가 보관합니다. 에이전트를 먼저 시작하세요.", "The agent keeps the log. Start it first."));
+            });
+            return;
+        };
+        let Some(log) = &snapshot.log else {
+            card(ui, |ui| {
+                ui.label(self.t(
+                    "실행 중인 에이전트가 접속 기록을 보관하지 않는 버전입니다. 에이전트를 새 버전으로 다시 시작하세요.",
+                    "The running agent is a version that keeps no connection log. Restart it with a newer one.",
+                ));
+            });
+            return;
+        };
+
+        let now = chrono::Local::now();
+        let now_unix = u64::try_from(now.timestamp()).unwrap_or(0);
+        if let Some((count, addresses)) = model::recent_failures(&log.entries, now_unix) {
+            self.failure_warning(ui, status, count, addresses);
+            ui.add_space(6.0);
+            // The warning goes away by the clock, not by anything the agent says.
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+        }
+        show_note(ui, &self.log_note);
+
+        let rows: Vec<_> = log.entries.iter().filter(|e| self.log_filter.admits(e)).collect();
+        if rows.iter().any(|e| e.ongoing) {
+            // Keeps "still on (12 min)" moving.
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(20));
+        }
+        card(ui, |ui| {
+            if rows.is_empty() {
+                let nothing = if log.entries.is_empty() && !status.host_supported {
+                    self.t(
+                        "이 빌드에서는 화면을 공유할 수 없어 기록이 쌓이지 않습니다.",
+                        "This build cannot share the screen, so nothing is logged.",
+                    )
+                } else if log.entries.is_empty() {
+                    self.t("아직 기록이 없습니다.", "Nothing has been logged yet.")
+                } else {
+                    self.t("조건에 맞는 기록이 없습니다.", "Nothing matches this filter.")
+                };
+                ui.label(RichText::new(nothing).color(MUTED));
+                return;
+            }
+            const GAP: f32 = 28.0;
+            let column = ((ui.available_width() - GAP * 3.0) / 4.0).max(110.0);
+            ScrollArea::horizontal().id_salt("log-table").show(ui, |ui| {
+                egui::Grid::new("log").num_columns(4).striped(true).min_col_width(column).spacing(Vec2::new(GAP, 14.0)).show(ui, |ui| {
+                    for title in [
+                        self.t("시각", "When"),
+                        self.t("주소", "Address"),
+                        self.t("결과", "Result"),
+                        self.t("지속 시간", "Duration"),
+                    ] {
+                        muted(ui, title);
+                    }
+                    ui.end_row();
+                    for entry in rows {
+                        let row = model::log_row(entry, &now, self.lang);
+                        ui.label(&row.when);
+                        ui.label(RichText::new(&row.address).monospace());
+                        let (fill, ink) = match row.tone {
+                            Tone::Good => (GOOD_TINT, GOOD),
+                            Tone::Bad => (BAD_TINT, BAD),
+                            Tone::Quiet => (QUIET_TINT, MUTED),
+                        };
+                        ui.horizontal(|ui| pill(ui, &row.result, fill, ink));
+                        let duration = ui.label(RichText::new(&row.duration).color(MUTED));
+                        if let Some(note) = &row.note {
+                            duration.on_hover_text(note);
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+
+        ui.add_space(2.0);
+        muted(ui, self.t(
+            "기록은 이 PC에만 저장되고 90일 뒤 지워집니다. 주소는 뷰어가 쓰는 공유기나 중계 서버의 주소일 수 있습니다.",
+            "The log is kept on this machine only and entries are removed after 90 days. An address may be that of the viewer's router or of a relay.",
+        ));
+        if log.older > 0 {
+            muted(ui, &match self.lang {
+                Lang::Ko => format!("더 오래된 기록 {}건은 표시하지 않았습니다.", log.older),
+                Lang::En => format!("{} older entries are not shown.", log.older),
+            });
+        }
+    }
+
+    fn failure_warning(&mut self, ui: &mut Ui, status: &Status, count: usize, addresses: usize) {
+        Frame::new()
+            .fill(WARN_TINT)
+            .stroke(Stroke::new(1.0, WARN_LINE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let text = match self.lang {
+                        Lang::Ko => format!("최근 10분 동안 주소 {addresses}곳에서 비밀번호가 {count}번 틀렸습니다."),
+                        Lang::En => format!("{count} wrong passwords from {addresses} address(es) in the last 10 minutes."),
+                    };
+                    ui.label(RichText::new(text).color(WARN).strong());
+                    if status.sharing {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let off = Button::new(RichText::new(self.t("원격 접속 끄기", "Stop accepting connections")).color(WARN).strong())
+                                .fill(WARN_TINT)
+                                .stroke(Stroke::new(1.0, WARN))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(0.0, 36.0));
+                            if ui.add(off).clicked() {
+                                self.log_note = None;
+                                self.link.send(Command::SetSharing(false));
+                            }
+                        });
+                    }
+                });
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lampodesk_control::{HelloReply, LogEntry, LogKind, LogReply};
+
+    use super::*;
+
+    fn entry(kind: LogKind, seconds_ago: u64) -> LogEntry {
+        let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();
+        LogEntry {
+            kind,
+            at_unix: now - seconds_ago,
+            address: "203.0.113.24".into(),
+            ongoing: false,
+            ended_unix: None,
+            reason: None,
+            recent_failures: None,
+        }
+    }
+
+    fn snapshot(log: Option<LogReply>) -> Snapshot {
+        Snapshot {
+            agent: Some(HelloReply { protocol: 1, agent_version: "0.1.0".into(), mode: Mode::User }),
+            problem: None,
+            status: Some(Status {
+                state: AgentState::InSession,
+                detail: None,
+                device_id: "123456789".into(),
+                signal_url: "wss://signal.example.com".into(),
+                sharing: true,
+                host_supported: true,
+                sessions: Vec::new(),
+                agent_version: "0.1.0".into(),
+                mode: Mode::User,
+            }),
+            settings: None,
+            log,
+            outcome: None,
+        }
+    }
+
+    /// Draws the page a few times without a window, as a real frame would.
+    fn draw(controller: &mut Controller, snapshot: &Snapshot) {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.log(ui, snapshot));
+            // Nothing is painted here, so the font texture has nowhere to go.
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn the_log_page_draws_whatever_the_agent_sends() {
+        let nowhere = std::env::temp_dir().join(format!("ldk-ui-no-agent-{}", std::process::id()));
+        let full = LogReply {
+            entries: vec![
+                LogEntry { recent_failures: Some(3), ..entry(LogKind::AuthFailed, 60) },
+                LogEntry { recent_failures: Some(2), ..entry(LogKind::AuthFailed, 120) },
+                LogEntry { recent_failures: Some(1), ..entry(LogKind::AuthFailed, 180) },
+                LogEntry { ongoing: true, ..entry(LogKind::Session, 600) },
+                LogEntry {
+                    ended_unix: Some(1),
+                    reason: Some("viewer disconnected".into()),
+                    address: "2001:db8:1f:3a:9abc:def0:1234:5678".into(),
+                    ..entry(LogKind::Session, 90_000)
+                },
+                entry(LogKind::Session, 400 * 86_400),
+                entry(LogKind::Other, 5),
+                LogEntry { at_unix: u64::MAX, ..entry(LogKind::AuthFailed, 0) },
+            ],
+            older: 12,
+        };
+        for lang in [Lang::Ko, Lang::En] {
+            let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+            for filter in [LogFilter::All, LogFilter::Connected, LogFilter::Refused] {
+                controller.log_filter = filter;
+                draw(&mut controller, &snapshot(Some(full.clone())));
+            }
+            draw(&mut controller, &snapshot(Some(LogReply::default())));
+            // An agent too old to keep a log, and no agent at all.
+            draw(&mut controller, &snapshot(None));
+            draw(&mut controller, &Snapshot::default());
+        }
     }
 }

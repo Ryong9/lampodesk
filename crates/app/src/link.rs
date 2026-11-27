@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lampodesk_control::{Client, ControlError, HelloReply, Settings, SettingsPatch, Status};
+use lampodesk_control::{Client, ControlError, HelloReply, LogReply, Settings, SettingsPatch, Status};
 use tokio::sync::mpsc;
 
 /// What the window asks the agent to do.
@@ -47,6 +47,8 @@ pub struct Snapshot {
     pub problem: Option<String>,
     pub status: Option<Status>,
     pub settings: Option<Settings>,
+    /// The connection log. `None` from an agent too old to keep one.
+    pub log: Option<LogReply>,
     /// Result of the latest command, until the window takes it.
     pub outcome: Option<Outcome>,
 }
@@ -142,12 +144,32 @@ async fn run(
     }
 }
 
-async fn refresh(client: &Client, shared: &Mutex<Snapshot>, repaint: &Repaint) -> Result<(), ControlError> {
+/// Whether a refresh also fetches the connection log. It only changes when the agent says
+/// something happened, so the periodic refresh leaves it alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Log {
+    Fetch,
+    Keep,
+}
+
+async fn refresh(client: &Client, shared: &Mutex<Snapshot>, repaint: &Repaint, log: Log) -> Result<(), ControlError> {
     let status = client.status().await?;
     let settings = client.settings().await?;
+    let log = match log {
+        Log::Keep => None,
+        Log::Fetch => match client.recent_log().await {
+            Ok(log) => Some(Some(log)),
+            Err(e) if e.code == ControlError::DISCONNECTED => return Err(e),
+            // An older agent does not keep one. The rest of the window still works.
+            Err(_) => Some(None),
+        },
+    };
     update(shared, repaint, |s| {
         s.status = Some(status);
         s.settings = Some(settings);
+        if let Some(log) = log {
+            s.log = log;
+        }
     });
     Ok(())
 }
@@ -176,7 +198,7 @@ async fn serve(
     every: Duration,
 ) {
     let Ok(Some(mut events)) = client.subscribe().await else { return };
-    if refresh(client, shared, repaint).await.is_err() {
+    if refresh(client, shared, repaint, Log::Fetch).await.is_err() {
         return;
     }
     let mut tick = tokio::time::interval(every);
@@ -185,12 +207,12 @@ async fn serve(
         tokio::select! {
             event = events.recv() => {
                 // Events say that something changed; the status says what is true now.
-                if event.is_none() || refresh(client, shared, repaint).await.is_err() {
+                if event.is_none() || refresh(client, shared, repaint, Log::Fetch).await.is_err() {
                     return;
                 }
             }
             _ = tick.tick() => {
-                if refresh(client, shared, repaint).await.is_err() {
+                if refresh(client, shared, repaint, Log::Keep).await.is_err() {
                     return;
                 }
             }
@@ -202,7 +224,7 @@ async fn serve(
                     Err(e) => Outcome::Failed(e.message),
                 };
                 update(shared, repaint, |s| s.outcome = Some(outcome));
-                if refresh(client, shared, repaint).await.is_err() {
+                if refresh(client, shared, repaint, Log::Fetch).await.is_err() {
                     return;
                 }
             }
