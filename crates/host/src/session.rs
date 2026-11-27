@@ -468,11 +468,11 @@ pub(crate) async fn run(
     let config = &shared.config;
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
 
-    let bitrates = Bitrates {
-        start: config.host.start_bitrate_kbps as u64 * 1000,
-        min: config.host.min_bitrate_kbps as u64 * 1000,
-        max: config.host.max_bitrate_kbps as u64 * 1000,
-    };
+    // A configuration with the smallest above the largest made the rate control panic, for
+    // every viewer that connected, while the host went on saying it was waiting.
+    let max = (config.host.max_bitrate_kbps as u64).max(1) * 1000;
+    let min = (config.host.min_bitrate_kbps as u64 * 1000).min(max);
+    let bitrates = Bitrates { start: (config.host.start_bitrate_kbps as u64 * 1000).clamp(min, max), min, max };
     let Peer { pc, target_bitrate } =
         peer::build_peer(&config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
     // Anything below that fails before the session proper must not leave the connection open.
@@ -962,9 +962,12 @@ fn begin_video(
     let (frames_tx, frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
 
     let thread_control = control.clone();
+    let unstarted = events.clone();
     let spawned = std::thread::Builder::new().name("capture".into()).spawn(move || {
         let sink_control = thread_control.clone();
-        let result = video::run(settings, thread_control, move |event| {
+        // However the capture ends, the session hears of it. If it ended by panicking and
+        // nothing said so, the session would stay: no picture, and a viewer still able to type.
+        let run = std::panic::AssertUnwindSafe(|| video::run(settings, thread_control, move |event| {
             encoder_bitrate
                 .store((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64, Ordering::Relaxed);
             let event = match event {
@@ -975,12 +978,17 @@ fn begin_video(
                 other => other,
             };
             deliver(&frames_tx, &sink_control, event);
-        });
-        let _ = events.send(Event::VideoEnded(result.err().map(|e| format!("{e:#}"))));
+        }));
+        let ended = match std::panic::catch_unwind(run) {
+            Ok(result) => result.err().map(|e| format!("{e:#}")),
+            Err(_) => Some("the screen capture stopped unexpectedly".to_string()),
+        };
+        let _ = events.send(Event::VideoEnded(ended));
     });
     if let Err(e) = spawned {
         log::error!("could not start the capture thread: {e}");
         control.stop();
+        let _ = unstarted.send(Event::VideoEnded(Some(format!("could not start the screen capture: {e}"))));
     }
     (Video { control, track, ssrc, payload_type, last_frame: None, stats: SendStats::default() }, frames_rx)
 }
