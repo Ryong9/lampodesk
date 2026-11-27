@@ -60,6 +60,21 @@
 | 6 | Windows 실사용 | 없음 | 코드 서명 인증서 |
 | 7 | macOS 화면 공유 | 없음 예정. 필요 시 사전 확인 | Apple 개발자 계정(공증용) |
 
+**진행 순서**
+
+단계 번호는 항목을 가리키는 이름으로 두고, 진행은 아래 순서로 한다. 2026-11-28에 큰 기능을 먼저 하기로 정했다.
+
+| 순서 | 대상 | 담당 | 비고 |
+|---|---|---|---|
+| 1 | 7단계 macOS 화면 공유 | macOS | 아래와 동시에 진행 |
+| 1 | 6단계의 서비스 모드 | Windows | 위와 동시에 진행 |
+| 2 | 4단계 네트워크(TURN, 상시 서버) | macOS 구현, Windows 확인 | 서버 필요 |
+| 3 | 5단계 프로토콜 v2 | macOS 구현, Windows 확인 | 설계 확인 후 진행 |
+| 4 | 2단계와 3단계의 남은 항목, 6단계의 나머지 | 양쪽 | |
+
+두 작업이 동시에 진행되는 동안 겹치는 곳은 `docs/macos-host-design.md`의 "Windows 서비스 모드와의 접점"을
+따른다.
+
 ## 1단계 뷰어 도구 막대 마무리
 
 **범위**
@@ -200,7 +215,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 
 | 항목 | 내용 | 담당 | 브랜치 | 상태 |
 |---|---|---|---|---|
-| 서비스 모드 | SYSTEM 서비스와 사용자 세션 보조 프로세스(캡처·입력). 네임드 파이프 호출자 확인, 관리자 전용 설정과 비밀번호 변경 | Windows 구현, macOS 설계 검토 | `windows-service` | 대기 |
+| 서비스 모드 | SYSTEM 서비스와 사용자 세션 보조 프로세스(캡처·입력). 네임드 파이프 호출자 확인, 관리자 전용 설정과 비밀번호 변경 설계 문서 `docs/windows-service-design.md`를 먼저 작성 | Windows 구현, macOS 설계 검토 | `windows-service` | 진행 |
 | 자동 시작 | 사용자 모드 자동 시작. Windows는 HKCU Run 키, macOS는 LaunchAgent. 컨트롤러 설정에 스위치 | Windows, macOS | `autostart` | 대기 |
 | 설치 프로그램과 갱신 | Windows 설치 프로그램, 갱신 시 에이전트 종료·교체·재시작. `scripts/install.ps1`을 대체 | Windows | `windows-installer` | 대기 |
 | 코드 서명 | 실행 파일과 설치 프로그램 서명 | Windows, 사용자 | `windows-installer` | 보류 |
@@ -220,7 +235,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 
 | 항목 | 내용 | 담당 | 브랜치 | 상태 |
 |---|---|---|---|---|
-| 설계 문서 | `docs/macos-host-design.md`. 캡처·인코딩·입력의 API 선택, 권한 흐름, `crates/host`의 플랫폼 분리 방식, 앱 번들 구조 | macOS | `macos-host-design` | 대기 |
+| 설계 문서 | `docs/macos-host-design.md`. 캡처·인코딩·입력의 API 선택, 권한 흐름, `crates/host`의 플랫폼 분리 방식, 앱 번들 구조 | macOS | `macos-host-design` | 확인 |
 | 화면 캡처 | ScreenCaptureKit. 여러 모니터, Retina 배율, 일시 정지와 재개 | macOS | `macos-host` | 대기 |
 | 영상 인코딩 | VideoToolbox H.264. `crates/vt`는 현재 디코딩만 있음. 키프레임 요청, 비트레이트 조절 | macOS | `macos-host` | 대기 |
 | 입력 주입 | 마우스와 키보드 주입, 키 매핑, 포인터 모양 전달, 세션 종료 시 눌린 키 해제 | macOS | `macos-host` | 대기 |
