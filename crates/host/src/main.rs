@@ -136,6 +136,13 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
             config.signal_url
         );
     }
+    if config.host.require_consent {
+        // Refusing is the safe reading of a setting this program cannot honour.
+        log::warn!(
+            "the configuration asks for consent at this machine, and lampodesk-host has nobody to ask: every viewer \
+             will be refused. Run the agent and its controller instead, or switch the setting off."
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     runtime.block_on(async move {
         // Everything worth knowing is already in the log; the events are for the agent.

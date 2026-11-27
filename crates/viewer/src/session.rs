@@ -33,6 +33,10 @@ use crate::pipeline::{AccessUnit, Shared};
 use crate::rtp::FrameAssembler;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longest a host may ask this viewer to wait for the person at the host to accept.
+const MAX_CONSENT_WAIT: Duration = Duration::from_secs(120);
+/// Added to that wait, so that the host's own refusal arrives before this viewer gives up.
+const CONSENT_GRACE: Duration = Duration::from_secs(5);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
 /// Minimum spacing between keyframe requests; a keyframe needs a round trip to arrive.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(400);
@@ -376,6 +380,16 @@ pub async fn run(
                                 peer::send(&control, Body::AuthFinish(proto::AuthFinish { confirm })).await?;
                             }
                             Body::AuthFail(fail) => bail!("the host refused the connection: {}", fail.reason),
+                            // The password was right and the person at the host is being asked.
+                            // Only a host that has proven the password itself is believed, and
+                            // only up to a limit, so that it cannot keep this viewer waiting
+                            // for ever.
+                            Body::AuthPending(pending) if matches!(auth, AuthState::AwaitResult) => {
+                                let wait = Duration::from_secs(u64::from(pending.timeout_secs)).min(MAX_CONSENT_WAIT);
+                                log::info!("the host is asking its user; waiting up to {} s", wait.as_secs());
+                                status(format!("{pretty_id}: waiting for the host to accept…"));
+                                deadline.as_mut().reset(tokio::time::Instant::now() + wait + CONSENT_GRACE);
+                            }
                             Body::AuthOk(ok) if matches!(auth, AuthState::AwaitResult) => {
                                 auth = AuthState::Authenticated;
                                 if !ok.host_name.is_empty() {

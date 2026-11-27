@@ -1,0 +1,500 @@
+//! What the controller knows and how it words it. No drawing and no I/O, so it can be tested.
+
+use chrono::{DateTime, Datelike, TimeZone, Timelike};
+use lampodesk_control::{AgentState, ConsentInfo, LogEntry, LogKind, Settings, SettingsPatch, Status};
+
+/// The languages the controller speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Ko,
+    En,
+}
+
+impl Lang {
+    /// Picks one of two wordings.
+    pub fn pick(self, ko: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Lang::Ko => ko,
+            Lang::En => en,
+        }
+    }
+}
+
+/// Accepts `123456789`, `123-456-789` or `123 456 789`.
+pub fn normalize_device_id(input: &str) -> String {
+    input.chars().filter(|c| !c.is_whitespace() && *c != '-').collect()
+}
+
+/// Nine digits are shown grouped as `123-456-789`; anything else as it is.
+pub fn format_device_id(id: &str) -> String {
+    if id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}-{}", &id[0..3], &id[3..6], &id[6..9])
+    } else {
+        id.to_string()
+    }
+}
+
+/// Whether `input` could be a host ID at all. The signaling server has the last word.
+pub fn plausible_device_id(input: &str) -> bool {
+    let id = normalize_device_id(input);
+    (6..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// How a state reads on the home screen: a short label and a line of explanation.
+pub fn describe_state(status: &Status, lang: Lang) -> (&'static str, String) {
+    let viewers = status.sessions.len();
+    match status.state {
+        AgentState::Off => (
+            lang.pick("꺼짐", "Off"),
+            lang.pick("접속을 받지 않습니다.", "Not accepting connections.").to_string(),
+        ),
+        AgentState::Connecting => (
+            lang.pick("서버에 연결 중", "Connecting"),
+            lang.pick("시그널링 서버에 연결하고 있습니다.", "Reaching the signaling server.").to_string(),
+        ),
+        AgentState::Waiting => (
+            lang.pick("대기 중", "Waiting"),
+            lang.pick("접속을 받을 수 있습니다.", "Ready for a viewer.").to_string(),
+        ),
+        AgentState::InSession => (
+            lang.pick("세션 중", "In a session"),
+            match lang {
+                Lang::Ko => format!("뷰어 {viewers}명이 접속해 있습니다."),
+                Lang::En => format!("{viewers} viewer(s) connected."),
+            },
+        ),
+        AgentState::Error => (
+            lang.pick("공유할 수 없음", "Cannot share"),
+            status.detail.clone().unwrap_or_else(|| lang.pick("원인을 알 수 없습니다.", "Unknown reason.").to_string()),
+        ),
+    }
+}
+
+/// The settings screen's working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsDraft {
+    pub signal_url: String,
+    pub allow_input: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+    pub require_consent: bool,
+}
+
+impl SettingsDraft {
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            signal_url: settings.signal_url.clone(),
+            allow_input: settings.allow_input,
+            allow_clipboard: settings.allow_clipboard,
+            allow_file_transfer: settings.allow_file_transfer,
+            require_consent: settings.require_consent,
+        }
+    }
+
+    /// Only what differs from `saved`, so that saving an untouched form changes nothing and
+    /// disconnects nobody.
+    pub fn changes_from(&self, saved: &Settings) -> Option<SettingsPatch> {
+        let url = self.signal_url.trim();
+        let patch = SettingsPatch {
+            signal_url: (url != saved.signal_url).then(|| url.to_string()),
+            allow_input: (self.allow_input != saved.allow_input).then_some(self.allow_input),
+            allow_clipboard: (self.allow_clipboard != saved.allow_clipboard).then_some(self.allow_clipboard),
+            allow_file_transfer: (self.allow_file_transfer != saved.allow_file_transfer)
+                .then_some(self.allow_file_transfer),
+            require_consent: (self.require_consent != saved.require_consent).then_some(self.require_consent),
+        };
+        (patch != SettingsPatch::default()).then_some(patch)
+    }
+}
+
+/// Shortest access password the agent accepts; checked here only to say so before asking it.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Why a new password cannot be sent to the agent yet, if it cannot.
+pub fn password_problem(first: &str, second: &str, lang: Lang) -> Option<&'static str> {
+    if first.trim().chars().count() < MIN_PASSWORD_LEN {
+        Some(lang.pick("8자 이상이어야 합니다.", "Use at least 8 characters."))
+    } else if first != second {
+        Some(lang.pick("두 입력이 서로 다릅니다.", "The two entries differ."))
+    } else {
+        None
+    }
+}
+
+/// Which lines of the connection log are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    /// Viewers that got in.
+    Connected,
+    /// Attempts that did not.
+    Refused,
+}
+
+impl LogFilter {
+    pub fn admits(self, entry: &LogEntry) -> bool {
+        match self {
+            LogFilter::All => true,
+            LogFilter::Connected => entry.kind == LogKind::Session,
+            LogFilter::Refused => entry.kind != LogKind::Session,
+        }
+    }
+}
+
+/// How a result is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Bad,
+    Quiet,
+}
+
+/// One line of the connection log, worded for the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRow {
+    pub when: String,
+    pub address: String,
+    pub result: String,
+    pub tone: Tone,
+    pub duration: String,
+    /// Why a session ended, in the host's words.
+    pub note: Option<String>,
+}
+
+/// `Today 14:36`, `Yesterday 21:40`, then the date; the year only when it is not this one.
+pub fn format_when<Tz: TimeZone>(at: &DateTime<Tz>, now: &DateTime<Tz>, lang: Lang) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (day, today) = (at.date_naive(), now.date_naive());
+    let time = format!("{:02}:{:02}", at.hour(), at.minute());
+    match (today - day).num_days() {
+        0 => format!("{} {time}", lang.pick("오늘", "Today")),
+        1 => format!("{} {time}", lang.pick("어제", "Yesterday")),
+        _ if day.year() == today.year() => match lang {
+            Lang::Ko => format!("{}월 {}일 {time}", day.month(), day.day()),
+            Lang::En => format!("{} {} {time}", day.day(), MONTHS[day.month0() as usize]),
+        },
+        _ => format!("{:04}-{:02}-{:02} {time}", day.year(), day.month(), day.day()),
+    }
+}
+
+/// A length of time to the precision a person cares about.
+pub fn format_duration(secs: u64, lang: Lang) -> String {
+    let (hours, minutes) = (secs / 3600, secs % 3600 / 60);
+    match lang {
+        Lang::Ko if hours > 0 && minutes > 0 => format!("{hours}시간 {minutes}분"),
+        Lang::Ko if hours > 0 => format!("{hours}시간"),
+        Lang::Ko if minutes > 0 => format!("{minutes}분"),
+        Lang::Ko => format!("{secs}초"),
+        Lang::En if hours > 0 && minutes > 0 => format!("{hours} h {minutes} min"),
+        Lang::En if hours > 0 => format!("{hours} h"),
+        Lang::En if minutes > 0 => format!("{minutes} min"),
+        Lang::En => format!("{secs} s"),
+    }
+}
+
+/// Words one log entry. `now` also says which time zone the times are shown in.
+pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -> LogRow {
+    let when = match i64::try_from(entry.at_unix).ok().and_then(|at| now.timezone().timestamp_opt(at, 0).single()) {
+        Some(at) => format_when(&at, now, lang),
+        None => entry.at_unix.to_string(),
+    };
+    let dash = || "-".to_string();
+    let (result, tone, duration) = match entry.kind {
+        LogKind::Session => {
+            let duration = if entry.ongoing {
+                let so_far = u64::try_from(now.timestamp()).unwrap_or(0).saturating_sub(entry.at_unix);
+                match lang {
+                    Lang::Ko => format!("진행 중 ({})", format_duration(so_far, lang)),
+                    Lang::En => format!("Still on ({})", format_duration(so_far, lang)),
+                }
+            } else {
+                match entry.ended_unix {
+                    Some(ended) => format_duration(ended.saturating_sub(entry.at_unix), lang),
+                    None => lang.pick("알 수 없음", "Unknown").to_string(),
+                }
+            };
+            (lang.pick("접속", "Connected").to_string(), Tone::Good, duration)
+        }
+        LogKind::AuthFailed => {
+            let result = match (entry.recent_failures, lang) {
+                (Some(count), Lang::Ko) if count > 1 => format!("비밀번호 실패 (최근 {count}번째)"),
+                (Some(count), Lang::En) if count > 1 => format!("Wrong password (no. {count} lately)"),
+                _ => lang.pick("비밀번호 실패", "Wrong password").to_string(),
+            };
+            (result, Tone::Bad, dash())
+        }
+        LogKind::ConsentDeclined => (lang.pick("수락 거부", "Turned away").to_string(), Tone::Quiet, dash()),
+        LogKind::ConsentUnanswered => (lang.pick("수락 응답 없음", "Not answered").to_string(), Tone::Quiet, dash()),
+        LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
+    };
+    LogRow { when, address: entry.address.clone(), result, tone, duration, note: entry.reason.clone() }
+}
+
+/// Seconds left to answer a waiting viewer before the host refuses it.
+pub fn seconds_left(request: &ConsentInfo, now_unix: u64) -> u64 {
+    request.expires_unix.saturating_sub(now_unix)
+}
+
+/// What a viewer that is let in may do, as the settings stand.
+pub fn granted(settings: &Settings, lang: Lang) -> Vec<&'static str> {
+    let mut list = vec![lang.pick("이 PC의 화면 보기", "See this machine's screen")];
+    if settings.allow_input {
+        list.push(lang.pick("마우스와 키보드 조작", "Use the mouse and keyboard"));
+    }
+    if settings.allow_clipboard {
+        list.push(lang.pick("복사한 텍스트 주고받기", "Exchange copied text"));
+    }
+    if settings.allow_file_transfer {
+        list.push(lang.pick("이 PC로 파일 보내기", "Send files to this machine"));
+    }
+    list
+}
+
+/// How far back [`recent_failures`] looks: ten minutes.
+pub const RECENT_FAILURE_WINDOW_SECS: u64 = 600;
+/// Fewer failed attempts than this are a typing mistake, not something to warn about.
+const FAILURES_WORTH_A_WARNING: usize = 3;
+
+/// Failed attempts in the last ten minutes, when there are enough to warn about: how many, and
+/// from how many addresses.
+pub fn recent_failures(entries: &[LogEntry], now_unix: u64) -> Option<(usize, usize)> {
+    let since = now_unix.saturating_sub(RECENT_FAILURE_WINDOW_SECS);
+    let mut addresses: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.kind == LogKind::AuthFailed && e.at_unix >= since)
+        .map(|e| e.address.as_str())
+        .collect();
+    let count = addresses.len();
+    addresses.sort_unstable();
+    addresses.dedup();
+    (count >= FAILURES_WORTH_A_WARNING).then_some((count, addresses.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::FixedOffset;
+    use lampodesk_control::{Mode, SessionInfo};
+
+    use super::*;
+
+    /// 2026-11-26 14:40 in Seoul.
+    fn now() -> DateTime<FixedOffset> {
+        FixedOffset::east_opt(9 * 3600).unwrap().with_ymd_and_hms(2026, 11, 26, 14, 40, 0).unwrap()
+    }
+
+    fn at(hours_ago: i64, minutes_ago: i64) -> u64 {
+        (now().timestamp() - hours_ago * 3600 - minutes_ago * 60) as u64
+    }
+
+    fn entry(kind: LogKind, at_unix: u64) -> LogEntry {
+        LogEntry {
+            kind,
+            at_unix,
+            address: "203.0.113.24".into(),
+            ongoing: false,
+            ended_unix: None,
+            reason: None,
+            recent_failures: None,
+        }
+    }
+
+    #[test]
+    fn times_read_as_today_yesterday_or_a_date() {
+        let zone = now().timezone();
+        let when = |y, m, d, h, min| format_when(&zone.with_ymd_and_hms(y, m, d, h, min, 0).unwrap(), &now(), Lang::Ko);
+        assert_eq!(when(2026, 11, 26, 14, 36), "오늘 14:36");
+        assert_eq!(when(2026, 11, 26, 0, 5), "오늘 00:05");
+        assert_eq!(when(2026, 11, 25, 23, 59), "어제 23:59", "yesterday goes by the calendar, not by 24 hours");
+        assert_eq!(when(2026, 11, 24, 9, 12), "11월 24일 09:12");
+        assert_eq!(when(2025, 12, 31, 9, 12), "2025-12-31 09:12");
+        let english = format_when(&zone.with_ymd_and_hms(2026, 9, 3, 7, 5, 0).unwrap(), &now(), Lang::En);
+        assert_eq!(english, "3 Sep 07:05");
+    }
+
+    #[test]
+    fn durations_are_rounded_to_what_matters() {
+        assert_eq!(format_duration(0, Lang::Ko), "0초");
+        assert_eq!(format_duration(59, Lang::Ko), "59초");
+        assert_eq!(format_duration(60, Lang::Ko), "1분");
+        assert_eq!(format_duration(48 * 60 + 30, Lang::Ko), "48분");
+        assert_eq!(format_duration(3600, Lang::Ko), "1시간");
+        assert_eq!(format_duration(2 * 3600 + 5 * 60, Lang::Ko), "2시간 5분");
+        assert_eq!(format_duration(2 * 3600 + 5 * 60, Lang::En), "2 h 5 min");
+        assert_eq!(format_duration(45, Lang::En), "45 s");
+    }
+
+    #[test]
+    fn log_rows_say_what_happened() {
+        let mut session = entry(LogKind::Session, at(0, 14));
+        session.ongoing = true;
+        let row = log_row(&session, &now(), Lang::Ko);
+        assert_eq!((row.when.as_str(), row.result.as_str(), row.tone), ("오늘 14:26", "접속", Tone::Good));
+        assert_eq!(row.duration, "진행 중 (14분)");
+
+        session.ongoing = false;
+        session.ended_unix = Some(session.at_unix + 48 * 60);
+        session.reason = Some("viewer disconnected".into());
+        let row = log_row(&session, &now(), Lang::Ko);
+        assert_eq!((row.duration.as_str(), row.note.as_deref()), ("48분", Some("viewer disconnected")));
+
+        // The agent stopped before the session ended.
+        session.ended_unix = None;
+        assert_eq!(log_row(&session, &now(), Lang::Ko).duration, "알 수 없음");
+
+        let mut failed = entry(LogKind::AuthFailed, at(0, 5));
+        failed.recent_failures = Some(1);
+        let row = log_row(&failed, &now(), Lang::Ko);
+        assert_eq!((row.result.as_str(), row.tone, row.duration.as_str()), ("비밀번호 실패", Tone::Bad, "-"));
+        failed.recent_failures = Some(4);
+        assert_eq!(log_row(&failed, &now(), Lang::Ko).result, "비밀번호 실패 (최근 4번째)");
+
+        let newer = entry(LogKind::Other, at(30, 0));
+        let row = log_row(&newer, &now(), Lang::En);
+        assert_eq!((row.when.as_str(), row.result.as_str(), row.tone), ("Yesterday 08:40", "Other", Tone::Quiet));
+    }
+
+    #[test]
+    fn the_log_filter_separates_those_who_got_in_from_those_who_did_not() {
+        let (session, failed, other) =
+            (entry(LogKind::Session, 1), entry(LogKind::AuthFailed, 2), entry(LogKind::Other, 3));
+        assert!([&session, &failed, &other].iter().all(|e| LogFilter::All.admits(e)));
+        assert!(LogFilter::Connected.admits(&session) && !LogFilter::Connected.admits(&failed));
+        assert!(!LogFilter::Refused.admits(&session) && LogFilter::Refused.admits(&failed));
+        assert!(LogFilter::Refused.admits(&other));
+    }
+
+    #[test]
+    fn a_burst_of_failed_attempts_is_worth_a_warning() {
+        let now_unix = now().timestamp() as u64;
+        let failed_at = |minutes_ago, address: &str| LogEntry { address: address.into(), ..entry(LogKind::AuthFailed, at(0, minutes_ago)) };
+        let two = [failed_at(1, "198.51.100.7"), failed_at(2, "198.51.100.7"), entry(LogKind::Session, at(0, 1))];
+        assert_eq!(recent_failures(&two, now_unix), None, "a couple of slips are not an attack");
+
+        let burst = [
+            failed_at(1, "198.51.100.7"),
+            failed_at(2, "198.51.100.7"),
+            failed_at(3, "198.51.100.9"),
+            failed_at(11, "198.51.100.9"),
+        ];
+        assert_eq!(recent_failures(&burst, now_unix), Some((3, 2)), "the one from eleven minutes ago is not counted");
+        assert_eq!(recent_failures(&burst, now_unix + 3600), None, "and the warning goes away on its own");
+    }
+
+    fn status(state: AgentState) -> Status {
+        Status {
+            state,
+            detail: None,
+            device_id: "123456789".into(),
+            signal_url: "wss://signal.example.com".into(),
+            sharing: state != AgentState::Off,
+            host_supported: true,
+            sessions: Vec::new(),
+            consent_requests: Vec::new(),
+            agent_version: "0.1.0".into(),
+            mode: Mode::User,
+        }
+    }
+
+    fn saved() -> Settings {
+        Settings {
+            signal_url: "wss://signal.example.com".into(),
+            allow_input: true,
+            allow_clipboard: true,
+            allow_file_transfer: false,
+            require_consent: false,
+        }
+    }
+
+    #[test]
+    fn a_waiting_viewer_is_told_what_it_would_get_and_how_long_is_left() {
+        let request = ConsentInfo { session: "s".into(), address: "203.0.113.24".into(), expires_unix: 1_030 };
+        assert_eq!(seconds_left(&request, 1_000), 30);
+        assert_eq!(seconds_left(&request, 1_029), 1);
+        assert_eq!(seconds_left(&request, 1_100), 0, "never negative once the time has passed");
+
+        assert_eq!(granted(&saved(), Lang::En).len(), 3, "the screen, input and the clipboard; not files");
+        let view_only = Settings { allow_input: false, allow_clipboard: false, ..saved() };
+        assert_eq!(granted(&view_only, Lang::Ko), vec!["이 PC의 화면 보기"]);
+    }
+
+    #[test]
+    fn asking_for_consent_is_sent_only_when_it_changed() {
+        let mut draft = SettingsDraft::from_settings(&saved());
+        draft.require_consent = true;
+        assert_eq!(
+            draft.changes_from(&saved()),
+            Some(SettingsPatch { require_consent: Some(true), ..Default::default() })
+        );
+    }
+
+    #[test]
+    fn refused_consent_reads_as_such_in_the_log() {
+        let declined = log_row(&entry(LogKind::ConsentDeclined, at(0, 3)), &now(), Lang::Ko);
+        assert_eq!((declined.result.as_str(), declined.tone, declined.duration.as_str()), ("수락 거부", Tone::Quiet, "-"));
+        let unanswered = log_row(&entry(LogKind::ConsentUnanswered, at(0, 3)), &now(), Lang::Ko);
+        assert_eq!(unanswered.result, "수락 응답 없음");
+        assert!(LogFilter::Refused.admits(&entry(LogKind::ConsentDeclined, 1)));
+    }
+
+    #[test]
+    fn device_ids_are_normalised_and_grouped() {
+        assert_eq!(normalize_device_id(" 123-456 789 "), "123456789");
+        assert_eq!(format_device_id("123456789"), "123-456-789");
+        assert_eq!(format_device_id("office-pc"), "office-pc");
+        assert!(plausible_device_id("123-456-789"));
+        assert!(!plausible_device_id("12-34"));
+        assert!(!plausible_device_id("123 456 78!"));
+        assert!(!plausible_device_id(""));
+    }
+
+    #[test]
+    fn every_state_has_a_label_in_both_languages() {
+        for state in [AgentState::Off, AgentState::Connecting, AgentState::Waiting, AgentState::InSession, AgentState::Error] {
+            for lang in [Lang::Ko, Lang::En] {
+                let (label, detail) = describe_state(&status(state), lang);
+                assert!(!label.is_empty() && !detail.is_empty(), "{state:?} {lang:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_says_how_many_and_an_error_says_why() {
+        let mut in_session = status(AgentState::InSession);
+        in_session.sessions.push(SessionInfo { session: "s".into(), address: "203.0.113.24".into(), started_unix: 0 });
+        assert!(describe_state(&in_session, Lang::En).1.starts_with("1 viewer"));
+
+        let mut failed = status(AgentState::Error);
+        failed.detail = Some("device id is owned by another host".into());
+        assert_eq!(describe_state(&failed, Lang::Ko).1, "device id is owned by another host");
+    }
+
+    #[test]
+    fn an_untouched_settings_form_changes_nothing() {
+        let draft = SettingsDraft::from_settings(&saved());
+        assert_eq!(draft.changes_from(&saved()), None);
+        // Stray whitespace around the address is not a change either.
+        let padded = SettingsDraft { signal_url: " wss://signal.example.com ".into(), ..draft };
+        assert_eq!(padded.changes_from(&saved()), None);
+    }
+
+    #[test]
+    fn only_edited_settings_are_sent() {
+        let mut draft = SettingsDraft::from_settings(&saved());
+        draft.allow_input = false;
+        assert_eq!(
+            draft.changes_from(&saved()),
+            Some(SettingsPatch { allow_input: Some(false), ..Default::default() })
+        );
+        draft.signal_url = "wss://other.example.com".into();
+        let patch = draft.changes_from(&saved()).unwrap();
+        assert_eq!(patch.signal_url.as_deref(), Some("wss://other.example.com"));
+        assert_eq!(patch.allow_clipboard, None);
+    }
+
+    #[test]
+    fn new_passwords_are_checked_before_they_are_sent() {
+        assert!(password_problem("short", "short", Lang::En).is_some());
+        assert!(password_problem("long enough", "long enough!", Lang::En).is_some());
+        assert_eq!(password_problem("long enough", "long enough", Lang::Ko), None);
+    }
+}

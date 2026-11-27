@@ -48,6 +48,16 @@ pub struct SessionInfo {
     pub started_unix: u64,
 }
 
+/// A viewer that proved the password and waits for the person at this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentInfo {
+    pub session: String,
+    /// The viewer's address as the host sees it; may be a NAT's or a relay's.
+    pub address: String,
+    /// When the host stops waiting and refuses, in seconds since the Unix epoch.
+    pub expires_unix: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub state: AgentState,
@@ -61,6 +71,10 @@ pub struct Status {
     /// False where this build cannot share a screen at all.
     pub host_supported: bool,
     pub sessions: Vec<SessionInfo>,
+    /// Viewers waiting for an `answer_consent`. The list is what is true now; the
+    /// `consent_request` event only says that it changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consent_requests: Vec<ConsentInfo>,
     pub agent_version: String,
     pub mode: Mode,
 }
@@ -73,6 +87,9 @@ pub struct Settings {
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
+    /// Ask the person at this machine before letting in a viewer that proved the password.
+    #[serde(default)]
+    pub require_consent: bool,
 }
 
 /// A change to some settings; absent fields stay as they are.
@@ -86,6 +103,8 @@ pub struct SettingsPatch {
     pub allow_clipboard: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_file_transfer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_consent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +112,63 @@ pub struct PasswordReply {
     /// The new password, only when the agent generated it. This is the one time it is shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated: Option<String>,
+}
+
+/// What a connection attempt came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// A viewer proved the password and was connected.
+    Session,
+    /// A viewer started authenticating and did not prove the password.
+    AuthFailed,
+    /// A viewer proved the password and the person at this machine said no.
+    ConsentDeclined,
+    /// A viewer proved the password and nobody answered in time, or the viewer left first.
+    ConsentUnanswered,
+    /// Something a newer agent records and this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// One line of the connection log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub kind: LogKind,
+    /// When the attempt was made, in seconds since the Unix epoch.
+    pub at_unix: u64,
+    /// The viewer's address as the host sees it; may be a NAT's or a relay's.
+    pub address: String,
+    /// A session that is still connected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ongoing: bool,
+    /// When a session ended. Absent while it is connected, and for one whose end was never
+    /// recorded because the agent stopped first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_unix: Option<u64>,
+    /// Why a session ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For a failed attempt: how many this address has failed recently, this one included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_failures: Option<u32>,
+}
+
+/// Reply to `recent_log`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogReply {
+    /// Newest first.
+    pub entries: Vec<LogEntry>,
+    /// How many older entries the agent keeps and did not send.
+    #[serde(default)]
+    pub older: u32,
+}
+
+impl LogReply {
+    /// Most entries one reply carries, so that it fits in a line with room to spare.
+    pub const MAX_ENTRIES: usize = 200;
+    /// Longest address or reason an entry carries.
+    pub const MAX_TEXT_CHARS: usize = 80;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,12 +407,77 @@ mod tests {
     }
 
     #[test]
+    fn log_entries_are_compact_and_tolerate_a_newer_agent() {
+        let failed = LogEntry {
+            kind: LogKind::AuthFailed,
+            at_unix: 1_795_000_000,
+            address: "198.51.100.7".into(),
+            ongoing: false,
+            ended_unix: None,
+            reason: None,
+            recent_failures: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({ "kind": "auth_failed", "at_unix": 1_795_000_000u64, "address": "198.51.100.7", "recent_failures": 3 })
+        );
+
+        let reply: LogReply = serde_json::from_value(json!({
+            "entries": [
+                { "kind": "session", "at_unix": 10, "address": "203.0.113.24", "ongoing": true },
+                { "kind": "teleported", "at_unix": 5, "address": "203.0.113.24", "by": "user" },
+            ],
+        }))
+        .unwrap();
+        assert!(reply.entries[0].ongoing);
+        assert_eq!(reply.entries[1].kind, LogKind::Other);
+        assert_eq!(reply.older, 0);
+    }
+
+    #[test]
+    fn a_full_log_reply_fits_in_one_line() {
+        let longest = "x".repeat(LogReply::MAX_TEXT_CHARS);
+        let entry = LogEntry {
+            kind: LogKind::AuthFailed,
+            at_unix: u64::MAX,
+            address: longest.clone(),
+            ongoing: true,
+            ended_unix: Some(u64::MAX),
+            reason: Some(longest),
+            recent_failures: Some(u32::MAX),
+        };
+        let reply = LogReply { entries: vec![entry; LogReply::MAX_ENTRIES], older: u32::MAX };
+        let line = encode_response(u64::MAX, &Ok(serde_json::to_value(reply).unwrap()));
+        assert!(line.len() < MAX_LINE_BYTES, "{} bytes", line.len());
+    }
+
+    #[test]
+    fn an_older_agents_status_and_settings_still_read() {
+        // From before consent: no `consent_requests`, no `require_consent`.
+        let status: Status = serde_json::from_value(json!({
+            "state": "waiting", "device_id": "123456789", "signal_url": "wss://signal.example.com",
+            "sharing": true, "host_supported": true, "sessions": [], "agent_version": "0.1.0", "mode": "user",
+        }))
+        .unwrap();
+        assert!(status.consent_requests.is_empty());
+        let settings: Settings = serde_json::from_value(json!({
+            "signal_url": "wss://signal.example.com", "allow_input": true, "allow_clipboard": true,
+            "allow_file_transfer": false,
+        }))
+        .unwrap();
+        assert!(!settings.require_consent);
+        // And a status with nobody waiting looks to an older controller as it always did.
+        assert!(!serde_json::to_string(&status).unwrap().contains("consent"));
+    }
+
+    #[test]
     fn settings_never_carry_secrets() {
         let text = serde_json::to_string(&Settings {
             signal_url: "wss://signal.example.com".into(),
             allow_input: true,
             allow_clipboard: true,
             allow_file_transfer: false,
+            require_consent: true,
         })
         .unwrap();
         for secret in ["password", "token", "credential"] {

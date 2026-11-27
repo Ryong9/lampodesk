@@ -6,13 +6,14 @@
 
 mod agent;
 mod backend;
+mod history;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use lampodesk_control::{AgentState, Client, Handler, SettingsPatch, Status};
+use lampodesk_control::{AgentState, Client, Handler, LogKind, SettingsPatch, Status};
 use lampodesk_core::config::{format_device_id, Config};
 
 #[derive(Parser)]
@@ -49,6 +50,17 @@ enum Ctl {
     Off,
     /// Show the settings. Secrets are never shown.
     Settings,
+    /// Show who connected to this machine and who tried and failed, newest first.
+    Log,
+    /// Ask at this machine before letting a viewer in (on), or let in whoever has the password (off).
+    RequireConsent {
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
+    },
+    /// Let in a viewer that is waiting. The session may be left out when only one is waiting.
+    Allow { session: Option<String> },
+    /// Turn away a viewer that is waiting.
+    Deny { session: Option<String> },
     /// Point the agent at a signaling server.
     SetSignalUrl { url: String },
     /// Replace the access password with one typed at a prompt.
@@ -124,6 +136,9 @@ fn print_status(status: &Status) {
     for session in &status.sessions {
         println!("Viewer:   {} (session {})", session.address, session.session);
     }
+    for request in &status.consent_requests {
+        println!("Asking:   {} (session {}) waits to be let in", request.address, request.session);
+    }
 }
 
 /// Reads a new password without echoing it, or from piped input.
@@ -139,6 +154,22 @@ fn read_new_password() -> Result<String> {
         std::io::stdin().read_line(&mut line).context("reading the password")?;
         Ok(line.trim_end_matches(['\r', '\n']).to_string())
     }
+}
+
+/// Answers a waiting viewer: the named one, or the only one.
+async fn answer(client: &Client, session: Option<String>, allow: bool) -> Result<()> {
+    let session = match session {
+        Some(session) => session,
+        None => {
+            let mut waiting = client.status().await?.consent_requests;
+            anyhow::ensure!(!waiting.is_empty(), "no viewer is waiting");
+            anyhow::ensure!(waiting.len() == 1, "several viewers are waiting; name the session (see `ctl status`)");
+            waiting.remove(0).session
+        }
+    };
+    client.request(lampodesk_control::Request::AnswerConsent { session, allow }).await?;
+    println!("{}", if allow { "The viewer was let in." } else { "The viewer was turned away." });
+    Ok(())
 }
 
 async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
@@ -159,6 +190,41 @@ async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
             println!("Input:           {}", if settings.allow_input { "allowed" } else { "not allowed" });
             println!("Clipboard:       {}", if settings.allow_clipboard { "allowed" } else { "not allowed" });
             println!("Receiving files: {}", if settings.allow_file_transfer { "allowed" } else { "not allowed" });
+            println!("Consent:         {}", if settings.require_consent { "asked at this machine" } else { "not asked" });
+        }
+        Ctl::RequireConsent { mode } => {
+            let patch = SettingsPatch { require_consent: Some(mode == "on"), ..Default::default() };
+            let settings = client.set_settings(patch).await?;
+            println!("Consent:  {}", if settings.require_consent { "asked at this machine" } else { "not asked" });
+        }
+        Ctl::Allow { session } => answer(&client, session, true).await?,
+        Ctl::Deny { session } => answer(&client, session, false).await?,
+        Ctl::Log => {
+            let log = client.recent_log().await?;
+            if log.entries.is_empty() {
+                println!("Nothing has been logged yet.");
+            }
+            for entry in &log.entries {
+                let what = match entry.kind {
+                    LogKind::Session if entry.ongoing => "connected, still on".to_string(),
+                    LogKind::Session => match entry.ended_unix {
+                        Some(ended) => format!("connected for {} s", ended.saturating_sub(entry.at_unix)),
+                        None => "connected".to_string(),
+                    },
+                    LogKind::AuthFailed => match entry.recent_failures {
+                        Some(count) => format!("wrong password ({count} recently)"),
+                        None => "wrong password".to_string(),
+                    },
+                    LogKind::ConsentDeclined => "right password, turned away at this machine".to_string(),
+                    LogKind::ConsentUnanswered => "right password, nobody answered".to_string(),
+                    LogKind::Other => "other".to_string(),
+                };
+                let reason = entry.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                println!("{}  {:<40} {what}{reason}", entry.at_unix, entry.address);
+            }
+            if log.older > 0 {
+                println!("... and {} older entries", log.older);
+            }
         }
         Ctl::SetSignalUrl { url } => {
             let settings = client.set_settings(SettingsPatch { signal_url: Some(url), ..Default::default() }).await?;

@@ -83,7 +83,7 @@ impl SignalMsg {
 pub struct Envelope {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 43, 44, 45"
+        tags = "1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 43, 44, 45"
     )]
     pub body: Option<Body>,
 }
@@ -101,6 +101,8 @@ pub enum Body {
     AuthOk(AuthOk),
     #[prost(message, tag = "5")]
     AuthFail(AuthFail),
+    #[prost(message, tag = "6")]
+    AuthPending(AuthPending),
 
     // input, viewer → host
     #[prost(message, tag = "10")]
@@ -180,6 +182,16 @@ pub struct AuthOk {
 pub struct AuthFail {
     #[prost(string, tag = "1")]
     pub reason: String,
+}
+
+/// host → viewer: the password was right, and the person at the host is now being asked whether
+/// to let the viewer in. `AuthOk` or `AuthFail` follows. A viewer that does not know this message
+/// ignores it and simply keeps waiting.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct AuthPending {
+    /// How long the host waits for an answer before it refuses, in seconds.
+    #[prost(uint32, tag = "1")]
+    pub timeout_secs: u32,
 }
 
 /// Pointer position, normalised to the captured display: (0,0) top-left, (1,1) bottom-right.
@@ -392,6 +404,31 @@ mod tests {
         }));
         let bytes = e.encode_bytes();
         assert_eq!(Envelope::decode_bytes(&bytes).unwrap(), e);
+    }
+
+    #[test]
+    fn auth_pending_has_its_own_tag_and_old_peers_skip_it() {
+        let pending = Envelope::new(Body::AuthPending(AuthPending { timeout_secs: 30 }));
+        let bytes = pending.encode_bytes();
+        // Field 6, length-delimited: { field 1, varint 30 }.
+        assert_eq!(&bytes[..], &[0x32, 0x02, 0x08, 30]);
+        assert_eq!(Envelope::decode_bytes(&bytes).unwrap(), pending);
+
+        // What a build from before this message makes of it.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldEnvelope {
+            #[prost(oneof = "OldBody", tags = "4, 5")]
+            body: Option<OldBody>,
+        }
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        enum OldBody {
+            #[prost(message, tag = "4")]
+            AuthOk(AuthOk),
+            #[prost(message, tag = "5")]
+            AuthFail(AuthFail),
+        }
+        let seen = <OldEnvelope as prost::Message>::decode(&bytes[..]).unwrap();
+        assert_eq!(seen.body, None);
     }
 
     #[test]

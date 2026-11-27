@@ -32,10 +32,12 @@ use webrtc::peer_connection::{
 
 use crate::input::{self, Injector};
 use crate::video::{self, VideoControl, VideoEvent, VideoSettings};
-use crate::{Events, HostEvent};
+use crate::{ConsentOutcome, Events, HostEvent};
 
 /// How long a peer may take to connect and authenticate before it is dropped.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the person at this machine has to answer a viewer that proved the password.
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Encoded frames waiting for the network. If this fills up the link cannot keep pace; dropping
 /// and asking for a keyframe beats building a backlog of stale frames.
 const FRAME_QUEUE: usize = 4;
@@ -256,6 +258,31 @@ impl Sessions {
     }
 }
 
+/// Viewers that proved the password and wait for this machine's user to let them in.
+#[derive(Default)]
+pub(crate) struct Consents {
+    waiting: Mutex<HashMap<String, mpsc::UnboundedSender<Event>>>,
+}
+
+impl Consents {
+    fn ask(&self, session: &str, answer_to: mpsc::UnboundedSender<Event>) {
+        self.waiting.lock().unwrap().insert(session.to_string(), answer_to);
+    }
+
+    fn done(&self, session: &str) {
+        self.waiting.lock().unwrap().remove(session);
+    }
+
+    /// Passes the answer to the waiting session. False when nobody is waiting under that name;
+    /// each request can be answered once.
+    pub(crate) fn answer(&self, session: &str, allow: bool) -> bool {
+        match self.waiting.lock().unwrap().remove(session) {
+            Some(waiting) => waiting.send(Event::Consent(allow)).is_ok(),
+            None => false,
+        }
+    }
+}
+
 /// Resolves once the host has been stopped (or dropped).
 pub(crate) async fn stopped(stopping: &mut watch::Receiver<bool>) {
     // The value this hands back borrows a lock; do not let it out into a `select!`.
@@ -272,9 +299,10 @@ pub(crate) struct Shared {
     /// Becomes true when the host is stopped.
     pub stopping: watch::Receiver<bool>,
     pub sessions: Sessions,
+    pub consents: Consents,
 }
 
-enum Event {
+pub(crate) enum Event {
     LocalCandidate(RTCIceCandidateInit),
     State(RTCPeerConnectionState),
     Opened(&'static str),
@@ -284,6 +312,8 @@ enum Event {
     VideoEnded(Option<String>),
     /// The user of this machine copied new text.
     LocalClipboard(String),
+    /// Whether the viewer that proved the password is let in.
+    Consent(bool),
 }
 
 struct Handler {
@@ -335,6 +365,8 @@ fn pump_channel(label: &'static str, dc: Arc<dyn DataChannel>, events: mpsc::Unb
 enum AuthState {
     AwaitHello,
     AwaitFinish(HostAuth, Attempt),
+    /// The password was proven; whether the viewer gets in has not been decided yet.
+    AwaitConsent { address: String },
     Authenticated,
 }
 
@@ -474,12 +506,18 @@ pub(crate) async fn run(
     // The address an authentication attempt is charged to, until the viewer proves the password.
     let mut charged: Option<String> = None;
     let mut started = false;
+    // Whether this machine's user has been asked about this viewer and has not answered.
+    let mut asking = false;
 
     let outcome: Result<&'static str> = async {
         loop {
             let kicked = takeover.clone().unwrap_or_else(|| idle.clone());
             tokio::select! {
                 _ = &mut deadline, if !matches!(auth, AuthState::Authenticated) => {
+                    if matches!(auth, AuthState::AwaitConsent { .. }) {
+                        fail_auth(&control, "nobody at the host answered the request in time").await;
+                        return Ok("the connection request was not answered in time");
+                    }
                     bail!("viewer did not authenticate in time");
                 }
                 _ = kicked.notified() => return Ok("another viewer took over"),
@@ -591,56 +629,25 @@ pub(crate) async fn run(
                                     fail_auth(&control, "wrong password").await;
                                     bail!("viewer failed authentication");
                                 }
-                                auth = AuthState::Authenticated;
-                                takeover = Some(shared.active.take_over());
+                                // The attempt was refunded; from here on it is not a failure.
+                                let address = charged.take().unwrap_or_else(|| UNKNOWN_SOURCE.to_string());
                                 log::info!("[{session}] viewer authenticated");
-                                started = true;
-                                shared.events.send(HostEvent::SessionStarted {
-                                    session: session.clone(),
-                                    address: charged.take().unwrap_or_else(|| UNKNOWN_SOURCE.to_string()),
-                                });
-                                peer::send(&control, Body::AuthOk(proto::AuthOk {
-                                    host_name: host_name(),
-                                    os: std::env::consts::OS.to_string(),
-                                })).await?;
-
-                                if config.host.allow_input {
-                                    match input::create() {
-                                        Ok(i) => injector = Some(i),
-                                        Err(e) => log::warn!("input injection unavailable: {e:#}"),
-                                    }
+                                if config.host.require_consent {
+                                    let timeout_secs = CONSENT_TIMEOUT.as_secs() as u32;
+                                    shared.consents.ask(&session, events_tx.clone());
+                                    asking = true;
+                                    deadline.as_mut().reset(tokio::time::Instant::now() + CONSENT_TIMEOUT);
+                                    peer::send(&control, Body::AuthPending(proto::AuthPending { timeout_secs })).await?;
+                                    log::info!("[{session}] asking this machine's user whether to let {address} in");
+                                    shared.events.send(HostEvent::ConsentRequested {
+                                        session: session.clone(),
+                                        address: address.clone(),
+                                        timeout_secs,
+                                    });
+                                } else {
+                                    let _ = events_tx.send(Event::Consent(true));
                                 }
-                                if config.host.allow_clipboard {
-                                    let to_session = events_tx.clone();
-                                    match ClipboardSync::start(move |text| {
-                                        let _ = to_session.send(Event::LocalClipboard(text));
-                                    }) {
-                                        Ok(sync) => clipboard = Some(sync),
-                                        Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
-                                    }
-                                }
-                                if config.host.allow_file_transfer {
-                                    files = Some(FileReceiver::new(Config::download_dir(&config.host.download_dir)));
-                                }
-                                let negotiated = sender
-                                    .get_parameters()
-                                    .await
-                                    .map_err(|e| anyhow!("reading sender parameters: {e}"))?
-                                    .rtp_parameters
-                                    .codecs
-                                    .first()
-                                    .map(|c| c.payload_type)
-                                    .ok_or_else(|| anyhow!("H.264 was not negotiated"))?;
-                                let (started_video, queue) = begin_video(
-                                    VideoSettings { fps: config.host.fps, display: shared.display, constant_rate: false },
-                                    target_bitrate.clone(),
-                                    events_tx.clone(),
-                                    track.clone(),
-                                    ssrc,
-                                    negotiated,
-                                );
-                                video = Some(started_video);
-                                frames = Some(queue);
+                                auth = AuthState::AwaitConsent { address };
                             }
                             (AuthState::Authenticated, Body::Clipboard(clip)) if label == channel::CONTROL => {
                                 if let Some(sync) = &clipboard {
@@ -670,6 +677,65 @@ pub(crate) async fn run(
                             // Anything else before authentication is ignored, not answered.
                             _ => {}
                         }
+                    }
+                    Event::Consent(allow) => {
+                        let AuthState::AwaitConsent { address } = &auth else { continue };
+                        let address = address.clone();
+                        if asking {
+                            asking = false;
+                            let outcome = if allow { ConsentOutcome::Allowed } else { ConsentOutcome::Declined };
+                            shared.events.send(HostEvent::ConsentClosed { session: session.clone(), outcome });
+                        }
+                        if !allow {
+                            fail_auth(&control, "the person at the host declined the connection").await;
+                            return Ok("declined at this machine");
+                        }
+                        auth = AuthState::Authenticated;
+                        takeover = Some(shared.active.take_over());
+                        started = true;
+                        shared.events.send(HostEvent::SessionStarted { session: session.clone(), address });
+                        peer::send(&control, Body::AuthOk(proto::AuthOk {
+                            host_name: host_name(),
+                            os: std::env::consts::OS.to_string(),
+                        })).await?;
+
+                        if config.host.allow_input {
+                            match input::create() {
+                                Ok(i) => injector = Some(i),
+                                Err(e) => log::warn!("input injection unavailable: {e:#}"),
+                            }
+                        }
+                        if config.host.allow_clipboard {
+                            let to_session = events_tx.clone();
+                            match ClipboardSync::start(move |text| {
+                                let _ = to_session.send(Event::LocalClipboard(text));
+                            }) {
+                                Ok(sync) => clipboard = Some(sync),
+                                Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
+                            }
+                        }
+                        if config.host.allow_file_transfer {
+                            files = Some(FileReceiver::new(Config::download_dir(&config.host.download_dir)));
+                        }
+                        let negotiated = sender
+                            .get_parameters()
+                            .await
+                            .map_err(|e| anyhow!("reading sender parameters: {e}"))?
+                            .rtp_parameters
+                            .codecs
+                            .first()
+                            .map(|c| c.payload_type)
+                            .ok_or_else(|| anyhow!("H.264 was not negotiated"))?;
+                        let (started_video, queue) = begin_video(
+                            VideoSettings { fps: config.host.fps, display: shared.display, constant_rate: false },
+                            target_bitrate.clone(),
+                            events_tx.clone(),
+                            track.clone(),
+                            ssrc,
+                            negotiated,
+                        );
+                        video = Some(started_video);
+                        frames = Some(queue);
                     }
                     Event::LocalClipboard(text) => {
                         if matches!(auth, AuthState::Authenticated) {
@@ -739,6 +805,10 @@ pub(crate) async fn run(
     close_on_error.disarm();
 
     shared.sessions.leave(&session);
+    shared.consents.done(&session);
+    if asking {
+        shared.events.send(HostEvent::ConsentClosed { session: session.clone(), outcome: ConsentOutcome::Unanswered });
+    }
     let reason = match &outcome {
         Ok(reason) => reason.to_string(),
         Err(e) => format!("{e:#}"),
@@ -1183,6 +1253,32 @@ mod tests {
         sessions.end(None);
         assert!(!ended(&a).await);
         assert!(ended(&b).await);
+    }
+
+    #[tokio::test]
+    async fn a_consent_request_is_answered_once_and_only_while_it_waits() {
+        let consents = Consents::default();
+        assert!(!consents.answer("nobody", true), "nothing is waiting under that name");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        consents.ask("s1", tx);
+        assert!(consents.answer("s1", false));
+        assert!(matches!(rx.recv().await, Some(Event::Consent(false))));
+        assert!(!consents.answer("s1", true), "a second answer changes nothing");
+        assert!(rx.try_recv().is_err());
+
+        // The viewer gave up, or the wait timed out.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        consents.ask("s2", tx);
+        consents.done("s2");
+        assert!(!consents.answer("s2", true));
+        assert!(rx.try_recv().is_err());
+
+        // The session is gone but was never taken off the list.
+        let (tx, rx) = mpsc::unbounded_channel();
+        consents.ask("s3", tx);
+        drop(rx);
+        assert!(!consents.answer("s3", true));
     }
 
     #[tokio::test]

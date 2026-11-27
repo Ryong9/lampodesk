@@ -28,11 +28,25 @@ pub enum HostEvent {
     Reconnecting,
     /// The signaling server refused this host. Retrying would not help, so the host gives up.
     Refused(String),
-    /// A viewer proved the password and now sees the screen.
+    /// A viewer proved the password and waits for [`Host::answer_consent`]. Only reported when
+    /// the configuration asks for consent.
+    ConsentRequested { session: String, address: String, timeout_secs: u32 },
+    /// That wait is over. `SessionStarted` follows if the viewer was let in.
+    ConsentClosed { session: String, outcome: ConsentOutcome },
+    /// A viewer proved the password, was let in, and now sees the screen.
     SessionStarted { session: String, address: String },
     SessionEnded { session: String, reason: String },
     /// A viewer started authenticating and did not prove the password.
     AuthFailed { address: String, recent_failures: u32 },
+}
+
+/// How a request for consent ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentOutcome {
+    Allowed,
+    Declined,
+    /// Nobody answered in time, or the viewer went away first.
+    Unanswered,
 }
 
 type Sink = Box<dyn Fn(HostEvent) + Send + Sync>;
@@ -83,6 +97,7 @@ impl Host {
             events: Events(Mutex::new(Some(Box::new(events)))),
             stopping,
             sessions: session::Sessions::default(),
+            consents: session::Consents::default(),
         });
         let task = tokio::spawn(service::run(shared.clone()));
         Self { shared, stop, task: Some(task) }
@@ -91,6 +106,12 @@ impl Host {
     /// Ends one session, or all of them with `None`. The host keeps accepting viewers.
     pub fn disconnect(&self, session: Option<&str>) {
         self.shared.sessions.end(session);
+    }
+
+    /// Answers a [`HostEvent::ConsentRequested`]. Returns false when that viewer is no longer
+    /// waiting: it was answered already, timed out, or left.
+    pub fn answer_consent(&self, session: &str, allow: bool) -> bool {
+        self.shared.consents.answer(session, allow)
     }
 
     /// Leaves the signaling server and ends every session. No event is delivered after this
