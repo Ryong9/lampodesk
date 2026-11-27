@@ -3,7 +3,9 @@
 mod app;
 mod decode;
 mod input;
+mod overlay;
 mod pipeline;
+mod prefs;
 mod render;
 mod rtp;
 mod session;
@@ -122,6 +124,7 @@ fn connect(
     exit_after: Option<u64>,
 ) -> Result<()> {
     let config = lampodesk_core::config::Config::load(&config_path)?;
+    let prefs_path = prefs::path(&config_path);
     let device_id = lampodesk_core::config::normalize_device_id(&id);
     anyhow::ensure!(!device_id.is_empty(), "the host ID is empty");
     if config.signal_url_is_unprotected() {
@@ -163,6 +166,7 @@ fn connect(
         test_send_file,
         snapshot,
         exit_after,
+        prefs_path: Some(prefs_path),
     };
     let ui_exit = app::run(event_loop, options, shared)?;
 
@@ -279,6 +283,8 @@ fn play(
         test_send_file: None,
         snapshot,
         exit_after,
+        // Playing a file back belongs to no configuration.
+        prefs_path: None,
     };
     if let Some(reason) = app::run(event_loop, options, shared)? {
         anyhow::bail!(reason);
