@@ -48,6 +48,9 @@ pub struct HostConfig {
     pub allow_file_transfer: bool,
     /// Where received files are stored. Empty means the user's Downloads folder.
     pub download_dir: String,
+    /// Ask the person at this machine before letting in a viewer that proved the password. Off
+    /// by default: with it on, nobody can connect while nobody is there to answer.
+    pub require_consent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -93,6 +96,7 @@ impl Default for HostConfig {
             allow_clipboard: true,
             allow_file_transfer: true,
             download_dir: String::new(),
+            require_consent: false,
         }
     }
 }

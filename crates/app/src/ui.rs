@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Button, CentralPanel, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
     Panel, RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
-use lampodesk_control::{AgentState, Mode, Status};
+use lampodesk_control::{AgentState, ConsentInfo, Mode, Settings, Status};
 
 use crate::launch::{self, ViewerEnd};
 use crate::link::{Command, Done, Link, Outcome, Snapshot};
@@ -133,6 +133,12 @@ pub struct Controller {
     // The connection log.
     log_filter: LogFilter,
     log_note: Option<Note>,
+    // A viewer waiting to be let in.
+    /// The request the window last drew attention to, so that it does so once per request.
+    consent_seen: Option<String>,
+    /// The request an answer was sent for and has not been confirmed yet.
+    consent_answered: Option<String>,
+    consent_note: Option<Note>,
 }
 
 impl Controller {
@@ -155,6 +161,9 @@ impl Controller {
             home_note: None,
             log_filter: LogFilter::All,
             log_note: None,
+            consent_seen: None,
+            consent_answered: None,
+            consent_note: None,
         }
     }
 
@@ -169,6 +178,12 @@ impl Controller {
             Outcome::Done(Done::Sharing | Done::Disconnected) => {
                 self.home_note = None;
                 self.log_note = None;
+            }
+            Outcome::Done(Done::ConsentAnswered) => self.consent_note = None,
+            // The answer did not get through; the request may still be waiting.
+            Outcome::Failed(message) if self.consent_answered.is_some() => {
+                self.consent_answered = None;
+                self.consent_note = Some(Note::bad(message));
             }
             Outcome::Done(Done::SettingsSaved) => {
                 self.draft = None;
@@ -237,6 +252,8 @@ impl eframe::App for Controller {
                 }
             });
         });
+
+        self.consent(ui.ctx(), &snapshot);
     }
 }
 
@@ -524,6 +541,26 @@ impl Controller {
         });
         ui.add_space(6.0);
         card(ui, |ui| {
+            ui.label(RichText::new(self.t("접속 수락 방식", "Letting a viewer in")).strong().size(17.0));
+            ui.radio_value(
+                &mut draft.require_consent,
+                false,
+                self.t("비밀번호가 맞으면 바로 접속", "Whoever has the password gets in"),
+            );
+            ui.radio_value(
+                &mut draft.require_consent,
+                true,
+                self.t("비밀번호가 맞아도 이 PC에서 수락해야 접속", "The password, and then a yes at this machine"),
+            );
+            if draft.require_consent {
+                muted(ui, self.t(
+                    "요청은 이 창에 뜹니다. 이 창이 닫혀 있거나 30초 안에 답하지 않으면 접속이 거부됩니다.",
+                    "Requests appear in this window. With it closed, or without an answer in 30 seconds, the viewer is refused.",
+                ));
+            }
+        });
+        ui.add_space(6.0);
+        card(ui, |ui| {
             ui.label(RichText::new(self.t("뷰어에게 허용할 것", "What viewers may do")).strong().size(17.0));
             ui.checkbox(&mut draft.allow_input, self.t("마우스와 키보드 조작", "Use the mouse and keyboard"));
             ui.checkbox(&mut draft.allow_clipboard, self.t("클립보드 공유", "Share the clipboard"));
@@ -767,6 +804,112 @@ impl Controller {
     }
 }
 
+// ───────────────────────────── consent ─────────────────────────────
+
+impl Controller {
+    /// Asks about the viewer that has waited longest, over whatever page is showing.
+    fn consent(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        let waiting: &[ConsentInfo] = snapshot.status.as_ref().map(|s| s.consent_requests.as_slice()).unwrap_or(&[]);
+        let Some(request) = waiting.first() else {
+            self.consent_seen = None;
+            self.consent_answered = None;
+            self.consent_note = None;
+            return;
+        };
+        if self.consent_seen.as_deref() != Some(request.session.as_str()) {
+            self.consent_seen = Some(request.session.clone());
+            self.consent_note = None;
+            // Somebody is waiting on a clock: come to the front.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+        }
+        // Keeps the countdown moving.
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+        let now_unix = u64::try_from(chrono::Local::now().timestamp()).unwrap_or(0);
+        let left = model::seconds_left(request, now_unix);
+        let sent = self.consent_answered.as_deref() == Some(request.session.as_str());
+        let frame = Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(26));
+        let answer = egui::Modal::new(egui::Id::unique("consent"))
+            .frame(frame)
+            .show(ctx, |ui| self.consent_request(ui, request, snapshot.settings.as_ref(), waiting.len() - 1, left, sent))
+            .inner;
+        if let Some(allow) = answer {
+            self.consent_answered = Some(request.session.clone());
+            self.consent_note = None;
+            self.link.send(Command::AnswerConsent { session: request.session.clone(), allow });
+        }
+    }
+
+    /// Returns the answer when one of the buttons was pressed.
+    fn consent_request(
+        &self,
+        ui: &mut Ui,
+        request: &ConsentInfo,
+        settings: Option<&Settings>,
+        others: usize,
+        left: u64,
+        sent: bool,
+    ) -> Option<bool> {
+        ui.set_width(440.0);
+        ui.label(RichText::new(self.t("원격 접속 요청", "Someone wants to connect")).size(20.0).strong());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(&request.address).monospace().strong());
+            ui.label(self.t(
+                "에서 이 PC에 접속하려고 합니다. 비밀번호는 맞게 입력했습니다.",
+                "wants to connect to this machine. It has the right password.",
+            ));
+        });
+
+        if let Some(settings) = settings {
+            Frame::new().fill(GROUND).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                muted(ui, self.t("허용하면 상대가 할 수 있는 것", "If you allow it, the viewer can"));
+                for line in model::granted(settings, self.lang) {
+                    ui.label(format!("•  {line}"));
+                }
+            });
+        }
+
+        ui.label(RichText::new(match self.lang {
+            Lang::Ko => format!("{left}초 안에 응답하지 않으면 거부합니다."),
+            Lang::En => format!("Refused unless answered within {left} s."),
+        }).color(MUTED));
+        if others > 0 {
+            muted(ui, &match self.lang {
+                Lang::Ko => format!("이 요청 뒤에 {others}건이 더 기다리고 있습니다."),
+                Lang::En => format!("{others} more waiting after this one."),
+            });
+        }
+        show_note(ui, &self.consent_note);
+
+        let mut answer = None;
+        ui.add_space(6.0);
+        ui.columns(2, |columns| {
+            let deny = Button::new(RichText::new(self.t("거부", "Refuse")).color(BAD).strong())
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BAD))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(columns[0].available_width(), 46.0));
+            if columns[0].add_enabled(!sent, deny).clicked() {
+                answer = Some(false);
+            }
+            let allow = primary(self.t("허용", "Allow")).min_size(Vec2::new(columns[1].available_width(), 46.0));
+            if columns[1].add_enabled(!sent, allow).clicked() {
+                answer = Some(true);
+            }
+        });
+        answer
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use lampodesk_control::{HelloReply, LogEntry, LogKind, LogReply};
@@ -798,6 +941,7 @@ mod tests {
                 sharing: true,
                 host_supported: true,
                 sessions: Vec::new(),
+                consent_requests: Vec::new(),
                 agent_version: "0.1.0".into(),
                 mode: Mode::User,
             }),
@@ -814,6 +958,50 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.log(ui, snapshot));
             // Nothing is painted here, so the font texture has nowhere to go.
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn a_waiting_viewer_is_asked_about_until_the_agent_drops_it() {
+        let nowhere = std::env::temp_dir().join(format!("ldk-ui-consent-{}", std::process::id()));
+        let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();
+        let request = |session: &str, left: u64| ConsentInfo {
+            session: session.into(),
+            address: "2001:db8:1f:3a:9abc:def0:1234:5678".into(),
+            expires_unix: now + left,
+        };
+        let asking = |requests: Vec<ConsentInfo>| {
+            let mut snapshot = snapshot(None);
+            snapshot.status.as_mut().unwrap().consent_requests = requests;
+            snapshot.settings = Some(Settings {
+                signal_url: "wss://signal.example.com".into(),
+                allow_input: true,
+                allow_clipboard: true,
+                allow_file_transfer: true,
+                require_consent: true,
+            });
+            snapshot
+        };
+        let draw = |controller: &mut Controller, snapshot: &Snapshot| {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.consent(ui.ctx(), snapshot));
+                output.textures_delta.clear();
+            }
+        };
+        for lang in [Lang::Ko, Lang::En] {
+            let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+            draw(&mut controller, &asking(vec![request("s1", 30), request("s2", 12)]));
+            assert_eq!(controller.consent_seen.as_deref(), Some("s1"), "the one that has waited longest comes first");
+            // Past its time, and with the settings not loaded yet.
+            let mut late = asking(vec![request("s2", 0)]);
+            late.settings = None;
+            draw(&mut controller, &late);
+            assert_eq!(controller.consent_seen.as_deref(), Some("s2"));
+            // The agent no longer lists anyone: the window forgets the request.
+            controller.consent_answered = Some("s2".into());
+            draw(&mut controller, &asking(Vec::new()));
+            assert_eq!((controller.consent_seen.clone(), controller.consent_answered.clone()), (None, None));
         }
     }
 

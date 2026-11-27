@@ -96,15 +96,25 @@ impl History {
     }
 
     pub fn auth_failed(&mut self, address: &str, recent_failures: u32, now: u64) {
+        self.refused(LogKind::AuthFailed, address, Some(recent_failures), now);
+    }
+
+    /// A viewer that proved the password and was not let in: `kind` says whether this machine's
+    /// user said no or did not answer.
+    pub fn consent_refused(&mut self, kind: LogKind, address: &str, now: u64) {
+        self.refused(kind, address, None, now);
+    }
+
+    fn refused(&mut self, kind: LogKind, address: &str, recent_failures: Option<u32>, now: u64) {
         self.records.push(Record {
             entry: LogEntry {
-                kind: LogKind::AuthFailed,
+                kind,
                 at_unix: now,
                 address: shortened(address),
                 ongoing: false,
                 ended_unix: None,
                 reason: None,
-                recent_failures: Some(recent_failures),
+                recent_failures,
             },
             session: None,
         });

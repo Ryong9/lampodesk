@@ -23,6 +23,20 @@ pub enum BackendEvent {
     SessionStarted { session: String, address: String },
     SessionEnded { session: String, reason: String },
     AuthFailed { address: String, recent_failures: u32 },
+    /// A viewer proved the password and waits for `answer_consent`.
+    ConsentRequested { session: String, address: String, timeout_secs: u32 },
+    /// That wait is over. `SessionStarted` follows if the viewer was let in.
+    ConsentClosed { session: String, outcome: ConsentEnd },
+}
+
+/// How a request for consent ended.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentEnd {
+    Allowed,
+    Declined,
+    /// Nobody answered in time, or the viewer went away first.
+    Unanswered,
 }
 
 pub trait HostBackend: Send + Sync + 'static {
@@ -38,6 +52,9 @@ pub trait HostBackend: Send + Sync + 'static {
 
     /// Ends one session, or all of them with `None`.
     fn disconnect(&self, session: Option<&str>);
+
+    /// Lets a waiting viewer in, or turns it away. False when it is no longer waiting.
+    fn answer_consent(&self, session: &str, allow: bool) -> bool;
 }
 
 /// The backend of a build that has no host implementation wired in.
@@ -57,6 +74,10 @@ impl HostBackend for Unsupported {
     fn stop(&self) {}
 
     fn disconnect(&self, _session: Option<&str>) {}
+
+    fn answer_consent(&self, _session: &str, _allow: bool) -> bool {
+        false
+    }
 }
 
 /// The Windows host, driven as a library.
@@ -82,7 +103,7 @@ impl HostBackend for WindowsHost {
     }
 
     fn start(&self, config: &Config, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
-        use lampodesk_host::{Host, HostEvent, HostOptions};
+        use lampodesk_host::{ConsentOutcome, Host, HostEvent, HostOptions};
 
         let mut running = self.running.lock().unwrap();
         // A start without a stop in between would leave two hosts registered under one ID.
@@ -100,6 +121,17 @@ impl HostBackend for WindowsHost {
                 HostEvent::AuthFailed { address, recent_failures } => {
                     BackendEvent::AuthFailed { address, recent_failures }
                 }
+                HostEvent::ConsentRequested { session, address, timeout_secs } => {
+                    BackendEvent::ConsentRequested { session, address, timeout_secs }
+                }
+                HostEvent::ConsentClosed { session, outcome } => BackendEvent::ConsentClosed {
+                    session,
+                    outcome: match outcome {
+                        ConsentOutcome::Allowed => ConsentEnd::Allowed,
+                        ConsentOutcome::Declined => ConsentEnd::Declined,
+                        ConsentOutcome::Unanswered => ConsentEnd::Unanswered,
+                    },
+                },
             });
         }));
         Ok(())
@@ -114,6 +146,13 @@ impl HostBackend for WindowsHost {
     fn disconnect(&self, session: Option<&str>) {
         if let Some(host) = &*self.running.lock().unwrap() {
             host.disconnect(session);
+        }
+    }
+
+    fn answer_consent(&self, session: &str, allow: bool) -> bool {
+        match &*self.running.lock().unwrap() {
+            Some(host) => host.answer_consent(session, allow),
+            None => false,
         }
     }
 }

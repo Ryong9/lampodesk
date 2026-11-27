@@ -48,6 +48,16 @@ pub struct SessionInfo {
     pub started_unix: u64,
 }
 
+/// A viewer that proved the password and waits for the person at this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentInfo {
+    pub session: String,
+    /// The viewer's address as the host sees it; may be a NAT's or a relay's.
+    pub address: String,
+    /// When the host stops waiting and refuses, in seconds since the Unix epoch.
+    pub expires_unix: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub state: AgentState,
@@ -61,6 +71,10 @@ pub struct Status {
     /// False where this build cannot share a screen at all.
     pub host_supported: bool,
     pub sessions: Vec<SessionInfo>,
+    /// Viewers waiting for an `answer_consent`. The list is what is true now; the
+    /// `consent_request` event only says that it changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consent_requests: Vec<ConsentInfo>,
     pub agent_version: String,
     pub mode: Mode,
 }
@@ -73,6 +87,9 @@ pub struct Settings {
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
+    /// Ask the person at this machine before letting in a viewer that proved the password.
+    #[serde(default)]
+    pub require_consent: bool,
 }
 
 /// A change to some settings; absent fields stay as they are.
@@ -86,6 +103,8 @@ pub struct SettingsPatch {
     pub allow_clipboard: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_file_transfer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_consent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +122,10 @@ pub enum LogKind {
     Session,
     /// A viewer started authenticating and did not prove the password.
     AuthFailed,
+    /// A viewer proved the password and the person at this machine said no.
+    ConsentDeclined,
+    /// A viewer proved the password and nobody answered in time, or the viewer left first.
+    ConsentUnanswered,
     /// Something a newer agent records and this build does not know.
     #[serde(other)]
     Other,
@@ -402,7 +425,7 @@ mod tests {
         let reply: LogReply = serde_json::from_value(json!({
             "entries": [
                 { "kind": "session", "at_unix": 10, "address": "203.0.113.24", "ongoing": true },
-                { "kind": "consent_denied", "at_unix": 5, "address": "203.0.113.24", "by": "user" },
+                { "kind": "teleported", "at_unix": 5, "address": "203.0.113.24", "by": "user" },
             ],
         }))
         .unwrap();
@@ -429,12 +452,32 @@ mod tests {
     }
 
     #[test]
+    fn an_older_agents_status_and_settings_still_read() {
+        // From before consent: no `consent_requests`, no `require_consent`.
+        let status: Status = serde_json::from_value(json!({
+            "state": "waiting", "device_id": "123456789", "signal_url": "wss://signal.example.com",
+            "sharing": true, "host_supported": true, "sessions": [], "agent_version": "0.1.0", "mode": "user",
+        }))
+        .unwrap();
+        assert!(status.consent_requests.is_empty());
+        let settings: Settings = serde_json::from_value(json!({
+            "signal_url": "wss://signal.example.com", "allow_input": true, "allow_clipboard": true,
+            "allow_file_transfer": false,
+        }))
+        .unwrap();
+        assert!(!settings.require_consent);
+        // And a status with nobody waiting looks to an older controller as it always did.
+        assert!(!serde_json::to_string(&status).unwrap().contains("consent"));
+    }
+
+    #[test]
     fn settings_never_carry_secrets() {
         let text = serde_json::to_string(&Settings {
             signal_url: "wss://signal.example.com".into(),
             allow_input: true,
             allow_clipboard: true,
             allow_file_transfer: false,
+            require_consent: true,
         })
         .unwrap();
         for secret in ["password", "token", "credential"] {

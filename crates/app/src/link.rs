@@ -19,6 +19,8 @@ pub enum Command {
     SaveSettings(SettingsPatch),
     /// Replace the access password: with this one, or with a generated one when `None`.
     SetPassword(Option<String>),
+    /// Let a waiting viewer in, or turn it away.
+    AnswerConsent { session: String, allow: bool },
 }
 
 /// What happened to the last thing the user asked for.
@@ -33,6 +35,7 @@ pub enum Done {
     Sharing,
     Disconnected,
     SettingsSaved,
+    ConsentAnswered,
     PasswordChanged,
     /// The agent generated this password; it can be shown once.
     PasswordGenerated(String),
@@ -182,6 +185,10 @@ async fn carry_out(client: &Client, command: Command) -> Result<Done, ControlErr
             .await
             .map(|_| Done::Disconnected),
         Command::SaveSettings(patch) => client.set_settings(patch).await.map(|_| Done::SettingsSaved),
+        Command::AnswerConsent { session, allow } => client
+            .request(lampodesk_control::Request::AnswerConsent { session, allow })
+            .await
+            .map(|_| Done::ConsentAnswered),
         Command::SetPassword(password) => client.set_password(password).await.map(|reply| match reply.generated {
             Some(generated) => Done::PasswordGenerated(generated),
             None => Done::PasswordChanged,

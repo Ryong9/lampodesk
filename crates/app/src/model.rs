@@ -1,7 +1,7 @@
 //! What the controller knows and how it words it. No drawing and no I/O, so it can be tested.
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike};
-use lampodesk_control::{AgentState, LogEntry, LogKind, Settings, SettingsPatch, Status};
+use lampodesk_control::{AgentState, ConsentInfo, LogEntry, LogKind, Settings, SettingsPatch, Status};
 
 /// The languages the controller speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +77,7 @@ pub struct SettingsDraft {
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
+    pub require_consent: bool,
 }
 
 impl SettingsDraft {
@@ -86,6 +87,7 @@ impl SettingsDraft {
             allow_input: settings.allow_input,
             allow_clipboard: settings.allow_clipboard,
             allow_file_transfer: settings.allow_file_transfer,
+            require_consent: settings.require_consent,
         }
     }
 
@@ -99,6 +101,7 @@ impl SettingsDraft {
             allow_clipboard: (self.allow_clipboard != saved.allow_clipboard).then_some(self.allow_clipboard),
             allow_file_transfer: (self.allow_file_transfer != saved.allow_file_transfer)
                 .then_some(self.allow_file_transfer),
+            require_consent: (self.require_consent != saved.require_consent).then_some(self.require_consent),
         };
         (patch != SettingsPatch::default()).then_some(patch)
     }
@@ -220,9 +223,31 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
             };
             (result, Tone::Bad, dash())
         }
+        LogKind::ConsentDeclined => (lang.pick("수락 거부", "Turned away").to_string(), Tone::Quiet, dash()),
+        LogKind::ConsentUnanswered => (lang.pick("수락 응답 없음", "Not answered").to_string(), Tone::Quiet, dash()),
         LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
     };
     LogRow { when, address: entry.address.clone(), result, tone, duration, note: entry.reason.clone() }
+}
+
+/// Seconds left to answer a waiting viewer before the host refuses it.
+pub fn seconds_left(request: &ConsentInfo, now_unix: u64) -> u64 {
+    request.expires_unix.saturating_sub(now_unix)
+}
+
+/// What a viewer that is let in may do, as the settings stand.
+pub fn granted(settings: &Settings, lang: Lang) -> Vec<&'static str> {
+    let mut list = vec![lang.pick("이 PC의 화면 보기", "See this machine's screen")];
+    if settings.allow_input {
+        list.push(lang.pick("마우스와 키보드 조작", "Use the mouse and keyboard"));
+    }
+    if settings.allow_clipboard {
+        list.push(lang.pick("복사한 텍스트 주고받기", "Exchange copied text"));
+    }
+    if settings.allow_file_transfer {
+        list.push(lang.pick("이 PC로 파일 보내기", "Send files to this machine"));
+    }
+    list
 }
 
 /// How far back [`recent_failures`] looks: ten minutes.
@@ -364,6 +389,7 @@ mod tests {
             sharing: state != AgentState::Off,
             host_supported: true,
             sessions: Vec::new(),
+            consent_requests: Vec::new(),
             agent_version: "0.1.0".into(),
             mode: Mode::User,
         }
@@ -375,7 +401,39 @@ mod tests {
             allow_input: true,
             allow_clipboard: true,
             allow_file_transfer: false,
+            require_consent: false,
         }
+    }
+
+    #[test]
+    fn a_waiting_viewer_is_told_what_it_would_get_and_how_long_is_left() {
+        let request = ConsentInfo { session: "s".into(), address: "203.0.113.24".into(), expires_unix: 1_030 };
+        assert_eq!(seconds_left(&request, 1_000), 30);
+        assert_eq!(seconds_left(&request, 1_029), 1);
+        assert_eq!(seconds_left(&request, 1_100), 0, "never negative once the time has passed");
+
+        assert_eq!(granted(&saved(), Lang::En).len(), 3, "the screen, input and the clipboard; not files");
+        let view_only = Settings { allow_input: false, allow_clipboard: false, ..saved() };
+        assert_eq!(granted(&view_only, Lang::Ko), vec!["이 PC의 화면 보기"]);
+    }
+
+    #[test]
+    fn asking_for_consent_is_sent_only_when_it_changed() {
+        let mut draft = SettingsDraft::from_settings(&saved());
+        draft.require_consent = true;
+        assert_eq!(
+            draft.changes_from(&saved()),
+            Some(SettingsPatch { require_consent: Some(true), ..Default::default() })
+        );
+    }
+
+    #[test]
+    fn refused_consent_reads_as_such_in_the_log() {
+        let declined = log_row(&entry(LogKind::ConsentDeclined, at(0, 3)), &now(), Lang::Ko);
+        assert_eq!((declined.result.as_str(), declined.tone, declined.duration.as_str()), ("수락 거부", Tone::Quiet, "-"));
+        let unanswered = log_row(&entry(LogKind::ConsentUnanswered, at(0, 3)), &now(), Lang::Ko);
+        assert_eq!(unanswered.result, "수락 응답 없음");
+        assert!(LogFilter::Refused.admits(&entry(LogKind::ConsentDeclined, 1)));
     }
 
     #[test]

@@ -10,14 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use lampodesk_control::{
-    AgentState, ControlError, Event, Handler, HelloReply, Mode, PasswordReply, Request, SessionInfo, Settings,
-    SettingsPatch, Status, PROTOCOL,
+    AgentState, ConsentInfo, ControlError, Event, Handler, HelloReply, LogKind, Mode, PasswordReply, Request,
+    SessionInfo, Settings, SettingsPatch, Status, PROTOCOL,
 };
 use lampodesk_core::config::{random_password, Config, MIN_PASSWORD_LEN};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::backend::{BackendEvent, HostBackend};
+use crate::backend::{BackendEvent, ConsentEnd, HostBackend};
 use crate::history::History;
 
 pub struct Agent {
@@ -33,6 +33,8 @@ struct Inner {
     state: AgentState,
     detail: Option<String>,
     sessions: Vec<SessionInfo>,
+    /// Viewers that proved the password and wait for this machine's user.
+    consents: Vec<ConsentInfo>,
     /// Counts starts and stops of the backend. An event from an earlier start is stale.
     generation: u64,
     history: History,
@@ -81,6 +83,7 @@ impl Agent {
                 state: AgentState::Off,
                 detail: None,
                 sessions: Vec::new(),
+                consents: Vec::new(),
                 generation: 0,
                 history,
             }),
@@ -101,6 +104,7 @@ impl Agent {
             sharing: inner.state != AgentState::Off,
             host_supported: self.backend.supported(),
             sessions: inner.sessions.clone(),
+            consent_requests: inner.consents.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             mode: Mode::User,
         }
@@ -121,6 +125,7 @@ impl Agent {
             let mut inner = self.inner.lock().unwrap();
             inner.generation += 1;
             inner.sessions.clear();
+            inner.consents.clear();
             match self.backend.start(&inner.config, tx) {
                 Ok(()) => {
                     inner.state = AgentState::Connecting;
@@ -149,6 +154,7 @@ impl Agent {
         inner.generation += 1;
         self.backend.stop();
         inner.sessions.clear();
+        inner.consents.clear();
         // A stopped host reports no endings of its own.
         inner.history.close_all("sharing was stopped on this machine", unix_now());
         inner.state = AgentState::Off;
@@ -205,6 +211,27 @@ impl Agent {
                 let _ = self.events.send(Event::AuthFailed { address, recent_failures });
                 return;
             }
+            BackendEvent::ConsentRequested { session, address, timeout_secs } => {
+                let expires_unix = unix_now() + u64::from(timeout_secs);
+                inner.consents.push(ConsentInfo { session: session.clone(), address: address.clone(), expires_unix });
+                let _ = self.events.send(Event::ConsentRequest { session, address, timeout_secs });
+                return;
+            }
+            BackendEvent::ConsentClosed { session, outcome } => {
+                let Some(at) = inner.consents.iter().position(|c| c.session == session) else { return };
+                let closed = inner.consents.remove(at);
+                let refused = match outcome {
+                    // The session that follows is what gets logged.
+                    ConsentEnd::Allowed => None,
+                    ConsentEnd::Declined => Some(LogKind::ConsentDeclined),
+                    ConsentEnd::Unanswered => Some(LogKind::ConsentUnanswered),
+                };
+                if let Some(kind) = refused {
+                    inner.history.consent_refused(kind, &closed.address, unix_now());
+                }
+                // Nothing about the state changed, but controllers must look again: the request
+                // they may be showing is gone.
+            }
         }
         self.emit_state(&inner);
     }
@@ -248,6 +275,7 @@ impl Agent {
             allow_input: inner.config.host.allow_input,
             allow_clipboard: inner.config.host.allow_clipboard,
             allow_file_transfer: inner.config.host.allow_file_transfer,
+            require_consent: inner.config.host.require_consent,
         }
     }
 
@@ -271,6 +299,9 @@ impl Agent {
             }
             if let Some(allow) = patch.allow_file_transfer {
                 config.host.allow_file_transfer = allow;
+            }
+            if let Some(require) = patch.require_consent {
+                config.host.require_consent = require;
             }
         })?;
         // The backend works from the configuration it was started with, so a change means a
@@ -322,8 +353,13 @@ impl Handler for Agent {
                 Ok(json!({}))
             }
             Request::RecentLog => reply(self.inner.lock().unwrap().history.recent()),
-            Request::AnswerConsent { .. } => {
-                Err(ControlError::new(ControlError::NOT_IMPLEMENTED, "this agent does not do that yet"))
+            Request::AnswerConsent { session, allow } => {
+                // The host says how it ended, which is what takes the request off the list.
+                if self.backend.answer_consent(&session, allow) {
+                    Ok(json!({}))
+                } else {
+                    Err(invalid("that viewer is no longer waiting for an answer"))
+                }
             }
             // The connection answers these itself.
             Request::Hello { .. } | Request::Subscribe => {
@@ -353,6 +389,9 @@ mod tests {
         stops: usize,
         disconnects: Vec<Option<String>>,
         fail_start: bool,
+        /// Sessions the host would accept an answer for, and the answers it was given.
+        asking: Vec<String>,
+        answers: Vec<(String, bool)>,
     }
 
     #[derive(Clone, Default)]
@@ -385,6 +424,14 @@ mod tests {
 
         fn disconnect(&self, session: Option<&str>) {
             self.0.lock().unwrap().disconnects.push(session.map(str::to_string));
+        }
+
+        fn answer_consent(&self, session: &str, allow: bool) -> bool {
+            let mut calls = self.0.lock().unwrap();
+            let Some(at) = calls.asking.iter().position(|s| s == session) else { return false };
+            calls.asking.remove(at);
+            calls.answers.push((session.to_string(), allow));
+            true
         }
     }
 
@@ -600,12 +647,95 @@ mod tests {
         cleanup(&path);
     }
 
+    /// Waits until the agent shows `count` viewers waiting for an answer.
+    async fn waiting(agent: &Agent, count: usize) -> Status {
+        for _ in 0..200 {
+            let status = agent.status();
+            if status.consent_requests.len() == count {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the agent never showed {count} waiting; it shows {:?}", agent.status().consent_requests);
+    }
+
     #[tokio::test]
-    async fn requests_this_agent_does_not_do_yet_say_so() {
-        let path = seeded("later", false);
-        let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
-        let request = Request::AnswerConsent { session: "s".into(), allow: true };
-        assert_eq!(agent.handle(request).await.unwrap_err().code, ControlError::NOT_IMPLEMENTED);
+    async fn a_waiting_viewer_is_shown_answered_and_logged() {
+        let path = seeded("consent", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let mut events = agent.events();
+        fake.send(BackendEvent::Registered);
+        settle(&agent, AgentState::Waiting).await;
+
+        // Nobody is waiting, so there is nothing to answer.
+        let nobody = Request::AnswerConsent { session: "s1".into(), allow: true };
+        assert_eq!(agent.handle(nobody).await.unwrap_err().code, ControlError::INVALID);
+
+        // A viewer is let in.
+        let ask = |session: &str| {
+            fake.0.lock().unwrap().asking.push(session.to_string());
+            fake.send(BackendEvent::ConsentRequested {
+                session: session.to_string(),
+                address: "203.0.113.24".into(),
+                timeout_secs: 30,
+            });
+        };
+        ask("s1");
+        let status = waiting(&agent, 1).await;
+        assert_eq!(status.consent_requests[0].address, "203.0.113.24");
+        assert!(status.consent_requests[0].expires_unix > unix_now());
+        assert_eq!(status.state, AgentState::Waiting, "a viewer that is only asking is not a session");
+        let mut asked = false;
+        while let Ok(event) = events.try_recv() {
+            asked |= matches!(event, Event::ConsentRequest { ref session, timeout_secs: 30, .. } if session == "s1");
+        }
+        assert!(asked, "controllers are told that someone is asking");
+
+        agent.handle(Request::AnswerConsent { session: "s1".into(), allow: true }).await.unwrap();
+        assert_eq!(fake.0.lock().unwrap().answers, vec![("s1".to_string(), true)]);
+        fake.send(BackendEvent::ConsentClosed { session: "s1".into(), outcome: ConsentEnd::Allowed });
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        let status = settle(&agent, AgentState::InSession).await;
+        assert!(status.consent_requests.is_empty());
+        let again = Request::AnswerConsent { session: "s1".into(), allow: false };
+        assert_eq!(agent.handle(again).await.unwrap_err().code, ControlError::INVALID, "one answer per request");
+
+        // One is turned away, one is never answered.
+        ask("s2");
+        waiting(&agent, 1).await;
+        agent.handle(Request::AnswerConsent { session: "s2".into(), allow: false }).await.unwrap();
+        fake.send(BackendEvent::ConsentClosed { session: "s2".into(), outcome: ConsentEnd::Declined });
+        waiting(&agent, 0).await;
+        ask("s3");
+        waiting(&agent, 1).await;
+        fake.send(BackendEvent::ConsentClosed { session: "s3".into(), outcome: ConsentEnd::Unanswered });
+        waiting(&agent, 0).await;
+
+        let kinds: Vec<LogKind> = log_of(&agent).await.entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![LogKind::ConsentUnanswered, LogKind::ConsentDeclined, LogKind::Session]);
+
+        // Stopping the host forgets whoever was still asking.
+        ask("s4");
+        waiting(&agent, 1).await;
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        assert!(agent.status().consent_requests.is_empty());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn asking_for_consent_is_a_setting() {
+        let path = seeded("consent-setting", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let settings = agent.handle(Request::GetSettings).await.unwrap();
+        assert_eq!(settings["require_consent"], false, "off unless switched on");
+
+        let patch = SettingsPatch { require_consent: Some(true), ..Default::default() };
+        let reply = agent.handle(Request::SetSettings { settings: patch }).await.unwrap();
+        assert_eq!(reply["require_consent"], true);
+        assert!(Config::load(&path).unwrap().host.require_consent);
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 2, "the host is restarted to apply it");
         cleanup(&path);
     }
 

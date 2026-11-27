@@ -314,16 +314,22 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 호스트 백엔드 연결 | Windows에서 구현. `WindowsHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
 | 요청 `status`, `set_sharing`, `get_settings`, `set_settings`, `set_password`, `disconnect_session` | 구현 | |
 | 요청 `recent_log` | 구현. 최신 순 200건까지와 보내지 않은 이전 기록 수 응답 | `crates/control/src/wire.rs` |
-| 요청 `answer_consent` | 규격만 정의. `not_implemented` 응답 | |
+| 요청 `answer_consent` | 구현. 기다리는 뷰어가 없으면 `invalid` 응답 | `crates/agent/src/agent.rs` |
+| 접속 수락 | 비밀번호 확인 뒤 호스트가 뷰어에 `AuthPending`(원격 프로토콜 6번, 버전 1 유지)을 보내고 30초 대기. 대기 요청은 `status`의 `consent_requests`에 표시. Windows 뷰어로 허용 후 화면 표시, 거부·무응답 시 `AuthFail` 사유 전달, 대기 중 창 닫기, 두 번째 요청 대기 중 기존 세션 유지를 확인 | `crates/host/src/session.rs` |
+| 수락 결과 기록 | 구현. 거부와 무응답을 접속 기록에 남김 | `crates/agent/src/history.rs` |
 | 접속 기록 보관 | 구현. 설정 파일 옆 `connections.jsonl`, 소유자만 읽기. 90일 보관, 최대 500건, 초과 시 실패 기록부터 삭제. 에이전트 종료로 끝을 모르는 세션은 지속 시간 미상으로 표시 | `crates/agent/src/history.rs` |
-| 설정 항목 | 시그널링 주소와 허용 항목 셋. ICE 서버와 수락 방식은 이후 추가 | |
-| 명령줄 | `lampodesk-agent ctl status·on·off·settings·log·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
-| 컨트롤러 창 | 홈, 설정, 접속 기록 화면 구현. macOS에서 빌드와 실행 확인, Windows 미확인 | `crates/app` |
+| 설정 항목 | 시그널링 주소, 허용 항목 셋, 수락 방식(`require_consent`, 기본값 꺼짐). ICE 서버는 이후 추가 | |
+| 명령줄 | `lampodesk-agent ctl status·on·off·settings·log·require-consent·allow·deny·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
+| 컨트롤러 창 | 홈, 설정, 접속 기록 화면 구현. macOS와 Windows에서 빌드와 실행 확인 | `crates/app` |
 | 컨트롤러의 홈 | ID와 상태, 공유 스위치, 접속 중인 뷰어와 끊기, 다른 PC로 접속(뷰어 실행), 에이전트 시작 | `crates/app/src/ui.rs` |
-| 컨트롤러의 설정 | 시그널링 주소, 허용 항목 셋, 비밀번호 변경과 무작위 생성(한 번 표시) | `crates/app/src/ui.rs` |
-| 컨트롤러의 접속 기록 | 시각, 주소, 결과, 지속 시간 표. 성공·실패 걸러 보기. 최근 10분 실패 3회 이상 경고와 원격 접속 끄기. 창 없는 그리기 테스트 통과, 창에서의 표시와 실제 접속으로 쌓인 기록은 미확인. 주소 잠금 표시와 수락 거부·시간 초과 기록은 미구현 | `crates/app/src/ui.rs` |
-| 컨트롤러의 트레이, 접속 수락, 수락 방식 설정 | 미구현 | |
+| 컨트롤러의 설정 | 시그널링 주소, 수락 방식, 허용 항목 셋, 비밀번호 변경과 무작위 생성(한 번 표시) | `crates/app/src/ui.rs` |
+| 컨트롤러의 접속 기록 | 시각, 주소, 결과(접속, 비밀번호 실패, 수락 거부, 수락 응답 없음), 지속 시간 표. 성공·실패 걸러 보기. 최근 10분 실패 3회 이상 경고와 원격 접속 끄기. Windows에서 실제 접속·거부·무응답 기록 표시 확인. 주소 잠금 표시는 미구현 | `crates/app/src/ui.rs` |
+| 컨트롤러의 접속 수락 | Windows에서 최소화된 창이 요청을 받으면 앞으로 복원되는지, 남은 시간이 줄어드는지, 거부·허용 버튼이 동작하는지 확인. 설정에서 수락 방식 선택. "보기만 허용"은 미구현 | `crates/app/src/ui.rs` |
+| 컨트롤러의 트레이 | 미구현. 그때까지 컨트롤러 창이 닫혀 있으면 수락 요청에 답할 수 없어 접속 거부 | |
 | 뷰어 창의 도구 막대, 파일 보내기 패널, 전체 화면 | 미구현 | |
+
+`lampodesk-host run`에는 수락을 물어볼 대상이 없다. 수락 방식이 켜진 설정으로 실행하면 경고를 남기고 모든 뷰어를
+거부한다.
 
 `lampodesk-host`가 에이전트에 명령을 전달하는 부분은 아직 없다. `lampodesk-host`는 지금도 에이전트와 무관하게
 직접 공유하므로, 에이전트는 `lampodesk-agent ctl`로 조작한다.
