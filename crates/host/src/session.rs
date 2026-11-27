@@ -337,6 +337,37 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
+/// The most pixel data sent for a mouse pointer: what one message holds, with room for the rest
+/// of it. A pointer of 96x96 fits as it is.
+const MAX_CURSOR_BYTES: usize = peer::MAX_MESSAGE_BYTES - 1024;
+
+/// Makes a pointer image small enough to send by keeping every second (third, ...) pixel. The
+/// viewer then shows a smaller pointer than the host has, which is better than none, and better
+/// than what it was: a message too large for the channel, which ended the session.
+fn fit_cursor(shape: proto::CursorShape, max_bytes: usize) -> proto::CursorShape {
+    let (w, h) = (shape.width as usize, shape.height as usize);
+    // Hidden, or not what it says it is: passed on as it came, for the viewer to judge.
+    if shape.rgba.len() <= max_bytes || w == 0 || h == 0 || shape.rgba.len() != w * h * 4 {
+        return shape;
+    }
+    let step = (2..).find(|step| w.div_ceil(*step) * h.div_ceil(*step) * 4 <= max_bytes).expect("a step this large exists");
+    let (small_w, small_h) = (w.div_ceil(step), h.div_ceil(step));
+    let mut rgba = Vec::with_capacity(small_w * small_h * 4);
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            let at = (y * w + x) * 4;
+            rgba.extend_from_slice(&shape.rgba[at..at + 4]);
+        }
+    }
+    proto::CursorShape {
+        width: small_w as u32,
+        height: small_h as u32,
+        hot_x: (shape.hot_x as usize / step).min(small_w - 1) as u32,
+        hot_y: (shape.hot_y as usize / step).min(small_h - 1) as u32,
+        rgba,
+    }
+}
+
 /// Forwards one data channel's events into the session's event queue.
 fn pump_channel(
     label: &'static str,
@@ -784,13 +815,17 @@ pub(crate) async fn run(
                             peer::send(&control, Body::VideoConfig(proto::VideoConfig { width, height, fps, encoder })).await?;
                         }
                         VideoEvent::Cursor(cursor) => {
-                            peer::send(&control, Body::CursorShape(proto::CursorShape {
-                                width: cursor.width,
-                                height: cursor.height,
-                                hot_x: cursor.hot_x,
-                                hot_y: cursor.hot_y,
-                                rgba: cursor.rgba,
-                            })).await?;
+                            let shape = fit_cursor(
+                                proto::CursorShape {
+                                    width: cursor.width,
+                                    height: cursor.height,
+                                    hot_x: cursor.hot_x,
+                                    hot_y: cursor.hot_y,
+                                    rgba: cursor.rgba,
+                                },
+                                MAX_CURSOR_BYTES,
+                            );
+                            peer::send(&control, Body::CursorShape(shape)).await?;
                         }
                         VideoEvent::Frame(frame) => {
                             // RTP timestamps advance by real elapsed time, so they stay
@@ -869,14 +904,20 @@ async fn handle_message(
     injector: Option<&mut (dyn Injector + 'static)>,
 ) -> Result<()> {
     let display = video.map(|v| v.control.display_rect()).unwrap_or_default();
+    // Until the capture has opened, which can take seconds, where the screen is is not known.
+    // A position cannot be placed on it then, and placing it anyway put it in the corner of
+    // the desktop: a click there is a click on whatever is in that corner.
+    let placed = display.width > 0 && display.height > 0;
     match body {
         Body::MouseMove(m) => {
-            if let Some(injector) = injector {
+            if let (Some(injector), true) = (injector, placed) {
                 injector.mouse_move(display, m.x, m.y);
             }
         }
         Body::MouseButton(b) if label == channel::CONTROL => {
-            if let (Some(injector), Ok(button)) = (injector, proto::Button::try_from(b.button)) {
+            // A release still goes through: the button it lets go of was pressed on a screen
+            // that was known.
+            if let (Some(injector), Ok(button), true) = (injector, proto::Button::try_from(b.button), placed || !b.down) {
                 injector.mouse_button(display, button, b.down, b.x, b.y);
             }
         }
@@ -1070,6 +1111,37 @@ mod tests {
     }
 
     const SOURCE: &str = "198.51.100.7";
+
+    #[test]
+    fn a_large_pointer_is_shrunk_to_fit_a_message_and_keeps_its_point() {
+        let pointer = |w: u32, h: u32| proto::CursorShape {
+            width: w,
+            height: h,
+            hot_x: w - 1,
+            hot_y: h / 2,
+            rgba: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w) as u8, 7, 255]).collect(),
+        };
+        // An ordinary pointer goes as it is.
+        assert_eq!(fit_cursor(pointer(32, 32), MAX_CURSOR_BYTES), pointer(32, 32));
+        assert_eq!(fit_cursor(pointer(96, 96), MAX_CURSOR_BYTES), pointer(96, 96));
+
+        // The largest the capture hands over, and the first size that did not fit.
+        for (w, h) in [(128, 128), (512, 512), (500, 37), (129, 255)] {
+            let small = fit_cursor(pointer(w, h), MAX_CURSOR_BYTES);
+            assert!(small.rgba.len() <= MAX_CURSOR_BYTES, "{w}x{h} -> {} bytes", small.rgba.len());
+            assert_eq!(small.rgba.len() as u32, small.width * small.height * 4);
+            assert!(small.width > 0 && small.hot_x < small.width && small.hot_y < small.height);
+            // The pixel it starts with is the one the original started with.
+            assert_eq!(small.rgba[..4], pointer(w, h).rgba[..4]);
+        }
+        assert_eq!(fit_cursor(pointer(128, 128), MAX_CURSOR_BYTES).width, 64);
+
+        // A hidden pointer, and one whose data does not match its size, are left alone.
+        let hidden = proto::CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() };
+        assert_eq!(fit_cursor(hidden.clone(), MAX_CURSOR_BYTES), hidden);
+        let odd = proto::CursorShape { width: 400, height: 400, hot_x: 0, hot_y: 0, rgba: vec![0; 70_000] };
+        assert_eq!(fit_cursor(odd.clone(), MAX_CURSOR_BYTES), odd);
+    }
 
     fn transcript() -> Transcript {
         Transcript::from_sdp("a=fingerprint:sha-256 aa:bb\r\n", "a=fingerprint:sha-256 cc:dd\r\n").unwrap()

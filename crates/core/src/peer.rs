@@ -225,13 +225,27 @@ pub fn message_room() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(MESSAGE_ROOM))
 }
 
+/// The largest message put on a data channel. The transport refuses anything over 64 KiB unless
+/// the other side said it takes more, and it refuses by failing the send.
+pub const MAX_MESSAGE_BYTES: usize = 60 * 1024;
+
 /// Sends one protocol message on a data channel.
+///
+/// A message too large for the channel is not sent, and that is not an error: the only messages
+/// that can be that large are a cursor image and clipboard text, and a session is not worth
+/// ending over either. (It used to end: a large mouse pointer on the host, as accessibility
+/// settings make it, ended every session as it began.)
 ///
 /// A send waits while the channel's buffer is full, and a session waiting here does nothing
 /// else: it cannot be stopped, taken over or disconnected. So the wait has an end, and a side
 /// that takes nothing for [`SEND_TIMEOUT`] fails the send.
 pub async fn send(dc: &Arc<dyn DataChannel>, msg: impl Into<Envelope>) -> Result<()> {
-    match tokio::time::timeout(SEND_TIMEOUT, dc.send(msg.into().encode_bytes())).await {
+    let bytes = msg.into().encode_bytes();
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        log::warn!("not sending a message of {} bytes: a data channel carries at most {MAX_MESSAGE_BYTES}", bytes.len());
+        return Ok(());
+    }
+    match tokio::time::timeout(SEND_TIMEOUT, dc.send(bytes)).await {
         Ok(sent) => sent.map_err(|e| anyhow::anyhow!("data channel send: {e}")),
         Err(_) => anyhow::bail!("data channel send: the other side took nothing for {} s", SEND_TIMEOUT.as_secs()),
     }
