@@ -372,6 +372,7 @@ impl Renderer {
         latest: impl FnOnce() -> Option<F>,
         overlay: Option<Overlay>,
     ) -> Option<F> {
+        let mut overlay = overlay;
         // The interface's textures (its font atlas, mostly) must reach the GPU even on a frame
         // that cannot be presented; egui only sends each change once.
         if let Some(overlay) = &overlay {
@@ -398,6 +399,7 @@ impl Renderer {
             // in memory for as long as the window was out of sight. At 1920x1080 and 60 pictures
             // a second that measured 190 MB a second.
             // The interface's textures above were staged the same way; send those on.
+            self.settle_textures(&mut overlay);
             self.queue.submit([]);
             return None;
         };
@@ -453,12 +455,20 @@ impl Renderer {
         }
         self.queue.submit(before.into_iter().chain([encoder.finish()]));
         self.queue.present(surface_texture);
-        if let Some(overlay) = &overlay {
+        self.settle_textures(&mut overlay);
+        frame
+    }
+
+    /// Lets go of the textures the interface no longer uses and marks its texture changes as
+    /// dealt with. egui checks that they were, in debug builds, when the changes are dropped:
+    /// without this a debug build of the viewer stopped at its first frame.
+    fn settle_textures(&mut self, overlay: &mut Option<Overlay>) {
+        if let Some(overlay) = overlay {
             for id in &overlay.textures.free {
                 self.ui.free_texture(id);
             }
+            overlay.textures.clear();
         }
-        frame
     }
 }
 
