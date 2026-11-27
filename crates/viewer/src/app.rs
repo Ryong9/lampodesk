@@ -131,7 +131,17 @@ fn is_fullscreen_shortcut(modifiers: ModifiersState, key: PhysicalKey) -> bool {
 }
 
 pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
-    Ok(EventLoop::<UiEvent>::with_user_event().build()?)
+    let mut builder = EventLoop::<UiEvent>::with_user_event();
+    // The menu winit would add on macOS binds Cmd+Q to ending the process on the spot and Cmd+H
+    // to hiding the window. Neither would reach the remote machine, and quitting that way skips
+    // everything done on the way out: the Cmd key stays down on the host. Without the menu the
+    // keys go where every other key goes, and the window is closed by its button.
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
+    Ok(builder.build()?)
 }
 
 /// Runs the window until it is closed. Returns the reason the session ended, if the session (not
@@ -544,7 +554,11 @@ impl ApplicationHandler<UiEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         // The toolbar and panel see every event first, to track the pointer and their buttons.
-        if let (Some(overlay), Some(window)) = (self.overlay.as_mut(), &self.window) {
+        // Except the keyboard. The toolbar has nothing to type into, and what is typed is for the
+        // remote machine: given the keys as well, the toolbar moved its focus on Tab and pressed
+        // the focused button on Space or Enter, and the first button is "Disconnect".
+        let for_remote_only = matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_));
+        if let (Some(overlay), Some(window), false) = (self.overlay.as_mut(), &self.window, for_remote_only) {
             let repaint = overlay.on_window_event(window, &event, self.fullscreen);
             // Both events already draw below. Queuing another redraw here keeps rendering
             // indefinitely, including when the host is waiting for consent.

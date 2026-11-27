@@ -36,6 +36,9 @@ pub struct FrameAssembler {
     /// The access unit being built, and the RTP timestamp that identifies it.
     current: Vec<u8>,
     current_timestamp: Option<u32>,
+    /// Payload bytes taken for the unit being built. More than `current` holds while a
+    /// fragmented NAL is under way: its pieces wait inside the depacketizer until the last.
+    pending: usize,
     /// A frame with this timestamp lost data; its remaining packets are discarded.
     damaged_timestamp: Option<u32>,
     /// After a loss every frame is undecodable until the next keyframe.
@@ -60,6 +63,7 @@ impl FrameAssembler {
             held: BTreeMap::new(),
             gap_since: None,
             current: Vec::new(),
+            pending: 0,
             current_timestamp: None,
             damaged_timestamp: None,
             awaiting_keyframe: false,
@@ -136,10 +140,13 @@ impl FrameAssembler {
 
     fn process(&mut self, packet: Held, out: &mut Vec<Vec<u8>>) {
         if self.current_timestamp != Some(packet.timestamp) {
-            if !self.current.is_empty() {
-                // The previous frame never saw its marker packet: treat it as lost.
+            if self.pending > 0 {
+                // The previous frame never saw its marker packet: treat it as lost. Whatever
+                // the depacketizer still holds of it goes too, pieces of a fragment that never
+                // ended included.
                 self.current.clear();
                 self.depacketizer = H264Packet::default();
+                self.pending = 0;
                 self.awaiting_keyframe = true;
                 self.keyframe_wanted = true;
                 self.losses += 1;
@@ -155,11 +162,18 @@ impl FrameAssembler {
             return;
         }
 
-        let piece = match self.depacketizer.depacketize(&packet.payload) {
-            // A sender that never marks the end of a picture would have this grow for ever.
-            Ok(nal) if self.current.len() + nal.len() > MAX_UNIT_BYTES => Err("access unit too large".to_string()),
-            Ok(nal) => Ok(nal),
-            Err(e) => Err(e.to_string()),
+        // What arrives is counted, not what the depacketizer hands back: it hands back nothing
+        // for the pieces of a fragmented NAL until the last one, and a sender that never sends
+        // the last one would have them pile up inside it.
+        self.pending += packet.payload.len();
+        let piece = if self.pending > MAX_UNIT_BYTES {
+            Err("access unit too large".to_string())
+        } else if !well_formed(&packet.payload) {
+            // The depacketizer reads the lengths inside an aggregation packet without checking
+            // them against the packet, and a wrong one makes it panic.
+            Err("malformed aggregation packet".to_string())
+        } else {
+            self.depacketizer.depacketize(&packet.payload).map_err(|e| e.to_string())
         };
         match piece {
             Ok(nal) => self.current.extend_from_slice(&nal),
@@ -168,6 +182,7 @@ impl FrameAssembler {
                 self.damaged_timestamp = Some(packet.timestamp);
                 self.current.clear();
                 self.depacketizer = H264Packet::default();
+                self.pending = 0;
                 self.awaiting_keyframe = true;
                 self.keyframe_wanted = true;
                 self.losses += 1;
@@ -177,6 +192,8 @@ impl FrameAssembler {
 
         if packet.marker {
             let unit = std::mem::take(&mut self.current);
+            self.depacketizer = H264Packet::default();
+            self.pending = 0;
             if unit.is_empty() {
                 return;
             }
@@ -190,6 +207,26 @@ impl FrameAssembler {
             out.push(unit);
         }
     }
+}
+
+/// Whether an RTP payload that aggregates several NAL units (STAP-A) adds up: each unit is given
+/// as a two-byte length and that many bytes, and together they are the whole payload. Any other
+/// kind of payload passes.
+fn well_formed(payload: &[u8]) -> bool {
+    const STAP_A: u8 = 24;
+    if payload.first().map(|header| header & 0x1f) != Some(STAP_A) {
+        return true;
+    }
+    let mut rest = &payload[1..];
+    while !rest.is_empty() {
+        let Some((length, after)) = rest.split_first_chunk::<2>() else { return false };
+        let length = u16::from_be_bytes(*length) as usize;
+        if length > after.len() {
+            return false;
+        }
+        rest = &after[length..];
+    }
+    true
 }
 
 #[cfg(test)]
@@ -247,6 +284,60 @@ mod tests {
                 packet
             })
             .collect()
+    }
+
+    #[test]
+    fn a_fragment_that_never_ends_does_not_grow_for_ever() {
+        let mut f = Feed::new();
+        // The first piece of a fragmented NAL, and then more of them with never a last one,
+        // each under a new timestamp so that no frame ever looks unfinished.
+        let piece = {
+            let mut packet = vec![0x7c, 0x85];
+            packet.extend_from_slice(&[0u8; 1200]);
+            packet
+        };
+        for i in 0..20_000u32 {
+            let mut packet = piece.clone();
+            if i > 0 {
+                packet[1] = 0x05; // a middle piece: neither the first nor the last
+            }
+            f.push(i as u16, 1000 + i * 3000, false, &packet);
+            assert!(f.assembler.pending <= MAX_UNIT_BYTES, "after {i} packets");
+        }
+        assert!(f.out.is_empty());
+        // A new timestamp drops what the old one left, so nothing of 24 MB is being kept.
+        assert!(f.assembler.pending <= piece.len());
+
+        // And within one timestamp the limit stops it.
+        let mut f = Feed::new();
+        for i in 0..8_000u32 {
+            let mut packet = piece.clone();
+            if i > 0 {
+                packet[1] = 0x05;
+            }
+            f.push(i as u16, 1000, false, &packet);
+            assert!(f.assembler.pending <= MAX_UNIT_BYTES);
+        }
+        assert!(f.assembler.losses > 0, "the unit was given up on");
+    }
+
+    #[test]
+    fn an_aggregation_packet_whose_lengths_do_not_add_up_is_dropped_not_read() {
+        assert!(well_formed(SPS) && well_formed(&[]) && well_formed(&[0x18]));
+        assert!(well_formed(&[0x18, 0x00, 0x02, 0x41, 0x9a, 0x00, 0x01, 0x41]));
+        // One byte left over, which is where the library reads past the end and panics.
+        assert!(!well_formed(&[0x18, 0x00, 0x01, 0x41, 0x00]));
+        // A length that reaches past the packet.
+        assert!(!well_formed(&[0x18, 0x00, 0x09, 0x41]));
+
+        let mut f = Feed::new();
+        f.push(1, 1000, true, &[0x18, 0x00, 0x01, 0x41, 0x00]);
+        assert!(f.out.is_empty());
+        assert_eq!(f.assembler.losses, 1);
+        // The stream carries on from the next keyframe.
+        f.push(2, 4000, false, SPS);
+        f.push(3, 4000, true, IDR);
+        assert_eq!(f.out.len(), 1);
     }
 
     #[test]

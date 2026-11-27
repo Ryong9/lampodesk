@@ -61,6 +61,8 @@ enum Event {
     State(RTCPeerConnectionState),
     Channel(Arc<dyn DataChannel>),
     Track(Arc<dyn TrackRemote>),
+    /// The task that reads the video stopped by panicking.
+    VideoFailed,
     Opened(String),
     /// A message from the host, with its place in [`peer::message_room`].
     Message(String, Envelope, tokio::sync::OwnedSemaphorePermit),
@@ -130,9 +132,22 @@ fn pump_channel(
     });
 }
 
+/// What the other side says about itself or about a failure, made fit to show: one line, no
+/// control characters, not too long. It goes into the window's title, the toolbar and the line
+/// the controller shows, and it is the other side's to choose, before it has proven anything.
+fn shown(text: &str) -> String {
+    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect();
+    clean.trim().to_string()
+}
+
 /// Reads RTP from the video track and hands complete access units to the decoder.
-fn pump_video(track: Arc<dyn TrackRemote>, units: StdSender<AccessUnit>, shared: Arc<Shared>) {
-    tokio::spawn(async move {
+fn pump_video(
+    track: Arc<dyn TrackRemote>,
+    units: StdSender<AccessUnit>,
+    shared: Arc<Shared>,
+    events: mpsc::UnboundedSender<Event>,
+) {
+    let pump = tokio::spawn(async move {
         let mut assembler = FrameAssembler::new();
         let mut ready: Vec<Vec<u8>> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(5));
@@ -168,6 +183,13 @@ fn pump_video(track: Arc<dyn TrackRemote>, units: StdSender<AccessUnit>, shared:
                 log::debug!("packet loss ({} so far); requesting a keyframe", assembler.losses);
                 shared.request_keyframe();
             }
+        }
+    });
+    // A panic in that task would otherwise go unnoticed: the picture would stand still while the
+    // session, and what is typed into it, carried on.
+    tokio::spawn(async move {
+        if pump.await.is_err_and(|ended| ended.is_panic()) {
+            let _ = events.send(Event::VideoFailed);
         }
     });
 }
@@ -231,7 +253,7 @@ pub async fn run(
         Err(_) => bail!("the signaling server did not answer"),
         Ok(None) => bail!("the signaling server closed the connection"),
         Ok(Some(SignalMsg::Accepted { session })) => session,
-        Ok(Some(SignalMsg::Error { reason })) => bail!("{reason}"),
+        Ok(Some(SignalMsg::Error { reason })) => bail!("{}", shown(&reason)),
         Ok(Some(other)) => bail!("unexpected reply from the signaling server: {other:?}"),
     };
     status(format!("{pretty_id}: connecting…"));
@@ -251,6 +273,10 @@ pub async fn run(
     let mut offer_sdp: Option<String> = None;
     let mut answer_sdp: Option<String> = None;
     let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    // Video tracks that arrived before the host had proven the password. Nothing is read from
+    // them until it has: whoever is on the other end could otherwise feed the decoders, and
+    // the screen, anything at all for as long as the proof is allowed to take.
+    let mut unproven_tracks: Vec<Arc<dyn TrackRemote>> = Vec::new();
     let mut remote_candidates = 0usize;
     let mut channels = Channels::default();
     let mut auth = AuthState::Idle;
@@ -319,7 +345,11 @@ pub async fn run(
                             log::debug!("remote candidate rejected: {e}");
                         }
                     }
-                    Some(SignalMsg::Bye { .. }) => return Ok("the host ended the session".to_string()),
+                    Some(SignalMsg::Bye { .. }) if matches!(auth, AuthState::Authenticated) => {
+                        return Ok("the host ended the session".to_string());
+                    }
+                    // Before the session exists this is a failure, and has to read as one.
+                    Some(SignalMsg::Bye { .. }) => bail!("the host ended the connection before it was set up"),
                     Some(SignalMsg::Error { reason }) => log::debug!("signaling error: {reason}"),
                     Some(_) => {}
                 },
@@ -336,7 +366,10 @@ pub async fn run(
                         log::info!("connection {state}");
                         match state {
                             RTCPeerConnectionState::Failed => bail!("the connection to the host was lost"),
-                            RTCPeerConnectionState::Closed => return Ok("connection closed".to_string()),
+                            RTCPeerConnectionState::Closed if matches!(auth, AuthState::Authenticated) => {
+                                return Ok("connection closed".to_string());
+                            }
+                            RTCPeerConnectionState::Closed => bail!("the connection closed before it was set up"),
                             // The picture on screen is stale from here on; say so instead of
                             // leaving a frozen desktop that looks live.
                             RTCPeerConnectionState::Disconnected if matches!(auth, AuthState::Authenticated) => {
@@ -348,7 +381,11 @@ pub async fn run(
                             _ => {}
                         }
                     }
-                    Event::Track(track) => pump_video(track, units.clone(), shared.clone()),
+                    Event::Track(track) if matches!(auth, AuthState::Authenticated) => {
+                        pump_video(track, units.clone(), shared.clone(), events_tx.clone());
+                    }
+                    Event::Track(track) => unproven_tracks.push(track),
+                    Event::VideoFailed => bail!("the video from the host could not be read"),
                     Event::Channel(dc) => {
                         let label = dc.label().await.unwrap_or_default();
                         match label.as_str() {
@@ -370,6 +407,9 @@ pub async fn run(
                     }
                     Event::ChannelClosed(label) => {
                         if label == channel::CONTROL {
+                            if !matches!(auth, AuthState::Authenticated) {
+                                bail!("the host closed the connection before it was set up");
+                            }
                             return Ok("the host ended the session".to_string());
                         }
                     }
@@ -413,7 +453,7 @@ pub async fn run(
                                 let confirm = state.finish(&challenge.spake, &challenge.confirm, &transcript)?;
                                 peer::send(&control, Body::AuthFinish(proto::AuthFinish { confirm })).await?;
                             }
-                            Body::AuthFail(fail) => bail!("the host refused the connection: {}", fail.reason),
+                            Body::AuthFail(fail) => bail!("the host refused the connection: {}", shown(&fail.reason)),
                             // The password was right and the person at the host is being asked.
                             // Only a host that has proven the password itself is believed, and
                             // only up to a limit, so that it cannot keep this viewer waiting
@@ -426,10 +466,14 @@ pub async fn run(
                             }
                             Body::AuthOk(ok) if matches!(auth, AuthState::AwaitResult) => {
                                 auth = AuthState::Authenticated;
-                                if !ok.host_name.is_empty() {
-                                    host_name = format!("{} ({pretty_id})", ok.host_name);
+                                for track in unproven_tracks.drain(..) {
+                                    pump_video(track, units.clone(), shared.clone(), events_tx.clone());
                                 }
-                                log::info!("authenticated with {host_name} [{}]", ok.os);
+                                let named = shown(&ok.host_name);
+                                if !named.is_empty() {
+                                    host_name = format!("{named} ({pretty_id})");
+                                }
+                                log::info!("authenticated with {host_name} [{}]", shown(&ok.os));
                                 status(host_name.clone());
                                 let to_session = clipboard_tx.clone();
                                 match ClipboardSync::start(move |text| {
@@ -442,7 +486,13 @@ pub async fn run(
                             // Nothing below is trusted until the host has proven itself.
                             _ if !matches!(auth, AuthState::Authenticated) => {}
                             Body::VideoConfig(config) => {
-                                log::info!("stream: {}x{} @ {} fps, {}", config.width, config.height, config.fps, config.encoder);
+                                log::info!(
+                                    "stream: {}x{} @ {} fps, {}",
+                                    config.width,
+                                    config.height,
+                                    config.fps,
+                                    shown(&config.encoder)
+                                );
                             }
                             Body::CursorShape(shape) => {
                                 let _ = ui.send_event(UiEvent::Cursor(shape));

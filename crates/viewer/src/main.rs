@@ -109,12 +109,30 @@ fn main() -> Result<()> {
     }
 }
 
+/// Closes the window if the thread holding it dies by panicking. Such a thread says nothing on
+/// its way out, and the window would stay as it was: a picture that no longer moves, with the
+/// keyboard and mouse still going to the host.
+struct QuitIfPanicking(winit::event_loop::EventLoopProxy<app::UiEvent>, &'static str);
+
+impl Drop for QuitIfPanicking {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send_event(app::UiEvent::Quit(format!("the {} stopped unexpectedly", self.1)));
+        }
+    }
+}
+
 /// The host's access password: from the LAMPODESK_PASSWORD environment variable (for scripts),
 /// otherwise typed at a prompt that does not echo. There is deliberately no command-line option;
 /// arguments show up in shell history and in the process list.
 fn read_password() -> Result<String> {
     use std::io::IsTerminal;
     if let Ok(password) = std::env::var("LAMPODESK_PASSWORD") {
+        // Taken out of the environment at once: it has no business in what any program started
+        // from here on would inherit, or in a listing of this process.
+        // SAFETY: no other thread exists yet; this runs before any is started.
+        unsafe { std::env::remove_var("LAMPODESK_PASSWORD") };
+        anyhow::ensure!(!password.is_empty(), "a password is required");
         return Ok(password);
     }
     let line = if std::io::stdin().is_terminal() {
@@ -159,6 +177,7 @@ fn connect(
     let decoder_shared = shared.clone();
     let decoder_quit = event_loop.create_proxy();
     std::thread::Builder::new().name("decode".into()).spawn(move || {
+        let _guard = QuitIfPanicking(decoder_quit.clone(), "decoder");
         if let Err(e) = pipeline::run_decoder(units_rx, decoder_shared, force_software, waker) {
             let _ = decoder_quit.send_event(app::UiEvent::Quit(format!("decoder failed: {e:#}")));
         }
@@ -167,6 +186,7 @@ fn connect(
     let session_shared = shared.clone();
     let ui = event_loop.create_proxy();
     let network = std::thread::Builder::new().name("network".into()).spawn(move || -> Result<String> {
+        let _guard = QuitIfPanicking(ui.clone(), "network session");
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let quit = ui.clone();
         let params = session::Params { config, device_id, password, view_only };
