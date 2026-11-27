@@ -306,7 +306,8 @@ pub(crate) enum Event {
     LocalCandidate(RTCIceCandidateInit),
     State(RTCPeerConnectionState),
     Opened(&'static str),
-    Message(&'static str, Envelope),
+    /// A message from the viewer, with its place in [`peer::message_room`].
+    Message(&'static str, Envelope, tokio::sync::OwnedSemaphorePermit),
     ChannelClosed(&'static str),
     /// The capture thread has finished, with an error if it failed.
     VideoEnded(Option<String>),
@@ -337,13 +338,23 @@ impl PeerConnectionEventHandler for Handler {
 }
 
 /// Forwards one data channel's events into the session's event queue.
-fn pump_channel(label: &'static str, dc: Arc<dyn DataChannel>, events: mpsc::UnboundedSender<Event>) {
+fn pump_channel(
+    label: &'static str,
+    dc: Arc<dyn DataChannel>,
+    events: mpsc::UnboundedSender<Event>,
+    room: Arc<tokio::sync::Semaphore>,
+) {
     tokio::spawn(async move {
         while let Some(event) = dc.poll().await {
             let forwarded = match event {
                 DataChannelEvent::OnOpen => events.send(Event::Opened(label)),
                 DataChannelEvent::OnMessage(message) => match Envelope::decode_bytes(&message.data) {
-                    Ok(envelope) => events.send(Event::Message(label, envelope)),
+                    Ok(envelope) => {
+                        // Waits here while the session is behind, and the channel is not read
+                        // meanwhile, so the sender is slowed down instead of this side filling up.
+                        let Ok(held) = room.clone().acquire_owned().await else { break };
+                        events.send(Event::Message(label, envelope, held))
+                    }
                     Err(e) => {
                         log::debug!("undecodable message on '{label}': {e}");
                         Ok(())
@@ -477,9 +488,10 @@ pub(crate) async fn run(
         .create_data_channel(channel::FILE, None)
         .await
         .map_err(|e| anyhow!("creating the file channel: {e}"))?;
-    pump_channel(channel::CONTROL, control.clone(), events_tx.clone());
-    pump_channel(channel::POINTER, pointer.clone(), events_tx.clone());
-    pump_channel(channel::FILE, file.clone(), events_tx.clone());
+    let room = peer::message_room();
+    pump_channel(channel::CONTROL, control.clone(), events_tx.clone(), room.clone());
+    pump_channel(channel::POINTER, pointer.clone(), events_tx.clone(), room.clone());
+    pump_channel(channel::FILE, file.clone(), events_tx.clone(), room);
 
     // Offer.
     let offer = pc.create_offer(None).await.map_err(|e| anyhow!("creating the offer: {e}"))?;
@@ -489,6 +501,7 @@ pub(crate) async fn run(
 
     let mut remote_sdp: Option<String> = None;
     let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let mut remote_candidates = 0usize;
     let mut auth = AuthState::AwaitHello;
     let mut video: Option<Video> = None;
     // Encoded frames and stream events of the running capture, straight from its bounded queue.
@@ -541,7 +554,13 @@ pub(crate) async fn run(
                     }
                     Some(SignalMsg::Ice { candidate, sdp_mid, sdp_mline_index, .. }) => {
                         let init = RTCIceCandidateInit { candidate, sdp_mid, sdp_mline_index, ..Default::default() };
-                        if remote_sdp.is_none() {
+                        remote_candidates += 1;
+                        if remote_candidates > peer::MAX_REMOTE_CANDIDATES {
+                            // More than any machine has. The rest are not taken.
+                            if remote_candidates == peer::MAX_REMOTE_CANDIDATES + 1 {
+                                log::warn!("ignoring further candidates: over {} were sent", peer::MAX_REMOTE_CANDIDATES);
+                            }
+                        } else if remote_sdp.is_none() {
                             early_candidates.push(init);
                         } else if let Err(e) = pc.add_ice_candidate(init).await {
                             log::debug!("remote candidate rejected: {e}");
@@ -593,7 +612,8 @@ pub(crate) async fn run(
                             return Ok("viewer closed the control channel");
                         }
                     }
-                    Event::Message(label, envelope) => {
+                    // `_held` is the message's place in the queue, given back when this arm is done.
+                    Event::Message(label, envelope, _held) => {
                         let Some(body) = envelope.body else { continue };
                         match (&auth, body) {
                             (AuthState::AwaitHello, Body::AuthHello(hello)) if label == channel::CONTROL => {
@@ -1105,7 +1125,7 @@ mod tests {
         let Peer { pc: viewer, .. } =
             peer::build_peer(&[], Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
         let control = host.create_data_channel(channel::CONTROL, None).await.unwrap();
-        pump_channel(channel::CONTROL, control, host_tx);
+        pump_channel(channel::CONTROL, control, host_tx, peer::message_room());
 
         let offer = host.create_offer(None).await.unwrap();
         host.set_local_description(offer).await.unwrap();

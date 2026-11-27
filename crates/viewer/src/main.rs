@@ -11,7 +11,6 @@ mod rtp;
 mod session;
 
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -153,10 +152,10 @@ fn connect(
 
     let shared = Shared::new();
     let event_loop = app::event_loop()?;
-    let (units_tx, units_rx) = mpsc::channel::<AccessUnit>();
+    let (units_tx, units_rx) = pipeline::unit_queue();
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<app::Outgoing>();
 
-    let waker = app::frame_waker(event_loop.create_proxy());
+    let waker = app::frame_waker(event_loop.create_proxy(), shared.clone());
     let decoder_shared = shared.clone();
     let decoder_quit = event_loop.create_proxy();
     std::thread::Builder::new().name("decode".into()).spawn(move || {
@@ -272,9 +271,9 @@ fn play(
 
     let shared = Shared::new();
     let event_loop = app::event_loop()?;
-    let (tx, rx) = mpsc::channel::<AccessUnit>();
+    let (tx, rx) = pipeline::unit_queue();
 
-    let waker = app::frame_waker(event_loop.create_proxy());
+    let waker = app::frame_waker(event_loop.create_proxy(), shared.clone());
     let decoder_shared = shared.clone();
     let quit = event_loop.create_proxy();
     std::thread::Builder::new().name("decode".into()).spawn(move || {
@@ -291,7 +290,9 @@ fn play(
             if tx.send(AccessUnit { data: unit.clone(), received: Instant::now() }).is_err() {
                 break;
             }
-            next += interval;
+            // After a stall, carry on from now: sending everything that was missed at once
+            // would not be the stream it stands in for.
+            next = (next + interval).max(Instant::now());
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     })?;

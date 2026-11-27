@@ -166,10 +166,14 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
     Ok(app.exit_reason)
 }
 
-/// A wake-up handle for the decode thread.
-pub fn frame_waker(proxy: EventLoopProxy<UiEvent>) -> impl Fn() {
+/// A wake-up handle for the decode thread. It wakes the window once for any number of pictures
+/// decoded before the window looks: a window held up for a while (by a file dialog, say) would
+/// otherwise find a wake-up for every picture it missed and draw for each of them.
+pub fn frame_waker(proxy: EventLoopProxy<UiEvent>, shared: Arc<Shared>) -> impl Fn() {
     move || {
-        let _ = proxy.send_event(UiEvent::Frame);
+        if shared.wake_needed() {
+            let _ = proxy.send_event(UiEvent::Frame);
+        }
     }
 }
 
@@ -508,7 +512,11 @@ impl ApplicationHandler<UiEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         match event {
-            UiEvent::Frame => self.present_latest(event_loop),
+            UiEvent::Frame => {
+                // Before looking, so that a picture decoded from here on wakes the window again.
+                self.shared.wake_taken();
+                self.present_latest(event_loop)
+            }
             UiEvent::Cursor(shape) => self.set_cursor(event_loop, shape),
             UiEvent::Status(status) => {
                 self.status = status;

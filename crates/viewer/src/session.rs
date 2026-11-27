@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::mpsc::Sender as StdSender;
+use std::sync::mpsc::{SyncSender as StdSender, TrySendError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,7 +62,8 @@ enum Event {
     Channel(Arc<dyn DataChannel>),
     Track(Arc<dyn TrackRemote>),
     Opened(String),
-    Message(String, Envelope),
+    /// A message from the host, with its place in [`peer::message_room`].
+    Message(String, Envelope, tokio::sync::OwnedSemaphorePermit),
     ChannelClosed(String),
 }
 
@@ -94,13 +95,23 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-fn pump_channel(label: String, dc: Arc<dyn DataChannel>, events: mpsc::UnboundedSender<Event>) {
+fn pump_channel(
+    label: String,
+    dc: Arc<dyn DataChannel>,
+    events: mpsc::UnboundedSender<Event>,
+    room: Arc<tokio::sync::Semaphore>,
+) {
     tokio::spawn(async move {
         while let Some(event) = dc.poll().await {
             let forwarded = match event {
                 DataChannelEvent::OnOpen => events.send(Event::Opened(label.clone())),
                 DataChannelEvent::OnMessage(message) => match Envelope::decode_bytes(&message.data) {
-                    Ok(envelope) => events.send(Event::Message(label.clone(), envelope)),
+                    Ok(envelope) => {
+                        // Waits here while the session is behind, and the channel is not read
+                        // meanwhile, so the sender is slowed down instead of this side filling up.
+                        let Ok(held) = room.clone().acquire_owned().await else { break };
+                        events.send(Event::Message(label.clone(), envelope, held))
+                    }
                     Err(e) => {
                         log::debug!("undecodable message on '{label}': {e}");
                         Ok(())
@@ -144,8 +155,13 @@ fn pump_video(track: Arc<dyn TrackRemote>, units: StdSender<AccessUnit>, shared:
             }
             let received = Instant::now();
             for data in ready.drain(..) {
-                if units.send(AccessUnit { data, received }).is_err() {
-                    return;
+                match units.try_send(AccessUnit { data, received }) {
+                    Ok(()) => {}
+                    // The decoder is that far behind. Queueing more would only add delay and
+                    // memory; what it has not reached is dropped and it starts again from the
+                    // next keyframe.
+                    Err(TrySendError::Full(_)) => shared.note_gap(),
+                    Err(TrySendError::Disconnected(_)) => return,
                 }
             }
             if assembler.take_keyframe_request() {
@@ -221,6 +237,7 @@ pub async fn run(
     status(format!("{pretty_id}: connecting…"));
 
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
+    let room = peer::message_room();
     let Peer { pc, .. } =
         peer::build_peer(&params.config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), Bitrates::default())
             .await?;
@@ -234,6 +251,7 @@ pub async fn run(
     let mut offer_sdp: Option<String> = None;
     let mut answer_sdp: Option<String> = None;
     let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let mut remote_candidates = 0usize;
     let mut channels = Channels::default();
     let mut auth = AuthState::Idle;
     let mut signaling_open = true;
@@ -284,7 +302,13 @@ pub async fn run(
                     }
                     Some(SignalMsg::Ice { candidate, sdp_mid, sdp_mline_index, .. }) => {
                         let init = RTCIceCandidateInit { candidate, sdp_mid, sdp_mline_index, ..Default::default() };
-                        if offer_sdp.is_none() {
+                        remote_candidates += 1;
+                        if remote_candidates > peer::MAX_REMOTE_CANDIDATES {
+                            // More than any machine has. The rest are not taken.
+                            if remote_candidates == peer::MAX_REMOTE_CANDIDATES + 1 {
+                                log::warn!("ignoring further candidates: over {} were sent", peer::MAX_REMOTE_CANDIDATES);
+                            }
+                        } else if offer_sdp.is_none() {
                             early_candidates.push(init);
                         } else if let Err(e) = pc.add_ice_candidate(init).await {
                             log::debug!("remote candidate rejected: {e}");
@@ -328,7 +352,7 @@ pub async fn run(
                             channel::FILE => channels.file = Some(dc.clone()),
                             _ => {}
                         }
-                        pump_channel(label, dc, events_tx.clone());
+                        pump_channel(label, dc, events_tx.clone(), room.clone());
                     }
                     Event::Opened(label) => {
                         if label == channel::CONTROL && matches!(auth, AuthState::Idle) {
@@ -344,7 +368,8 @@ pub async fn run(
                             return Ok("the host ended the session".to_string());
                         }
                     }
-                    Event::Message(label, envelope) => {
+                    // `_held` is the message's place in the queue, given back when this arm is done.
+                    Event::Message(label, envelope, _held) => {
                         let Some(body) = envelope.body else { continue };
                         if label == channel::FILE && matches!(auth, AuthState::Authenticated) {
                             match body {
