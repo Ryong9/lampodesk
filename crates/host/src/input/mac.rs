@@ -223,6 +223,10 @@ fn virtual_key(usb: u32) -> Option<u16> {
         0x47 => Some(VK_F14), // Scroll Lock
         0x48 => Some(VK_F15), // Pause
         0x75 => Some(VK_HELP),
+        // Hanja. A Mac converts with Option+Return, which this key cannot stand for.
+        USB_LANG2 => None,
+        // Decided by the injector: see `language_key`.
+        USB_LANG1 => None,
         _ => match KeyMap::from_usb_code(page, usage).ok()?.mac {
             0xffff => None,
             code => Some(code),
@@ -263,7 +267,7 @@ pub struct MacInjector {
     held_keys: HashSet<u32>,
     held_buttons: HashSet<i32>,
     caps_lock: bool,
-    /// The key the Hangul/English key was last sent as, and is released as.
+    /// The key the Hangul/English key was last sent as.
     language_key: u16,
     position: Option<CGPoint>,
     click: Option<Click>,
@@ -336,22 +340,27 @@ impl MacInjector {
         });
     }
 
-    /// The virtual key a USB key is sent as now. The Hangul/English key has no place on a Mac's
-    /// keyboard: it is sent as the two keys of a Japanese keyboard that choose the other and the
-    /// Latin input source, in turn.
-    fn resolve(&mut self, usb: u32, down: bool, repeat: bool) -> Option<u16> {
-        let (page, usage) = split_usb(usb);
-        if page == USB_PAGE_KEYBOARD && usage == USB_LANG1 {
-            if down && !repeat {
-                self.language_key = if self.language_key == VK_JIS_KANA { VK_JIS_EISU } else { VK_JIS_KANA };
-            }
-            return Some(self.language_key);
-        }
-        if page == USB_PAGE_KEYBOARD && usage == USB_LANG2 {
-            // Hanja. A Mac converts with Option+Return, which this key cannot stand for.
-            return None;
-        }
-        virtual_key(usb)
+    /// The Hangul/English key. It has no place on a Mac's keyboard: it is sent as the two keys of
+    /// a Japanese keyboard that choose the other and the Latin input source, in turn.
+    ///
+    /// Each press is sent whole, pressed and released, and nothing is remembered as held. On
+    /// Windows this key is reported going down and never coming up, so a viewer there sends no
+    /// release, and waiting for one would make every press after the first look like the key
+    /// repeating.
+    fn language_key(&mut self) {
+        self.language_key = next_language_key(self.language_key);
+        let (key, flags) = (self.language_key, self.flags());
+        self.post_key(key, true, flags, false, false);
+        self.post_key(key, false, flags, false, false);
+    }
+}
+
+/// The key the Hangul/English key is sent as after having been sent as `last`.
+fn next_language_key(last: u16) -> u16 {
+    if last == VK_JIS_KANA {
+        VK_JIS_EISU
+    } else {
+        VK_JIS_KANA
     }
 }
 
@@ -406,8 +415,15 @@ impl Injector for MacInjector {
     }
 
     fn key(&mut self, usb: u32, down: bool) {
+        let (page, usage) = split_usb(usb);
+        if page == USB_PAGE_KEYBOARD && usage == USB_LANG1 {
+            if down {
+                self.language_key();
+            }
+            return;
+        }
         let repeat = down && self.held_keys.contains(&usb);
-        let Some(virtual_key) = self.resolve(usb, down, repeat) else {
+        let Some(virtual_key) = virtual_key(usb) else {
             log::debug!("no key on a Mac for USB key {usb:#08x}");
             return;
         };
@@ -416,7 +432,6 @@ impl Injector for MacInjector {
         } else if !self.held_keys.remove(&usb) {
             return;
         }
-        let usage = split_usb(usb).1;
         if usage == USB_CAPS_LOCK {
             // Each press turns it over; the release changes nothing.
             if down && !repeat {
@@ -502,10 +517,20 @@ mod tests {
         assert_eq!(virtual_key(KEY | 0x48), Some(VK_F15)); // Pause
         assert_eq!(virtual_key(KEY | 0x75), Some(VK_HELP));
         assert_eq!(virtual_key(KEY | 0x66), None); // Power
+        assert_eq!(virtual_key(KEY | 0x91), None); // Hanja
         assert_eq!(virtual_key(KEY | 0xffff), None);
         // Media keys are on another page, and are not keyboard events on a Mac.
         assert_eq!(virtual_key(0x0c_00cd), None);
         assert_eq!(virtual_key(0x0c_0004), None, "a usage of another page is not the letter with the same number");
+    }
+
+    #[test]
+    fn the_hangul_key_is_two_keys_in_turn() {
+        // The first press chooses the other input source, the next the Latin one.
+        let first = next_language_key(VK_JIS_EISU);
+        assert_eq!(first, VK_JIS_KANA);
+        assert_eq!(next_language_key(first), VK_JIS_EISU);
+        assert_eq!(next_language_key(VK_JIS_EISU), VK_JIS_KANA);
     }
 
     #[test]
