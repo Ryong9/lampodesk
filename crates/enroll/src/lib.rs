@@ -71,6 +71,42 @@ impl std::fmt::Debug for ConnectionCode {
     }
 }
 
+/// Every relay line starts with this.
+const RELAY_PREFIX: &str = "LR1.";
+
+impl Relay {
+    /// One line that says where a relay is and by which account it is used, for a relay
+    /// server's administrator to hand to the signaling server's.
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).expect("a relay is plain data");
+        format!("{RELAY_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
+    }
+
+    pub fn decode(text: &str) -> Result<Self> {
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if text.len() > MAX_CODE_CHARS {
+            bail!("this is too long to be a relay line");
+        }
+        let Some(body) = text.strip_prefix(RELAY_PREFIX) else {
+            bail!("this is not a relay line: it does not start with {RELAY_PREFIX}");
+        };
+        let json = URL_SAFE_NO_PAD.decode(body).ok().context("this relay line is damaged")?;
+        let relay: Self = serde_json::from_slice(&json).ok().context("this relay line is damaged")?;
+        if !relay.usable() {
+            bail!("this relay line names a relay server that cannot be used");
+        }
+        Ok(relay)
+    }
+
+    fn usable(&self) -> bool {
+        !self.urls.is_empty()
+            && self.urls.len() <= 8
+            && self.urls.iter().all(|u| (u.starts_with("turn:") || u.starts_with("turns:")) && plain(u, 256))
+            && plain(&self.username, 256)
+            && plain(&self.credential, 256)
+    }
+}
+
 /// What an administrator hands to the user of one app.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionCode {
@@ -116,13 +152,8 @@ impl ConnectionCode {
         if !valid_secret(&self.key) {
             bail!("this connection code does not carry a key");
         }
-        if let Some(relay) = &self.relay {
-            let urls_ok = !relay.urls.is_empty()
-                && relay.urls.len() <= 8
-                && relay.urls.iter().all(|u| (u.starts_with("turn:") || u.starts_with("turns:")) && plain(u, 256));
-            if !urls_ok || !plain(&relay.username, 256) || !plain(&relay.credential, 256) {
-                bail!("this connection code names a relay server that cannot be used");
-            }
+        if self.relay.as_ref().is_some_and(|relay| !relay.usable()) {
+            bail!("this connection code names a relay server that cannot be used");
         }
         Ok(())
     }
@@ -252,6 +283,20 @@ mod tests {
             c.relay = Some(Relay { urls: vec!["http://relay".into()], username: "u".into(), credential: "c".into() })
         })
         .is_err());
+    }
+
+    #[test]
+    fn a_relay_line_comes_back_as_it_went_in() {
+        let relay = Relay { urls: vec!["turn:203.0.113.9:3478?transport=udp".into()], username: "lampodesk".into(), credential: new_secret() };
+        let line = relay.encode();
+        assert!(line.starts_with("LR1."));
+        assert_eq!(Relay::decode(&format!(" {line}\n")).unwrap(), relay);
+        assert!(!format!("{relay:?}").contains(&relay.credential));
+        // A connection code is not a relay line, and the other way round.
+        assert!(Relay::decode(&code().encode()).is_err());
+        assert!(ConnectionCode::decode(&line).is_err());
+        let unusable = Relay { urls: vec!["http://relay".into()], ..relay };
+        assert!(Relay::decode(&unusable.encode()).is_err());
     }
 
     #[test]

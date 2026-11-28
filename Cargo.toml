@@ -13,6 +13,7 @@ members = [
     "crates/guard",
     "crates/icon",
     "crates/enroll",
+    "crates/relay",
 ]
 
 [workspace.package]
