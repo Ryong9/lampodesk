@@ -41,6 +41,30 @@ impl WinInjector {
     pub fn new() -> Self {
         Self { held_keys: HashSet::new(), held_buttons: HashSet::new(), wheel_remainder: (0.0, 0.0) }
     }
+
+    fn take_releases(&mut self) -> Vec<INPUT> {
+        let mut inputs = Vec::with_capacity(self.held_keys.len() + self.held_buttons.len());
+        let mut modifiers = Vec::new();
+        for usb in self.held_keys.drain() {
+            if let Some((scan, extended)) = scancode(usb) {
+                let up = key_input(scan, extended, false);
+                if matches!(usb, 0x07_00e0..=0x07_00e7) {
+                    modifiers.push(up);
+                } else {
+                    inputs.push(up);
+                }
+            }
+        }
+        for button in self.held_buttons.drain() {
+            if let Ok(button) = proto::Button::try_from(button) {
+                let (flags, data) = button_flags(button, false);
+                inputs.push(mouse_input(flags, 0, 0, data));
+            }
+        }
+        // A drag ending at button-up must still see the modifiers that were held.
+        inputs.extend(modifiers);
+        inputs
+    }
 }
 
 fn send(inputs: &[INPUT]) {
@@ -182,19 +206,7 @@ impl Injector for WinInjector {
     }
 
     fn release_all(&mut self) {
-        let mut inputs = Vec::new();
-        for usb in std::mem::take(&mut self.held_keys) {
-            if let Some((scan, extended)) = scancode(usb) {
-                inputs.push(key_input(scan, extended, false));
-            }
-        }
-        for button in std::mem::take(&mut self.held_buttons) {
-            if let Ok(button) = proto::Button::try_from(button) {
-                let (flags, data) = button_flags(button, false);
-                inputs.push(mouse_input(flags, 0, 0, data));
-            }
-        }
-        send(&inputs);
+        send(&self.take_releases());
     }
 }
 
@@ -207,6 +219,33 @@ impl Drop for WinInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releases_keys_then_buttons_then_left_and_right_modifiers() {
+        let mut injector = WinInjector::new();
+        injector.held_keys.insert(0x07_0004); // A
+        injector.held_keys.extend(0x07_00e0..=0x07_00e7);
+        injector.held_buttons.insert(proto::Button::Left as i32);
+        let batch = injector.take_releases();
+        assert_eq!(batch.len(), 10);
+        assert_eq!(batch[0].r#type, INPUT_KEYBOARD);
+        assert_eq!(batch[1].r#type, INPUT_MOUSE);
+        // SAFETY: the INPUT tags above identify the active union fields.
+        assert_eq!(unsafe { batch[0].Anonymous.ki.wScan }, 0x1e);
+        assert_eq!(unsafe { batch[0].Anonymous.ki.dwFlags }, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
+        assert_eq!(unsafe { batch[1].Anonymous.mi.dwFlags }, MOUSEEVENTF_LEFTUP);
+        let mut modifiers = HashSet::new();
+        for input in &batch[2..] {
+            assert_eq!(input.r#type, INPUT_KEYBOARD);
+            // SAFETY: this INPUT is a keyboard event.
+            let ki = unsafe { input.Anonymous.ki };
+            assert!(ki.dwFlags.contains(KEYEVENTF_KEYUP));
+            modifiers.insert((ki.wScan, ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY)));
+        }
+        let expected: HashSet<_> = (0x07_00e0..=0x07_00e7).map(|usb| scancode(usb).unwrap()).collect();
+        assert_eq!(modifiers, expected);
+        assert!(injector.take_releases().is_empty());
+    }
 
     #[test]
     fn scancodes_for_common_keys() {
