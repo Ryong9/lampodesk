@@ -7,6 +7,7 @@ NAT 뒤의 PC를 원격으로 보고 조작하는 원격 데스크톱. Rust, Web
 | `crates/host` | `lampodesk-host` | 화면 캡처 → 하드웨어 인코딩 → 송출, 입력 주입 |
 | `crates/viewer` | `lampodesk-viewer` | 수신 → 디코딩 → 표시, 입력·클립보드·파일 송신 |
 | `crates/signal` | `lampodesk-signal` | 호스트와 뷰어를 소개해 주는 시그널링 서버 |
+| `crates/relay` | `lampodesk-relay` | 직접 연결이 안 되는 두 PC 사이에서 영상과 입력을 전달하는 중계 서버 |
 | `crates/agent` | `lampodesk-agent` | 백그라운드에서 설정과 호스트를 관리하는 에이전트 |
 | `crates/app` | `lampodesk` | 에이전트를 조작하고 다른 PC로 접속하는 컨트롤러 창 |
 | `crates/control` | – | 에이전트와 컨트롤러 사이의 로컬 제어 통로 |
