@@ -159,7 +159,9 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
         let mut host = Host::start(config, HostOptions { display, ..Default::default() }, |_| {});
         tokio::select! {
             result = host.finished() => result,
-            _ = tokio::signal::ctrl_c() => {
+            // Returning drops the host, and with it every session: what a viewer was holding
+            // down on this machine is let go of.
+            _ = lampodesk_core::shutdown::requested() => {
                 log::info!("stopping");
                 Ok(())
             }
@@ -207,6 +209,7 @@ fn test_input(x: f32, y: f32, display: usize) -> Result<()> {
 }
 
 fn dump(out: PathBuf, seconds: f64, settings: VideoSettings, bitrate_kbps: u32) -> Result<()> {
+    lampodesk_host::permissions::require_screen_recording()?;
     let mut file = std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?;
     let control = VideoControl::new(Arc::new(AtomicU64::new(bitrate_kbps as u64 * 1000)));
     let stopper = control.clone();

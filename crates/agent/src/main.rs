@@ -108,7 +108,9 @@ async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
     let handler: Arc<dyn Handler> = agent;
     tokio::select! {
         result = lampodesk_control::serve(&endpoint, handler) => result,
-        _ = tokio::signal::ctrl_c() => {
+        // Returning drops the agent and the host inside it, which lets go of what a viewer was
+        // holding down on this machine.
+        _ = lampodesk_core::shutdown::requested() => {
             log::info!("stopping");
             Ok(())
         }

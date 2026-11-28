@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use std::fs::rename as move_without_link;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -107,6 +107,33 @@ fn move_into_place(part: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::Error::other("no free name for the file"))
+}
+
+/// Gives the file its name on a macOS volume without hard links (exFAT, FAT, a network share),
+/// refusing a name that is taken. A plain rename replaces whatever is under the new name, and
+/// the name was only free when it was looked at.
+#[cfg(target_os = "macos")]
+fn move_without_link(part: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (from, to) = (c_path(part)?, c_path(target)?);
+    // SAFETY: both strings are NUL-terminated and live across this synchronous call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // A volume that cannot rename this way. What is left is to look and then rename: the gap
+    // between the two is the one there was before, on these volumes only.
+    if matches!(error.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
+        if taken(target) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        return std::fs::rename(part, target);
+    }
+    Err(error)
 }
 
 /// Publish within the download directory on Windows volumes without hard links. MoveFileW
@@ -403,7 +430,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn publishing_without_a_hard_link_refuses_an_existing_name() {
         let dir = temp_dir("no-hard-link");

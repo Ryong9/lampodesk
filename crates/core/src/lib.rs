@@ -8,6 +8,7 @@ pub mod config;
 pub use lampodesk_proto::h264;
 pub mod logging;
 pub mod peer;
+pub mod shutdown;
 pub mod signal;
 pub mod transfer;
 
