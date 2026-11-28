@@ -5,6 +5,7 @@
 //! capture loop takes it when it is ready for it, and one it was too slow for is never encoded.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -134,18 +135,27 @@ define_class!(
                 return;
             }
             // SAFETY: as above.
-            let Some(picture) = (unsafe { PixelBuffer::from_sample_buffer(sample) }) else { return };
-            if !picture.is_nv12() {
+            let picture = unsafe { PixelBuffer::from_sample_buffer(sample) };
+            let Some(picture) = picture.filter(PixelBuffer::is_nv12) else {
+                // A viewer would see nothing and the log would say nothing.
+                if !UNUSABLE_FRAME_LOGGED.swap(true, Ordering::Relaxed) {
+                    log::warn!("screen capture delivers pictures in a layout the encoder does not take; they are left out");
+                }
                 return;
-            }
+            };
             let frame = Frame { picture, capture_us: lampodesk_core::clock::now_us() };
             let shared = &self.ivars().shared;
             let mut state = shared.lock();
-            if !state.closed {
-                // Replaces a picture nobody came for; that one goes back to the system.
-                state.frame = Some(frame);
+            // A picture nobody came for is replaced, and goes back to the system once the lock
+            // is let go of: releasing it is the system's work, not something to hold a lock over.
+            let unused = if state.closed {
+                Some(frame)
+            } else {
                 shared.changed.notify_all();
-            }
+                state.frame.replace(frame)
+            };
+            drop(state);
+            drop(unused);
         }
     }
 
@@ -178,12 +188,15 @@ fn describe(error: &NSError) -> String {
     format!("{} (code {})", error.localizedDescription(), error.code())
 }
 
-/// Lets an answer from the system's queue reach the thread that waits for it. Sound for the
-/// objects it is used with: they are descriptions the system hands out to be read (shareable
-/// content, a display), and each is used by one thread after it was handed over.
-struct Handed<T>(T);
+/// Lets the system's answer about what can be shared reach the thread that waits for it. Sound
+/// for this one object: it is a description the system hands out to be read, and it is used by
+/// one thread after it was handed over.
+struct Handed(Result<Retained<SCShareableContent>, String>);
 
-unsafe impl<T> Send for Handed<T> {}
+unsafe impl Send for Handed {}
+
+/// Whether the log has said that pictures arrive in a layout that cannot be used.
+static UNUSABLE_FRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// A running capture of one display. Dropping it stops it.
 pub struct Capture {
@@ -243,19 +256,23 @@ impl Capture {
             stream
         };
 
+        // Made before it is started: whichever way this function is left from here, dropping it
+        // asks the stream to stop. A start the system answers too late would otherwise leave a
+        // capture running that nothing ever stops.
+        let capture = Self { stream, _receiver: receiver, _queue: queue, shared };
         let (answer, answered) = mpsc::sync_channel::<Option<String>>(1);
         let completion = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: the system passes a valid error or null.
             let _ = answer.try_send(unsafe { error.as_ref() }.map(describe));
         });
         // SAFETY: the block is alive for the call, and the system copies it.
-        unsafe { stream.startCaptureWithCompletionHandler(Some(&completion)) };
+        unsafe { capture.stream.startCaptureWithCompletionHandler(Some(&completion)) };
         match answered.recv_timeout(ANSWER_TIMEOUT) {
             Ok(None) => {}
             Ok(Some(error)) => bail!("screen capture did not start: {error}"),
             Err(_) => bail!("screen capture did not start: the system did not answer"),
         }
-        Ok(Self { stream, _receiver: receiver, _queue: queue, shared })
+        Ok(capture)
     }
 
     /// Waits for the next picture, for the capture to end, or for `timeout` to pass.
@@ -266,11 +283,12 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        {
+        let unused = {
             let mut state = self.shared.lock();
             state.closed = true;
-            state.frame = None;
-        }
+            state.frame.take()
+        };
+        drop(unused);
         // Waited for, so that a capture started right after this one does not overlap it.
         let (answer, answered) = mpsc::sync_channel::<()>(1);
         let completion = RcBlock::new(move |_error: *mut NSError| {
@@ -287,7 +305,7 @@ impl Drop for Capture {
 /// Asks the system what can be shared and picks the display out of the answer. This is the call
 /// that fails when screen recording has not been allowed.
 fn shareable_display(display_id: u32) -> Result<Retained<SCDisplay>> {
-    let (answer, answered) = mpsc::sync_channel::<Handed<Result<Retained<SCShareableContent>, String>>>(1);
+    let (answer, answered) = mpsc::sync_channel::<Handed>(1);
     let completion = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         // SAFETY: the system passes valid objects or null.
         let result = match unsafe { Retained::retain(content) } {

@@ -4,7 +4,15 @@
 //! and mouse. Nothing here can grant either: it can only find out, and bring up the system's own
 //! question. Windows has no such permissions, so everything is allowed there.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::Result;
+
+/// The system is asked once in the life of a process. The checks around the requests run every
+/// time sharing is switched on, a setting is changed or a viewer connects, and someone who
+/// answered no (to watch-only, say) is not to be asked again each time.
+static SCREEN_RECORDING_ASKED: AtomicBool = AtomicBool::new(false);
+static ACCESSIBILITY_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// What to tell someone whose Mac has not allowed the screen to be recorded.
 pub const SCREEN_RECORDING_HELP: &str = "this Mac has not allowed its screen to be recorded by this program. Allow it in \
@@ -26,6 +34,9 @@ pub fn screen_recording() -> bool {
 /// System Settings. The system asks once; after that this does nothing. The answer does not
 /// reach a program that is already running, so the result is only what was true before.
 pub fn request_screen_recording() -> bool {
+    if SCREEN_RECORDING_ASKED.swap(true, Ordering::Relaxed) {
+        return screen_recording();
+    }
     #[cfg(target_os = "macos")]
     {
         unsafe { mac::CGRequestScreenCaptureAccess() }
@@ -65,6 +76,9 @@ pub fn accessibility() -> bool {
 /// list in System Settings. As with the screen, the answer does not reach a program that is
 /// already running.
 pub fn request_accessibility() -> bool {
+    if ACCESSIBILITY_ASKED.swap(true, Ordering::Relaxed) {
+        return accessibility();
+    }
     #[cfg(target_os = "macos")]
     {
         unsafe { mac::CGRequestPostEventAccess() }
