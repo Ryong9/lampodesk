@@ -21,6 +21,6 @@ serde_json.workspace = true
 tokio.workspace = true
 rpassword = "7"
 
-# The host only exists for Windows so far. Elsewhere the agent answers controllers without it.
-[target.'cfg(windows)'.dependencies]
+# The host exists for Windows and macOS. Elsewhere the agent answers controllers without it.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 lampodesk-host.workspace = true

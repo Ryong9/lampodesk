@@ -1,6 +1,6 @@
 [package]
 name = "lampodesk-vt"
-description = "H.264 decoding with Apple VideoToolbox (macOS only; empty elsewhere)"
+description = "H.264 decoding and encoding with Apple VideoToolbox (macOS only; empty elsewhere)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

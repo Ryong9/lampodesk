@@ -146,13 +146,22 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
              will be refused. Run the agent and its controller instead, or switch the setting off."
         );
     }
+    // Found out now, and not when the first viewer has already proved the password and waits.
+    lampodesk_host::permissions::require_screen_recording()?;
+    if config.host.allow_input {
+        if let Err(help) = lampodesk_host::permissions::check_accessibility() {
+            log::warn!("viewers will see the screen and not be able to use it: {help}");
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     runtime.block_on(async move {
         // Everything worth knowing is already in the log; the events are for the agent.
         let mut host = Host::start(config, HostOptions { display, ..Default::default() }, |_| {});
         tokio::select! {
             result = host.finished() => result,
-            _ = tokio::signal::ctrl_c() => {
+            // Returning drops the host, and with it every session: what a viewer was holding
+            // down on this machine is let go of.
+            _ = lampodesk_core::shutdown::requested() => {
                 log::info!("stopping");
                 Ok(())
             }
@@ -200,6 +209,7 @@ fn test_input(x: f32, y: f32, display: usize) -> Result<()> {
 }
 
 fn dump(out: PathBuf, seconds: f64, settings: VideoSettings, bitrate_kbps: u32) -> Result<()> {
+    lampodesk_host::permissions::require_screen_recording()?;
     let mut file = std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?;
     let control = VideoControl::new(Arc::new(AtomicU64::new(bitrate_kbps as u64 * 1000)));
     let stopper = control.clone();

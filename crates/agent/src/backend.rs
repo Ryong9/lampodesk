@@ -2,16 +2,16 @@
 //!
 //! The agent decides *whether* this machine is shared and tells controllers what is going on.
 //! The backend does the sharing: it registers with the signaling server, accepts viewers,
-//! captures and injects. Keeping them apart lets the agent be built and tested on a machine
-//! that cannot share (macOS today) and lets the Windows host be plugged in as a library.
+//! captures and injects. Keeping them apart lets the agent be built and tested on a system
+//! that has no host (Linux today) and lets the host be plugged in as a library where there is one.
 
 use anyhow::Result;
 use lampodesk_core::config::Config;
 use tokio::sync::mpsc;
 
 /// What a backend reports while sharing is on.
-// Only host backends construct these, and only the Windows build has one.
-#[cfg_attr(not(windows), allow(dead_code))]
+// Only host backends construct these, and not every build has one.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEvent {
     /// Registered with the signaling server; viewers can connect.
@@ -30,7 +30,7 @@ pub enum BackendEvent {
 }
 
 /// How a request for consent ended.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentEnd {
     Allowed,
@@ -58,8 +58,8 @@ pub trait HostBackend: Send + Sync + 'static {
 }
 
 /// The backend of a build that has no host implementation wired in.
-// On Windows only the tests use it.
-#[cfg_attr(windows, allow(dead_code))]
+// Where there is a host only the tests use it.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub struct Unsupported;
 
 impl HostBackend for Unsupported {
@@ -80,30 +80,43 @@ impl HostBackend for Unsupported {
     }
 }
 
-/// The Windows host, driven as a library.
-#[cfg(windows)]
-pub struct WindowsHost {
+/// The host of this machine, driven as a library inside the agent: the user-mode way of
+/// sharing, in the session of whoever started the agent. It is named for where it runs, not for
+/// a system: Windows and macOS have the same one, while a Windows service that shares from
+/// outside the user's session will be another backend beside it.
+#[cfg(any(windows, target_os = "macos"))]
+pub struct LocalHost {
     /// Failed authentication attempts, kept across restarts: applying a setting or changing the
     /// password restarts the host, and that must not clear a guesser's record.
     guard: std::sync::Arc<lampodesk_host::AuthGuard>,
     running: std::sync::Mutex<Option<lampodesk_host::Host>>,
 }
 
-#[cfg(windows)]
-impl WindowsHost {
+#[cfg(any(windows, target_os = "macos"))]
+impl LocalHost {
     pub fn new() -> Self {
         Self { guard: lampodesk_host::AuthGuard::new(), running: std::sync::Mutex::new(None) }
     }
 }
 
-#[cfg(windows)]
-impl HostBackend for WindowsHost {
+#[cfg(any(windows, target_os = "macos"))]
+impl HostBackend for LocalHost {
     fn supported(&self) -> bool {
         true
     }
 
     fn start(&self, config: &Config, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
         use lampodesk_host::{ConsentOutcome, Host, HostEvent, HostOptions};
+
+        // On macOS the person at the machine has to have allowed it. Without that there is
+        // nothing to share, and saying so now is better than registering and failing every viewer.
+        lampodesk_host::permissions::require_screen_recording()?;
+        // Being allowed to see and not to control is still worth sharing: viewers watch.
+        if config.host.allow_input {
+            if let Err(help) = lampodesk_host::permissions::check_accessibility() {
+                log::warn!("viewers will see the screen and not be able to use it: {help}");
+            }
+        }
 
         let mut running = self.running.lock().unwrap();
         // A start without a stop in between would leave two hosts registered under one ID.

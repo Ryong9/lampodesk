@@ -1,0 +1,649 @@
+//! H.264 encoding with VideoToolbox, for the host.
+//!
+//! Frames go in as pixel buffers that are already on the GPU (the screen capture hands them over
+//! that way) and come out as Annex B access units. One frame is encoded at a time and the call
+//! waits for it: a screen is encoded only when it changed, so there is never a second frame to
+//! get on with while the first is in the encoder.
+
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use anyhow::{anyhow, bail, Context, Result};
+
+use crate::ffi::*;
+use crate::{check, Owned};
+
+/// More than this in one access unit is not a picture of a screen. A 3840x2160 keyframe at the
+/// highest bitrate the host asks for is a few megabytes.
+const MAX_ACCESS_UNIT_BYTES: usize = 32 * 1024 * 1024;
+/// How long the data rate may be averaged over before the hard limit applies, and how far above
+/// the average that limit sits. A keyframe of a busy screen needs the room.
+const RATE_WINDOW_SECS: f64 = 1.0;
+const RATE_HEADROOM: f64 = 1.5;
+/// The hard limit is never below this. An encoder keeps to the limit by leaving pictures out,
+/// and under a limit smaller than a keyframe of the screen it would leave out every keyframe:
+/// the viewer would wait for a picture that cannot come.
+const RATE_LIMIT_FLOOR_BYTES: i64 = 512 * 1024;
+
+/// A pixel buffer (`CVPixelBuffer`) kept alive for as long as this value is.
+pub struct PixelBuffer(NonNull<c_void>);
+
+// A pixel buffer is reference counted with atomic counts, and nothing here writes to its pixels.
+unsafe impl Send for PixelBuffer {}
+unsafe impl Sync for PixelBuffer {}
+
+impl PixelBuffer {
+    /// The picture a sample buffer carries, if it carries one.
+    ///
+    /// # Safety
+    /// `sample` must be a valid `CMSampleBufferRef`.
+    pub unsafe fn from_sample_buffer(sample: *const c_void) -> Option<Self> {
+        let image = NonNull::new(CMSampleBufferGetImageBuffer(sample.cast_mut()))?;
+        CFRetain(image.as_ptr().cast_const());
+        Some(Self(image))
+    }
+
+    pub fn width(&self) -> u32 {
+        unsafe { CVPixelBufferGetWidth(self.0.as_ptr()) as u32 }
+    }
+
+    pub fn height(&self) -> u32 {
+        unsafe { CVPixelBufferGetHeight(self.0.as_ptr()) as u32 }
+    }
+
+    /// Whether this is the layout the encoder is given: two planes, 4:2:0, studio range.
+    pub fn is_nv12(&self) -> bool {
+        unsafe { CVPixelBufferGetPixelFormatType(self.0.as_ptr()) == K_CV_PIXEL_FORMAT_420V }
+    }
+}
+
+#[cfg(test)]
+impl PixelBuffer {
+    /// A picture made here instead of captured: `luma(x, y)` for brightness, no colour.
+    fn painted(width: usize, height: usize, luma: impl Fn(usize, usize) -> u8) -> Self {
+        unsafe {
+            // Backed by an IOSurface, as captured pictures are.
+            let surface = dictionary(&[], &[]).unwrap();
+            let attributes = dictionary(&[kCVPixelBufferIOSurfacePropertiesKey], &[surface.0.cast_const()]).unwrap();
+            let mut buffer: CVImageBufferRef = ptr::null_mut();
+            let status =
+                CVPixelBufferCreate(ptr::null(), width, height, K_CV_PIXEL_FORMAT_420V, attributes.0.cast_const(), &mut buffer);
+            assert_eq!(status, 0, "CVPixelBufferCreate");
+            let buffer = Self(NonNull::new(buffer).unwrap());
+            assert_eq!(CVPixelBufferLockBaseAddress(buffer.0.as_ptr(), 0), 0);
+            for (plane, rows) in [(0, height), (1, height / 2)] {
+                let base = CVPixelBufferGetBaseAddressOfPlane(buffer.0.as_ptr(), plane).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer.0.as_ptr(), plane);
+                for y in 0..rows {
+                    let row = std::slice::from_raw_parts_mut(base.add(y * stride), width);
+                    for (x, value) in row.iter_mut().enumerate() {
+                        *value = if plane == 0 { luma(x, y) } else { 128 };
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer.0.as_ptr(), 0);
+            buffer
+        }
+    }
+}
+
+impl Clone for PixelBuffer {
+    fn clone(&self) -> Self {
+        unsafe { CFRetain(self.0.as_ptr().cast_const()) };
+        Self(self.0)
+    }
+}
+
+impl Drop for PixelBuffer {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0.as_ptr().cast_const()) };
+    }
+}
+
+/// The whole number stored under `key` in what is attached to a sample buffer's first sample.
+/// ScreenCaptureKit says there what kind of frame it delivered.
+///
+/// # Safety
+/// `sample` must be a valid `CMSampleBufferRef` and `key` a valid `CFStringRef`.
+pub unsafe fn sample_number(sample: *const c_void, key: *const c_void) -> Option<i64> {
+    let value = sample_attachment(sample.cast_mut(), key)?;
+    if CFGetTypeID(value) != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut number = 0i64;
+    (CFNumberGetValue(value, K_CF_NUMBER_SINT64_TYPE, (&mut number as *mut i64).cast()) != 0).then_some(number)
+}
+
+unsafe fn sample_attachment(sample: CMSampleBufferRef, key: *const c_void) -> Option<*const c_void> {
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, 0);
+    if attachments.is_null() || CFArrayGetCount(attachments) < 1 {
+        return None;
+    }
+    let first = CFArrayGetValueAtIndex(attachments, 0);
+    if first.is_null() {
+        return None;
+    }
+    let value = CFDictionaryGetValue(first, key);
+    (!value.is_null()).then_some(value)
+}
+
+/// One encoded access unit in Annex B. A keyframe starts with its parameter sets.
+pub struct Encoded {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub timestamp_us: u64,
+}
+
+/// What the output callback writes into. It runs on a thread of VideoToolbox's.
+#[derive(Default)]
+struct Output {
+    frames: Vec<Encoded>,
+    error: Option<String>,
+}
+
+pub struct Encoder {
+    session: VTCompressionSessionRef,
+    /// Boxed so its address stays put: the session holds a pointer to it.
+    output: Box<Mutex<Output>>,
+    width: u32,
+    height: u32,
+    /// The bitrate the encoder last took. Zero until it has taken one.
+    bitrate: u32,
+    /// Said once in the log, not every time the caller tries again.
+    bitrate_refused: bool,
+    low_latency: bool,
+    started: Instant,
+    last_pts: i64,
+}
+
+// The session is used from one thread at a time (`&mut self`), and VideoToolbox sessions may be
+// called from any thread.
+unsafe impl Send for Encoder {}
+
+impl Encoder {
+    /// Opens the hardware encoder. Fails when the machine has none for this size: software
+    /// encoding of a screen at this rate would take the CPU the person at the Mac is using.
+    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+        if width == 0 || height == 0 || (width | height) & 1 != 0 {
+            bail!("the encoder needs even, non-zero dimensions (got {width}x{height})");
+        }
+        // Low-latency rate control puts out every frame as soon as it is encoded and keeps close
+        // to the bitrate it is told, which is what a live screen needs. Where the system or the
+        // encoder does not offer it, or does not get as far as being ready with it, the ordinary
+        // real-time mode does.
+        let mut failure = None;
+        for low_latency in [true, false] {
+            match Self::open(width, height, fps, bitrate, low_latency) {
+                Ok(encoder) => return Ok(encoder),
+                Err(e) => {
+                    log::debug!("no encoder with low_latency={low_latency}: {e:#}");
+                    failure = Some(e);
+                }
+            }
+        }
+        Err(failure.expect("two modes were tried")).with_context(|| format!("no hardware H.264 encoder for {width}x{height}"))
+    }
+
+    fn open(width: u32, height: u32, fps: u32, bitrate: u32, low_latency: bool) -> Result<Self> {
+        let output: Box<Mutex<Output>> = Box::default();
+        let refcon = (&*output as *const Mutex<Output>).cast_mut().cast::<c_void>();
+        let mut session: VTCompressionSessionRef = ptr::null_mut();
+        let status = unsafe {
+            let mut keys = vec![kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder];
+            if low_latency {
+                keys.push(kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+            }
+            let values = vec![kCFBooleanTrue; keys.len()];
+            let specification = dictionary(&keys, &values)?;
+            VTCompressionSessionCreate(
+                ptr::null(),
+                width as i32,
+                height as i32,
+                K_CM_VIDEO_CODEC_TYPE_H264,
+                specification.0.cast_const(),
+                ptr::null(),
+                ptr::null(),
+                Some(output_callback),
+                refcon,
+                &mut session,
+            )
+        };
+        if status != 0 || session.is_null() {
+            bail!("VTCompressionSessionCreate failed (OSStatus {status})");
+        }
+
+        // From here the session is the encoder's, and is let go of with it on every way out.
+        let mut encoder = Self {
+            session,
+            output,
+            width,
+            height,
+            bitrate: 0,
+            bitrate_refused: false,
+            low_latency,
+            started: Instant::now(),
+            last_pts: -1,
+        };
+        unsafe {
+            encoder.set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, "real-time");
+            encoder.set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel, "profile");
+            // No B-frames: they would hold a frame back until a later one arrives.
+            if !encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "frame reordering") {
+                log::warn!("the encoder may reorder frames, which delays every one of them");
+            }
+            // Keyframes only when asked for. A periodic one is a burst of data that shows as a
+            // hitch, and a viewer that lost data asks for one itself.
+            encoder.set_number(kVTCompressionPropertyKey_MaxKeyFrameInterval, i32::MAX, "keyframe interval");
+            encoder.set_number(kVTCompressionPropertyKey_ExpectedFrameRate, fps.max(1) as i32, "frame rate");
+        }
+        encoder.set_bitrate(bitrate);
+        check(unsafe { VTCompressionSessionPrepareToEncodeFrames(session) }, "VTCompressionSessionPrepareToEncodeFrames")?;
+        Ok(encoder)
+    }
+
+    pub fn name(&self) -> &'static str {
+        if self.low_latency {
+            "VideoToolbox H.264 (hardware, low latency)"
+        } else {
+            "VideoToolbox H.264 (hardware)"
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate
+    }
+
+    /// Asks for a new bitrate. `bitrate()` changes only when the encoder took it, so a caller
+    /// that compares the two tries again.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        let bitrate = bitrate.clamp(50_000, i32::MAX as u32);
+        unsafe {
+            if self.set_number(kVTCompressionPropertyKey_AverageBitRate, bitrate as i32, "average bitrate") {
+                self.bitrate = bitrate;
+                self.bitrate_refused = false;
+            } else if !self.bitrate_refused {
+                self.bitrate_refused = true;
+                log::warn!(
+                    "the encoder did not take a bitrate of {} kbit/s and keeps to {} kbit/s",
+                    bitrate / 1000,
+                    self.bitrate / 1000
+                );
+            }
+            // The average alone is a wish; this is the limit. Low-latency rate control does not
+            // take one and keeps to the average by itself.
+            if !self.low_latency {
+                let bytes = ((bitrate as f64 / 8.0 * RATE_WINDOW_SECS * RATE_HEADROOM) as i64).max(RATE_LIMIT_FLOOR_BYTES);
+                let limits = [number_i64(bytes), number_f64(RATE_WINDOW_SECS)];
+                if let [Some(bytes), Some(seconds)] = &limits {
+                    let values = [bytes.0.cast_const(), seconds.0.cast_const()];
+                    let array = Owned(CFArrayCreate(ptr::null(), values.as_ptr(), 2, &kCFTypeArrayCallBacks).cast_mut());
+                    if !array.0.is_null() {
+                        self.set(kVTCompressionPropertyKey_DataRateLimits, array.0.cast_const(), "data rate limit");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encodes one picture and waits for the result. `timestamp_us` comes back with it.
+    ///
+    /// `None` means the encoder left the picture out to keep to its data rate. A keyframe that was
+    /// asked for has then not been made, and the caller asks again with the next picture.
+    pub fn encode(&mut self, picture: &PixelBuffer, timestamp_us: u64, keyframe: bool) -> Result<Option<Encoded>> {
+        if picture.width() != self.width || picture.height() != self.height {
+            bail!(
+                "a {}x{} picture was given to an encoder opened for {}x{}",
+                picture.width(),
+                picture.height(),
+                self.width,
+                self.height
+            );
+        }
+        // The rate controller reads the time between pictures off these, so they are real time.
+        // They must also only ever go up.
+        let pts = (self.started.elapsed().as_micros() as i64).max(self.last_pts.saturating_add(1));
+        self.last_pts = pts;
+
+        // Nothing of an earlier call that failed half way is taken for this one's result.
+        {
+            let mut output = self.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            output.frames.clear();
+            output.error = None;
+        }
+
+        unsafe {
+            let properties = if keyframe {
+                Some(dictionary(&[kVTEncodeFrameOptionKey_ForceKeyFrame], &[kCFBooleanTrue])?)
+            } else {
+                None
+            };
+            let status = VTCompressionSessionEncodeFrame(
+                self.session,
+                picture.0.as_ptr(),
+                CMTime::micros(pts),
+                CMTime::INVALID,
+                properties.as_ref().map_or(ptr::null(), |p| p.0.cast_const()),
+                timestamp_us as usize as *mut c_void,
+                ptr::null_mut(),
+            );
+            check(status, "VTCompressionSessionEncodeFrame")?;
+            // An invalid time means "everything": the callback has run when this returns.
+            check(
+                VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID),
+                "VTCompressionSessionCompleteFrames",
+            )?;
+        }
+
+        let mut output = self.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error) = output.error.take() {
+            output.frames.clear();
+            bail!(error);
+        }
+        // One went in, so at most one came out.
+        let encoded = output.frames.pop();
+        output.frames.clear();
+        Ok(encoded)
+    }
+
+    /// Sets a property the encoder may not have. That is not worth failing over: the encoder then
+    /// works with its own choice, and the log says which.
+    /// Returns whether the encoder took it.
+    unsafe fn set(&self, key: CFStringRef, value: CFTypeRef, what: &str) -> bool {
+        let status = VTSessionSetProperty(self.session, key, value);
+        if status != 0 {
+            log::debug!("the encoder did not take the {what} setting (OSStatus {status})");
+        }
+        status == 0
+    }
+
+    unsafe fn set_number(&self, key: CFStringRef, value: i32, what: &str) -> bool {
+        let number = Owned(CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT32_TYPE, (&value as *const i32).cast()).cast_mut());
+        !number.0.is_null() && self.set(key, number.0.cast_const(), what)
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // Nothing may write to `output` once it is gone, and it goes right after this. Asking
+        // for every frame to be completed returns when the callbacks for them have; a call that
+        // failed half way may have left one on its way. The session is then closed for good.
+        unsafe {
+            VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID);
+            VTCompressionSessionInvalidate(self.session);
+            CFRelease(self.session.cast_const());
+        }
+    }
+}
+
+unsafe fn dictionary(keys: &[CFStringRef], values: &[CFTypeRef]) -> Result<Owned> {
+    debug_assert_eq!(keys.len(), values.len());
+    let dictionary = Owned(
+        CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            keys.len() as isize,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )
+        .cast_mut(),
+    );
+    if dictionary.0.is_null() {
+        bail!("CFDictionaryCreate failed");
+    }
+    Ok(dictionary)
+}
+
+unsafe fn number_i64(value: i64) -> Option<Owned> {
+    let number = CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT64_TYPE, (&value as *const i64).cast());
+    (!number.is_null()).then(|| Owned(number.cast_mut()))
+}
+
+unsafe fn number_f64(value: f64) -> Option<Owned> {
+    let number = CFNumberCreate(ptr::null(), K_CF_NUMBER_FLOAT64_TYPE, (&value as *const f64).cast());
+    (!number.is_null()).then(|| Owned(number.cast_mut()))
+}
+
+extern "C" fn output_callback(
+    refcon: *mut c_void,
+    source_frame_refcon: *mut c_void,
+    status: OSStatus,
+    info_flags: u32,
+    sample: CMSampleBufferRef,
+) {
+    // SAFETY: `refcon` is the encoder's boxed output, which outlives the session.
+    let output = unsafe { &*refcon.cast::<Mutex<Output>>() };
+    // Nothing that can panic runs with the lock held, and a panic must not cross into C.
+    let result = std::panic::catch_unwind(|| {
+        if status != 0 {
+            return Err(anyhow!("VideoToolbox could not encode the frame (OSStatus {status})"));
+        }
+        if sample.is_null() || info_flags & K_VT_ENCODE_INFO_FRAME_DROPPED != 0 {
+            return Ok(None);
+        }
+        unsafe { read_sample(sample, source_frame_refcon as usize as u64) }.map(Some)
+    });
+    let mut output = output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match result {
+        Ok(Ok(Some(encoded))) => output.frames.push(encoded),
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => output.error = Some(format!("{e:#}")),
+        Err(_) => output.error = Some("reading the encoder's output failed".into()),
+    }
+}
+
+/// Copies an encoded sample out of CoreMedia and into Annex B.
+unsafe fn read_sample(sample: CMSampleBufferRef, timestamp_us: u64) -> Result<Encoded> {
+    // A sample is a keyframe unless it says it is not.
+    let keyframe = match sample_attachment(sample, kCMSampleAttachmentKey_NotSync) {
+        Some(not_sync) => not_sync == kCFBooleanFalse,
+        None => true,
+    };
+
+    let format = CMSampleBufferGetFormatDescription(sample);
+    if format.is_null() {
+        bail!("the encoder's output has no format description");
+    }
+    let mut count = 0usize;
+    let mut length_size = 0i32;
+    check(
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut count,
+            &mut length_size,
+        ),
+        "CMVideoFormatDescriptionGetH264ParameterSetAtIndex",
+    )?;
+    let mut parameter_sets: Vec<&[u8]> = Vec::new();
+    if keyframe {
+        // Two in practice, one SPS and one PPS; the bound is against a count that makes no sense.
+        for index in 0..count.min(64) {
+            let (mut data, mut size) = (ptr::null::<u8>(), 0usize);
+            check(
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format,
+                    index,
+                    &mut data,
+                    &mut size,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                "CMVideoFormatDescriptionGetH264ParameterSetAtIndex",
+            )?;
+            if data.is_null() || size == 0 {
+                bail!("the encoder's parameter set {index} is empty");
+            }
+            // SAFETY: the format description owns these bytes and outlives this function.
+            parameter_sets.push(std::slice::from_raw_parts(data, size));
+        }
+    }
+
+    let block = CMSampleBufferGetDataBuffer(sample);
+    if block.is_null() {
+        bail!("the encoder's output has no data");
+    }
+    let length = CMBlockBufferGetDataLength(block);
+    if length == 0 || length > MAX_ACCESS_UNIT_BYTES {
+        bail!("the encoder's output is {length} bytes");
+    }
+    let mut avcc = vec![0u8; length];
+    check(CMBlockBufferCopyDataBytes(block, 0, length, avcc.as_mut_ptr().cast()), "CMBlockBufferCopyDataBytes")?;
+
+    let data = avcc_to_annex_b(&avcc, length_size as usize, &parameter_sets)?;
+    Ok(Encoded { data, keyframe, timestamp_us })
+}
+
+/// Turns length-prefixed NAL units (AVCC, what VideoToolbox puts out) into start-code-prefixed
+/// ones (Annex B, what the rest of lampodesk uses), with `parameter_sets` in front.
+pub fn avcc_to_annex_b(avcc: &[u8], length_size: usize, parameter_sets: &[&[u8]]) -> Result<Vec<u8>> {
+    const START_CODE: [u8; 4] = [0, 0, 0, 1];
+    if !(1..=4).contains(&length_size) {
+        bail!("NAL units cannot have a {length_size}-byte length");
+    }
+    let extra: usize = parameter_sets.iter().map(|set| set.len() + START_CODE.len()).sum();
+    // With a four-byte length each prefix is replaced by a start code of the same size.
+    let mut out = Vec::with_capacity(avcc.len() + extra + 16);
+    for set in parameter_sets {
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(set);
+    }
+    let mut rest = avcc;
+    while !rest.is_empty() {
+        if rest.len() < length_size {
+            bail!("the encoder's output ends inside a NAL unit's length");
+        }
+        let (prefix, after) = rest.split_at(length_size);
+        let length = prefix.iter().fold(0usize, |length, byte| (length << 8) | *byte as usize);
+        if length > after.len() {
+            bail!("a NAL unit of {length} bytes does not fit in the {} bytes that are left", after.len());
+        }
+        let (nal, after) = after.split_at(length);
+        // An empty unit says nothing, and a start code with nothing behind it would only confuse
+        // whoever splits the stream again.
+        if !nal.is_empty() {
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(nal);
+        }
+        rest = after;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use lampodesk_proto::h264::{is_keyframe, nal_units, NAL_IDR, NAL_PPS, NAL_SLICE, NAL_SPS};
+
+    use super::*;
+
+    fn avcc(units: &[&[u8]], length_size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in units {
+            out.extend_from_slice(&(unit.len() as u32).to_be_bytes()[4 - length_size..]);
+            out.extend_from_slice(unit);
+        }
+        out
+    }
+
+    /// The real encoder, and the real decoder to judge what it made. Needs no permission: the
+    /// pictures are painted here.
+    #[test]
+    fn what_the_encoder_makes_the_decoder_shows() {
+        const WIDTH: usize = 1280;
+        const HEIGHT: usize = 720;
+        // Studio range, smooth, and different in every frame.
+        let luma = |frame: usize| move |x: usize, y: usize| (16 + (x / 8 + y / 4 + frame * 40) % 200) as u8;
+
+        let mut encoder = Encoder::new(WIDTH as u32, HEIGHT as u32, 60, 8_000_000).unwrap();
+        assert!(encoder.name().contains("hardware"));
+        let mut decoder = crate::Decoder::new();
+        // (asked for a keyframe, is expected to be one)
+        for (frame, keyframe) in [true, false, false, true, false].into_iter().enumerate() {
+            if frame == 2 {
+                encoder.set_bitrate(2_000_000);
+                assert_eq!(encoder.bitrate(), 2_000_000);
+            }
+            let picture = PixelBuffer::painted(WIDTH, HEIGHT, luma(frame));
+            assert!(picture.is_nv12());
+            let stamp = 1_000 + frame as u64;
+            let encoded = encoder.encode(&picture, stamp, keyframe).unwrap().expect("no frame is left out at this rate");
+            assert_eq!(encoded.timestamp_us, stamp);
+            assert_eq!(encoded.keyframe, keyframe, "frame {frame}");
+            assert_eq!(is_keyframe(&encoded.data), keyframe, "frame {frame}");
+            assert_eq!(lampodesk_proto::h264::has_sps(&encoded.data), keyframe, "frame {frame}");
+
+            let shown = decoder.decode(&encoded.data, stamp).unwrap();
+            assert_eq!(shown.len(), 1, "frame {frame}: every frame can be shown as soon as it arrives");
+            let shown = &shown[0];
+            assert_eq!((shown.width as usize, shown.height as usize), (WIDTH, HEIGHT));
+            let wanted = luma(frame);
+            let error: u64 = (0..HEIGHT)
+                .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+                .map(|(x, y)| (shown.y[y * WIDTH + x] as i64 - wanted(x, y) as i64).unsigned_abs())
+                .sum();
+            let mean = error as f64 / (WIDTH * HEIGHT) as f64;
+            assert!(mean < 4.0, "frame {frame}: the picture is off by {mean:.1} levels on average");
+        }
+
+        // A picture of another size is refused, not stretched.
+        let other = PixelBuffer::painted(640, 480, |_, _| 100);
+        assert!(encoder.encode(&other, 0, false).is_err());
+        assert!(Encoder::new(1281, 720, 60, 1_000_000).is_err());
+    }
+
+    #[test]
+    fn a_keyframe_starts_with_its_parameter_sets() {
+        let (sps, pps, idr) = ([0x67u8, 1, 2, 3], [0x68u8, 4], [0x65u8, 9, 9, 9, 9]);
+        let out = avcc_to_annex_b(&avcc(&[&idr], 4), 4, &[&sps, &pps]).unwrap();
+        let kinds: Vec<u8> = nal_units(&out).map(|nal| nal.kind()).collect();
+        assert_eq!(kinds, [NAL_SPS, NAL_PPS, NAL_IDR]);
+        let units: Vec<&[u8]> = nal_units(&out).map(|nal| nal.data).collect();
+        assert_eq!(units, [&sps[..], &pps[..], &idr[..]]);
+        assert!(is_keyframe(&out));
+    }
+
+    #[test]
+    fn every_unit_of_a_frame_is_kept_in_order() {
+        let (sei, first, second) = ([0x06u8, 5, 5], [0x41u8, 1], [0x41u8, 2, 2]);
+        for length_size in 1..=4 {
+            let out = avcc_to_annex_b(&avcc(&[&sei, &first, &second], length_size), length_size, &[]).unwrap();
+            let units: Vec<&[u8]> = nal_units(&out).map(|nal| nal.data).collect();
+            assert_eq!(units, [&sei[..], &first[..], &second[..]], "length size {length_size}");
+            assert_eq!(nal_units(&out).last().unwrap().kind(), NAL_SLICE);
+            assert!(!is_keyframe(&out));
+        }
+    }
+
+    #[test]
+    fn empty_units_leave_no_start_code_behind() {
+        let slice = [0x41u8, 7];
+        let out = avcc_to_annex_b(&avcc(&[&[], &slice, &[]], 4), 4, &[]).unwrap();
+        assert_eq!(out, [0, 0, 0, 1, 0x41, 7]);
+        assert!(avcc_to_annex_b(&[], 4, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn output_that_is_cut_short_is_refused() {
+        // A length that promises more than there is.
+        assert!(avcc_to_annex_b(&[0, 0, 0, 5, 0x41, 1], 4, &[]).is_err());
+        // The length itself is cut.
+        assert!(avcc_to_annex_b(&[0, 0, 0, 1, 0x41, 0, 0], 4, &[]).is_err());
+        // The largest length there is must not wrap around into something that fits.
+        assert!(avcc_to_annex_b(&[0xff, 0xff, 0xff, 0xff, 0x41], 4, &[]).is_err());
+        // Lengths of no bytes, or of more than four, do not exist.
+        assert!(avcc_to_annex_b(&[0x41], 0, &[]).is_err());
+        assert!(avcc_to_annex_b(&[0, 0, 0, 0, 1, 0x41], 5, &[]).is_err());
+    }
+}

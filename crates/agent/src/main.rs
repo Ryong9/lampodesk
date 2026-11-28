@@ -85,14 +85,14 @@ fn main() -> Result<()> {
     }
 }
 
-/// What shares the screen in this build: the Windows host, or nothing.
+/// What shares the screen in this build: the host of this system, or nothing where there is none.
 fn host_backend() -> Box<dyn backend::HostBackend> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         lampodesk_host::init_process();
-        Box::new(backend::WindowsHost::new())
+        Box::new(backend::LocalHost::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Box::new(backend::Unsupported)
     }
@@ -108,7 +108,9 @@ async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
     let handler: Arc<dyn Handler> = agent;
     tokio::select! {
         result = lampodesk_control::serve(&endpoint, handler) => result,
-        _ = tokio::signal::ctrl_c() => {
+        // Returning drops the agent and the host inside it, which lets go of what a viewer was
+        // holding down on this machine.
+        _ = lampodesk_core::shutdown::requested() => {
             log::info!("stopping");
             Ok(())
         }

@@ -1,0 +1,399 @@
+//! Screen capture with ScreenCaptureKit.
+//!
+//! The system delivers a picture whenever the screen changed, already converted on the GPU to the
+//! size and pixel layout asked for, on a queue of its own. Only the newest one is kept here: the
+//! capture loop takes it when it is ready for it, and one it was too slow for is never encoded.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use lampodesk_vt::PixelBuffer;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
+use objc2_core_foundation::CFString;
+use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamErrorCode, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+};
+
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`: what the encoder takes as it is, and the
+/// range the viewer's colour conversion assumes.
+const PIXEL_FORMAT_NV12_VIDEO_RANGE: u32 = 0x3432_3076;
+/// How many pictures the system may have out at once. This side holds up to three (the newest,
+/// the one being encoded, the last one encoded, kept for a keyframe of a screen that stands
+/// still), and capture stalls when none is left to draw the next one into.
+const QUEUE_DEPTH: isize = 6;
+/// How long the system may take to answer a request that normally takes a few milliseconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long stopping may take before the capture is abandoned as it is.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    static kCGDisplayStreamYCbCrMatrix_ITU_R_709_2: &'static CFString;
+    static kCGColorSpaceSRGB: &'static CFString;
+}
+
+/// One picture of the screen.
+pub struct Frame {
+    pub picture: PixelBuffer,
+    /// When it arrived here, microseconds since the Unix epoch.
+    pub capture_us: u64,
+}
+
+/// Why a capture ended without being asked to.
+pub struct Ended {
+    pub reason: String,
+    /// The person at the Mac ended it from the system's own controls. That is a decision, and
+    /// capture is not started again behind their back.
+    pub by_user: bool,
+}
+
+pub enum Wake {
+    Frame(Frame),
+    Ended(Ended),
+    /// Nothing happened within the time waited.
+    Quiet,
+}
+
+#[derive(Default)]
+struct State {
+    /// The newest picture nobody has taken yet.
+    frame: Option<Frame>,
+    ended: Option<Ended>,
+    /// Set when the capture is being taken down: what arrives after that is dropped.
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    /// These are locked on the system's queue too, where a panic may not happen, so a lock
+    /// somebody panicked under is used as it is. The state is plain data and never half-written.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait(&self, timeout: Duration) -> Wake {
+        let mut state = self.lock();
+        if state.frame.is_none() && state.ended.is_none() {
+            state = self.changed.wait_timeout(state, timeout).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        // An end is reported first: pictures from a capture that has ended are of no use.
+        if let Some(ended) = state.ended.take() {
+            state.frame = None;
+            return Wake::Ended(ended);
+        }
+        match state.frame.take() {
+            Some(frame) => Wake::Frame(frame),
+            None => Wake::Quiet,
+        }
+    }
+}
+
+struct Ivars {
+    shared: Arc<Shared>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and `Receiver` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "LampodeskStreamReceiver"]
+    #[ivars = Ivars]
+    struct Receiver;
+
+    unsafe impl NSObjectProtocol for Receiver {}
+
+    unsafe impl SCStreamOutput for Receiver {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            if kind != SCStreamOutputType::Screen {
+                return;
+            }
+            let sample = (sample as *const CMSampleBuffer).cast::<c_void>();
+            // The system also reports that nothing changed, or that the stream started; only a
+            // complete frame carries a new picture.
+            // SAFETY: the sample buffer is valid for this call, and an NSString is a CFString.
+            let status = unsafe {
+                let key = (SCStreamFrameInfoStatus as *const objc2_foundation::NSString).cast::<c_void>();
+                lampodesk_vt::sample_number(sample, key)
+            };
+            if status != Some(SCFrameStatus::Complete.0 as i64) {
+                return;
+            }
+            // SAFETY: as above.
+            let picture = unsafe { PixelBuffer::from_sample_buffer(sample) };
+            let Some(picture) = picture.filter(PixelBuffer::is_nv12) else {
+                // A viewer would see nothing and the log would say nothing.
+                if !UNUSABLE_FRAME_LOGGED.swap(true, Ordering::Relaxed) {
+                    log::warn!("screen capture delivers pictures in a layout the encoder does not take; they are left out");
+                }
+                return;
+            };
+            let frame = Frame { picture, capture_us: lampodesk_core::clock::now_us() };
+            let shared = &self.ivars().shared;
+            let mut state = shared.lock();
+            // A picture nobody came for is replaced, and goes back to the system once the lock
+            // is let go of: releasing it is the system's work, not something to hold a lock over.
+            let unused = if state.closed {
+                Some(frame)
+            } else {
+                shared.changed.notify_all();
+                state.frame.replace(frame)
+            };
+            drop(state);
+            drop(unused);
+        }
+    }
+
+    unsafe impl SCStreamDelegate for Receiver {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            let ended = Ended {
+                reason: describe(error),
+                by_user: error.code() == SCStreamErrorCode::UserStopped.0,
+            };
+            let shared = &self.ivars().shared;
+            let mut state = shared.lock();
+            if !state.closed {
+                state.ended = Some(ended);
+                shared.changed.notify_all();
+            }
+        }
+    }
+);
+
+impl Receiver {
+    fn new(shared: Arc<Shared>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(Ivars { shared });
+        // SAFETY: NSObject's `init` takes no arguments and returns the object.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn describe(error: &NSError) -> String {
+    format!("{} (code {})", error.localizedDescription(), error.code())
+}
+
+/// Lets the system's answer about what can be shared reach the thread that waits for it. Sound
+/// for this one object: it is a description the system hands out to be read, and it is used by
+/// one thread after it was handed over.
+struct Handed(Result<Retained<SCShareableContent>, String>);
+
+unsafe impl Send for Handed {}
+
+/// Whether the log has said that pictures arrive in a layout that cannot be used.
+static UNUSABLE_FRAME_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// A running capture of one display. Dropping it stops it.
+pub struct Capture {
+    stream: Retained<SCStream>,
+    // The stream does not keep its delegate alive, and its queue only as long as it likes.
+    _receiver: Retained<Receiver>,
+    _queue: DispatchRetained<DispatchQueue>,
+    shared: Arc<Shared>,
+}
+
+impl Capture {
+    /// Starts capturing display `display_id` as pictures of `width` by `height` pixels, at most
+    /// `fps` of them a second.
+    pub fn start(display_id: u32, width: u32, height: u32, fps: u32, show_pointer: bool) -> Result<Self> {
+        let display = shareable_display(display_id)?;
+        let shared = Arc::new(Shared::default());
+        let receiver = Receiver::new(shared.clone());
+        let queue = DispatchQueue::new("lampodesk.capture", None);
+
+        // SAFETY: plain Objective-C calls with objects of the types they take, all alive for the
+        // calls; the statics are constants of CoreGraphics.
+        let stream = unsafe {
+            let filter =
+                SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::<SCWindow>::new());
+
+            let configuration = SCStreamConfiguration::new();
+            configuration.setWidth(width as usize);
+            configuration.setHeight(height as usize);
+            // Without this a size other than the display's own would crop instead of scale.
+            configuration.setScalesToFit(true);
+            configuration.setMinimumFrameInterval(CMTime {
+                value: 1,
+                timescale: fps.max(1) as i32,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            });
+            configuration.setPixelFormat(PIXEL_FORMAT_NV12_VIDEO_RANGE);
+            configuration.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+            // A wide-gamut display is converted to what the viewer shows.
+            configuration.setColorSpaceName(kCGColorSpaceSRGB);
+            configuration.setShowsCursor(show_pointer);
+            configuration.setQueueDepth(QUEUE_DEPTH);
+
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &configuration,
+                Some(ProtocolObject::from_ref(&*receiver)),
+            );
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*receiver),
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|e| anyhow!("the capture could not be given somewhere to deliver to: {}", describe(&e)))?;
+            stream
+        };
+
+        // Made before it is started: whichever way this function is left from here, dropping it
+        // asks the stream to stop. A start the system answers too late would otherwise leave a
+        // capture running that nothing ever stops.
+        let capture = Self { stream, _receiver: receiver, _queue: queue, shared };
+        let (answer, answered) = mpsc::sync_channel::<Option<String>>(1);
+        let completion = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: the system passes a valid error or null.
+            let _ = answer.try_send(unsafe { error.as_ref() }.map(describe));
+        });
+        // SAFETY: the block is alive for the call, and the system copies it.
+        unsafe { capture.stream.startCaptureWithCompletionHandler(Some(&completion)) };
+        match answered.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(None) => {}
+            Ok(Some(error)) => bail!("screen capture did not start: {error}"),
+            Err(_) => bail!("screen capture did not start: the system did not answer"),
+        }
+        Ok(capture)
+    }
+
+    /// Waits for the next picture, for the capture to end, or for `timeout` to pass.
+    pub fn wait(&self, timeout: Duration) -> Wake {
+        self.shared.wait(timeout)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let unused = {
+            let mut state = self.shared.lock();
+            state.closed = true;
+            state.frame.take()
+        };
+        drop(unused);
+        // Waited for, so that a capture started right after this one does not overlap it.
+        let (answer, answered) = mpsc::sync_channel::<()>(1);
+        let completion = RcBlock::new(move |_error: *mut NSError| {
+            let _ = answer.try_send(());
+        });
+        // SAFETY: as in `start`.
+        unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&completion)) };
+        if answered.recv_timeout(STOP_TIMEOUT).is_err() {
+            log::warn!("the system did not confirm that screen capture stopped");
+        }
+    }
+}
+
+/// Asks the system what can be shared and picks the display out of the answer. This is the call
+/// that fails when screen recording has not been allowed.
+fn shareable_display(display_id: u32) -> Result<Retained<SCDisplay>> {
+    let (answer, answered) = mpsc::sync_channel::<Handed>(1);
+    let completion = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        // SAFETY: the system passes valid objects or null.
+        let result = match unsafe { Retained::retain(content) } {
+            Some(content) => Ok(content),
+            None => Err(unsafe { error.as_ref() }.map(describe).unwrap_or_else(|| "no reason given".into())),
+        };
+        let _ = answer.try_send(Handed(result));
+    });
+    // SAFETY: the block is alive for the call, and the system copies it.
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&completion) };
+    let content = answered
+        .recv_timeout(ANSWER_TIMEOUT)
+        .map_err(|_| anyhow!("the system did not answer"))
+        .and_then(|Handed(result)| result.map_err(|e| anyhow!(e)))
+        .context("asking the system which screens can be shared")?;
+
+    // SAFETY: reading properties of objects the system handed over.
+    let displays = unsafe { content.displays() };
+    displays
+        .iter()
+        .find(|display| unsafe { display.displayID() } == display_id)
+        .ok_or_else(|| anyhow!("the system does not offer display {display_id} for sharing"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use objc2::sel;
+
+    use super::*;
+
+    /// Defining the class checks each method against the protocol it is declared for, so a
+    /// signature the system would call wrongly fails here and not in the middle of a session.
+    #[test]
+    fn the_receiver_is_what_the_system_expects_to_call() {
+        let receiver = Receiver::new(Arc::new(Shared::default()));
+        assert!(receiver.respondsToSelector(sel!(stream:didOutputSampleBuffer:ofType:)));
+        assert!(receiver.respondsToSelector(sel!(stream:didStopWithError:)));
+        let _: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*receiver);
+        let _: &ProtocolObject<dyn SCStreamDelegate> = ProtocolObject::from_ref(&*receiver);
+    }
+
+    #[test]
+    fn waiting_ends_by_itself_and_reports_an_end_once() {
+        let shared = Arc::new(Shared::default());
+        let started = Instant::now();
+        assert!(matches!(shared.wait(Duration::from_millis(30)), Wake::Quiet));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+
+        // An end that arrives while somebody waits wakes them.
+        let waker = shared.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            waker.lock().ended = Some(Ended { reason: "gone".into(), by_user: true });
+            waker.changed.notify_all();
+        });
+        let started = Instant::now();
+        match shared.wait(Duration::from_secs(10)) {
+            Wake::Ended(ended) => assert!(ended.by_user && ended.reason == "gone"),
+            _ => panic!("the end was not reported"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread.join().unwrap();
+        assert!(matches!(shared.wait(Duration::from_millis(1)), Wake::Quiet));
+    }
+
+    /// The real thing, where this process is allowed it. Without the permission nothing is
+    /// asked of the system here: asking is what makes it put its question on the screen.
+    #[test]
+    fn the_main_display_is_captured_where_that_is_allowed() {
+        if !crate::permissions::screen_recording() {
+            eprintln!("skipped: this process may not record the screen");
+            return;
+        }
+        let Some(display) = super::super::displays().unwrap().first().copied() else { return };
+        let (width, height) = super::super::capture_size(display.pixel_width, display.pixel_height);
+        let capture = Capture::start(display.id, width, height, 60, true).unwrap();
+        // The system delivers the screen as it is right after starting, changed or not.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            match capture.wait(Duration::from_millis(100)) {
+                Wake::Frame(frame) => break frame,
+                Wake::Ended(ended) => panic!("the capture ended: {}", ended.reason),
+                Wake::Quiet => assert!(Instant::now() < deadline, "no picture arrived"),
+            }
+        };
+        assert_eq!((frame.picture.width(), frame.picture.height()), (width, height));
+        assert!(frame.picture.is_nv12());
+    }
+}

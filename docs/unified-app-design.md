@@ -23,7 +23,7 @@
 | `crates/viewer` | 실행 파일 | 접속, 디코딩, 표시, 입력 전송. 접속 한 번에 프로세스 하나 |
 | `crates/signal` | 실행 파일 | 시그널링 서버 |
 | `crates/core`, `crates/proto` | 라이브러리 | 인증, 설정, 연결 생성, 파일 전송, 통신 규격 |
-| `crates/vt` | 라이브러리 | macOS VideoToolbox 디코더 |
+| `crates/vt` | 라이브러리 | macOS VideoToolbox 디코더와 인코더 |
 
 현재의 한계는 다음과 같다.
 
@@ -296,7 +296,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 
 | 항목 | Windows | macOS |
 |---|---|---|
-| 에이전트의 호스트 기능 | 구현됨 | 없음. 공유 스위치 비활성, 뷰어와 설정만 제공 |
+| 에이전트의 호스트 기능 | 구현됨 | 구현 중(`docs/macos-host-design.md`의 "구현 현황"). 화면 보기까지, 조작은 미구현 |
 | 서비스 모드 | 3단계에서 구현 | 대상 아님 |
 | 트레이 | 알림 영역 아이콘 | 메뉴 막대 아이콘 |
 | 화면 캡처·입력 권한 | 없음 | 호스트 구현 시 화면 기록과 손쉬운 사용 권한 필요 |
@@ -334,7 +334,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 네임드 파이프 통로 | 구현. 소유자와 ACL을 현재 사용자로 한정, 원격 클라이언트 거부, 접속자 확인, 에이전트 중복 실행 거부. 클라이언트는 파이프 소유자를 확인. 다른 사용자 계정에서의 접속 거부는 시험할 계정이 없어 확인하지 못함 | `crates/control/src/local.rs` |
 | 에이전트 상태 관리 | 구현, 가짜 백엔드로 테스트 | `crates/agent/src/agent.rs` |
 | 호스트 라이브러리 | 구현. 세션·캡처·입력 코드를 라이브러리로 옮기고 `Host`(시작, 중지, 세션 끊기, 이벤트)로 묶음. `lampodesk-host` 실행 파일은 명령줄 해석만 담당. Windows에서만 빌드와 테스트 확인 | `crates/host/src/lib.rs` |
-| 호스트 백엔드 연결 | Windows에서 구현. `WindowsHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
+| 호스트 백엔드 연결 | Windows에서 구현. `LocalHost`가 호스트 라이브러리를 사용. 인증 실패 기록은 재시작 사이에 유지. 다른 플랫폼은 "공유 불가" 백엔드 그대로 | `crates/agent/src/backend.rs` |
 | 요청 `status`, `set_sharing`, `get_settings`, `set_settings`, `set_password`, `disconnect_session` | 구현 | |
 | 요청 `recent_log` | 구현. 최신 순 200건까지와 보내지 않은 이전 기록 수 응답 | `crates/control/src/wire.rs` |
 | 요청 `answer_consent` | 구현. 기다리는 뷰어가 없으면 `invalid` 응답 | `crates/agent/src/agent.rs` |

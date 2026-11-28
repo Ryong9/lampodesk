@@ -1,5 +1,7 @@
 //! Injecting the viewer's mouse and keyboard input into this machine.
 
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(windows)]
 mod win;
 
@@ -24,7 +26,11 @@ pub fn create() -> anyhow::Result<Box<dyn Injector>> {
     {
         Ok(Box::new(win::WinInjector::new()))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(mac::MacInjector::new()?))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         anyhow::bail!("input injection is not implemented for this platform yet")
     }
