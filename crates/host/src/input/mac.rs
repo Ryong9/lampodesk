@@ -68,6 +68,8 @@ const PIXELS_PER_NOTCH: f32 = 40.0;
 /// AppKit; this is that setting's default.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE: f64 = 4.0;
+/// The least time between two presses of the Hangul/English key that both count.
+const LANGUAGE_KEY_INTERVAL: Duration = Duration::from_millis(150);
 
 // Virtual key codes that the table does not have, or that need deciding here.
 const VK_CAPS_LOCK: u16 = 0x39;
@@ -149,6 +151,23 @@ fn post(event: *mut c_void, fill: impl FnOnce(*mut c_void)) {
     unsafe {
         CGEventPost(TAP_HID, event);
         CFRelease(event);
+    }
+}
+
+/// Puts the modifiers the viewer holds on a mouse or wheel event, and leaves the event as the
+/// system made it when the viewer holds none.
+///
+/// An injected event that says "no modifiers" is believed: the system then takes every modifier
+/// to be up, also one the person at this Mac is holding on its own keyboard (seen in a run: a
+/// held Shift was gone after one such mouse movement). Movements are most of what a viewer
+/// sends, and each would let go of the local person's Shift or Command. An event left alone
+/// carries the modifiers the system knows of, the viewer's included.
+///
+/// # Safety
+/// `event` is a valid event.
+unsafe fn set_held_flags(event: *mut c_void, flags: u64) {
+    if flags != 0 {
+        CGEventSetFlags(event, flags);
     }
 }
 
@@ -269,6 +288,7 @@ pub struct MacInjector {
     caps_lock: bool,
     /// The key the Hangul/English key was last sent as.
     language_key: u16,
+    language_key_at: Option<Instant>,
     position: Option<CGPoint>,
     click: Option<Click>,
     /// Scrolling smaller than one pixel, carried over to the next event.
@@ -293,6 +313,7 @@ impl MacInjector {
             held_buttons: HashSet::new(),
             caps_lock: false,
             language_key: VK_JIS_EISU,
+            language_key_at: None,
             position: None,
             click: None,
             wheel_remainder: (0.0, 0.0),
@@ -310,7 +331,7 @@ impl MacInjector {
         let delta = self.position.map(|p| (position.x - p.x, position.y - p.y)).unwrap_or((0.0, 0.0));
         self.position = Some(position);
         post(unsafe { CGEventCreateMouseEvent(self.source.0, event_type, position, button) }, |event| unsafe {
-            CGEventSetFlags(event, flags);
+            set_held_flags(event, flags);
             CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, clicks);
             // Some programs follow the movement rather than the position.
             CGEventSetIntegerValueField(event, FIELD_DELTA_X, delta.0.round() as i64);
@@ -347,7 +368,16 @@ impl MacInjector {
     /// Windows this key is reported going down and never coming up, so a viewer there sends no
     /// release, and waiting for one would make every press after the first look like the key
     /// repeating.
+    ///
+    /// Presses closer together than a hand makes them are one press: a viewer whose system
+    /// repeats the key while it is held, or one that means harm, does not get to flip this Mac's
+    /// input source at the rate messages arrive.
     fn language_key(&mut self) {
+        let now = Instant::now();
+        if self.language_key_at.is_some_and(|at| now.saturating_duration_since(at) < LANGUAGE_KEY_INTERVAL) {
+            return;
+        }
+        self.language_key_at = Some(now);
         self.language_key = next_language_key(self.language_key);
         let (key, flags) = (self.language_key, self.flags());
         self.post_key(key, true, flags, false, false);
@@ -370,17 +400,21 @@ impl Injector for MacInjector {
     }
 
     fn mouse_button(&mut self, display: DisplayRect, button: proto::Button, down: bool, x: f32, y: f32) {
+        // A release on a screen that is not known any more happens where the pointer was left.
+        // A press that cannot be placed is not made, and so not remembered as held either.
+        let position = match (display.width > 0 && display.height > 0, self.position) {
+            (true, _) => Some(to_point(display, x, y)),
+            (false, last) => last,
+        };
         if down {
+            if position.is_none() {
+                return;
+            }
             self.held_buttons.insert(button as i32);
         } else if !self.held_buttons.remove(&(button as i32)) {
             return;
         }
-        // A release on a screen that is not known any more happens where the pointer was left.
-        let position = match (display.width > 0 && display.height > 0, self.position) {
-            (true, _) => to_point(display, x, y),
-            (false, Some(last)) => last,
-            (false, None) => return,
-        };
+        let Some(position) = position else { return };
         let (pressed, released, _, number) = button_events(button);
         let clicks = if down {
             let count = click_count(self.click, button, Instant::now(), position);
@@ -411,7 +445,7 @@ impl Injector for MacInjector {
         let event = unsafe {
             CGEventCreateScrollWheelEvent2(self.source.0, SCROLL_UNIT_PIXEL, 2, whole.1 as i32, -(whole.0 as i32), 0)
         };
-        post(event, |event| unsafe { CGEventSetFlags(event, flags) });
+        post(event, |event| unsafe { set_held_flags(event, flags) });
     }
 
     fn key(&mut self, usb: u32, down: bool) {
@@ -451,18 +485,29 @@ impl Injector for MacInjector {
     }
 
     fn release_all(&mut self) {
-        // Ordinary keys first, while the modifiers they were pressed with are still down.
-        let mut held: Vec<u32> = std::mem::take(&mut self.held_keys).into_iter().collect();
-        held.sort_by_key(|usb| modifier_flags(split_usb(*usb).1).is_some());
-        self.held_keys = held.iter().copied().collect();
-        for usb in held {
+        // Ordinary keys and mouse buttons first, while the modifiers they were pressed with are
+        // still down: a drag that ends here ends as the drag it was (Option held: still a copy).
+        let (modifiers, others): (Vec<u32>, Vec<u32>) =
+            self.held_keys.iter().copied().partition(|usb| modifier_flags(split_usb(*usb).1).is_some());
+        for usb in others {
             self.key(usb, false);
         }
         for button in std::mem::take(&mut self.held_buttons) {
             let (Ok(button), Some(position)) = (proto::Button::try_from(button), self.position) else { continue };
             let (_, released, _, number) = button_events(button);
-            self.post_mouse(released, number, position, 1);
+            let clicks = self.click.filter(|c| c.button == button).map_or(1, |c| c.count);
+            self.post_mouse(released, number, position, clicks);
         }
+        // Caps Lock is this injector's own state, and goes with it: the last event that says
+        // what the modifiers are must not still say it is on.
+        let caps_lock = std::mem::take(&mut self.caps_lock);
+        for usb in &modifiers {
+            self.key(*usb, false);
+        }
+        if caps_lock && modifiers.is_empty() {
+            self.post_key(VK_CAPS_LOCK, false, 0, true, false);
+        }
+        self.held_keys.clear();
     }
 }
 
@@ -592,7 +637,10 @@ mod tests {
     }
 
     /// Moves the real pointer and puts it back, so it runs only when asked for:
-    /// `cargo test -p lampodesk-host -- --ignored the_pointer_goes`.
+    /// `cargo test -p lampodesk-host -- --ignored --test-threads=1 the_pointer_goes`.
+    ///
+    /// One at a time: an event made at the very moment another test presses Shift still says
+    /// "no modifiers", and the system believes whichever event it gets last.
     #[test]
     #[ignore = "moves the pointer of this Mac, and needs the Accessibility permission"]
     fn the_pointer_goes_where_it_is_sent() {
@@ -644,6 +692,20 @@ mod tests {
         settle();
         let (flags, down) = state();
         assert!(flags & FLAG_SHIFT == 0 && !down, "after the injector went: flags {flags:#x}, key down {down}");
+
+        // Caps Lock is the injector's own state and does not outlive it either.
+        let mut injector = MacInjector::new().unwrap();
+        injector.key(KEY | 0x39, true);
+        injector.key(KEY | 0x39, false);
+        injector.key(LEFT_SHIFT, true);
+        settle();
+        drop(injector);
+        settle();
+        let (flags, down) = state();
+        assert!(
+            flags & (FLAG_SHIFT | FLAG_CAPS_LOCK) == 0 && !down,
+            "after an injector with Caps Lock on went: flags {flags:#x}, key down {down}"
+        );
     }
 
     #[test]
