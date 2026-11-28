@@ -108,6 +108,14 @@ extern "C" {
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
+    #[cfg(test)]
+    fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+    #[cfg(test)]
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    #[cfg(test)]
+    fn CGEventSourceKeyState(state_id: i32, virtual_key: u16) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -545,6 +553,72 @@ mod tests {
         assert_eq!(click_count(Some(first), proto::Button::Right, soon, here), 1, "another button");
         // A clock that went backwards is not a reason to panic.
         assert_eq!(click_count(Some(Click { at: soon, ..first }), left, start, here), 2);
+    }
+
+    /// Where the pointer of this Mac is now.
+    fn pointer() -> CGPoint {
+        unsafe {
+            let event = CGEventCreate(std::ptr::null_mut());
+            assert!(!event.is_null());
+            let at = CGEventGetLocation(event);
+            CFRelease(event);
+            at
+        }
+    }
+
+    /// Moves the real pointer and puts it back, so it runs only when asked for:
+    /// `cargo test -p lampodesk-host -- --ignored the_pointer_goes`.
+    #[test]
+    #[ignore = "moves the pointer of this Mac, and needs the Accessibility permission"]
+    fn the_pointer_goes_where_it_is_sent() {
+        assert!(crate::permissions::accessibility(), "{}", crate::permissions::ACCESSIBILITY_HELP);
+        let display = crate::video::display_rect(0).unwrap();
+        let before = pointer();
+        let mut injector = MacInjector::new().unwrap();
+        let settle = || std::thread::sleep(Duration::from_millis(120));
+        for (x, y) in [(0.25, 0.25), (0.75, 0.5), (0.5, 0.5)] {
+            injector.mouse_move(display, x, y);
+            settle();
+            let (at, wanted) = (pointer(), to_point(display, x, y));
+            assert!(
+                (at.x - wanted.x).abs() <= 1.0 && (at.y - wanted.y).abs() <= 1.0,
+                "sent to {wanted:?}, and it is at {at:?}"
+            );
+        }
+        injector.move_to(before);
+        settle();
+        let back = pointer();
+        assert!((back.x - before.x).abs() <= 1.0 && (back.y - before.y).abs() <= 1.0, "left at {back:?}");
+    }
+
+    /// Presses and releases the left Shift key of this Mac, which on its own does nothing, and
+    /// reads back what the system took the keyboard's state to be. Run like the test above.
+    #[test]
+    #[ignore = "presses Shift on this Mac, and needs the Accessibility permission"]
+    fn a_modifier_reaches_the_system_and_is_let_go() {
+        assert!(crate::permissions::accessibility(), "{}", crate::permissions::ACCESSIBILITY_HELP);
+        const LEFT_SHIFT: u32 = KEY | 0xe1;
+        let state = || unsafe { (CGEventSourceFlagsState(SOURCE_HID_SYSTEM), CGEventSourceKeyState(SOURCE_HID_SYSTEM, 0x38)) };
+        let settle = || std::thread::sleep(Duration::from_millis(120));
+        let mut injector = MacInjector::new().unwrap();
+
+        injector.key(LEFT_SHIFT, true);
+        settle();
+        let (flags, down) = state();
+        // Let go before anything is asserted: a failed test must not leave Shift held.
+        injector.key(LEFT_SHIFT, false);
+        settle();
+        assert!(flags & FLAG_SHIFT != 0 && down, "after the press: flags {flags:#x}, key down {down}");
+        let (flags, down) = state();
+        assert!(flags & FLAG_SHIFT == 0 && !down, "after the release: flags {flags:#x}, key down {down}");
+
+        // A session that ends with the key held lets go of it too.
+        injector.key(LEFT_SHIFT, true);
+        settle();
+        drop(injector);
+        settle();
+        let (flags, down) = state();
+        assert!(flags & FLAG_SHIFT == 0 && !down, "after the injector went: flags {flags:#x}, key down {down}");
     }
 
     #[test]

@@ -238,7 +238,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 | 설계 문서 | `docs/macos-host-design.md`. 캡처·인코딩·입력의 API 선택, 권한 흐름, `crates/host`의 플랫폼 분리 방식, 앱 번들 구조 | macOS | `macos-host-design` | 확인 |
 | 화면 캡처 | ScreenCaptureKit. 여러 모니터, Retina 배율, 일시 정지와 재개. 맥 안에서 캡처, 파일 재생, 호스트–뷰어 연결 확인. Windows 뷰어 접속 전 | macOS | `macos-host` | 진행 |
 | 영상 인코딩 | VideoToolbox H.264 하드웨어 인코더. 키프레임 요청, 비트레이트 조절. 인코더와 디코더를 잇는 테스트로 확인 | macOS | `macos-host` | 진행 |
-| 입력 주입 | 마우스와 키보드 주입, 키 매핑, 포인터 모양 전달, 세션 종료 시 눌린 키 해제. 마우스와 키보드 주입은 구현했고 손쉬운 사용 권한을 받기 전이라 실행 확인 전. 포인터 모양 전달은 미구현 | macOS | `macos-host` | 진행 |
+| 입력 주입 | 마우스와 키보드 주입, 키 매핑, 포인터 모양 전달, 세션 종료 시 눌린 키 해제. 마우스와 키보드 주입은 구현했고 포인터 이동과 수정 키가 시스템에 닿는 것까지 확인. 뷰어에서 하는 실제 조작은 확인 전. 포인터 모양 전달은 미구현 | macOS | `macos-host` | 진행 |
 | 클립보드와 파일 받기 | Windows 호스트와 같은 동작 | macOS | `macos-host` | 대기 |
 | 권한 안내 | 화면 기록, 손쉬운 사용 권한의 상태 확인과 안내 화면. 권한이 없을 때의 상태 표시 | macOS | `macos-host` | 대기 |
 | 에이전트 연결 | `crates/agent/src/backend.rs`의 `LocalHost`를 Windows와 macOS가 같이 사용. 화면 기록 권한이 없으면 공유를 시작하지 않고 사유 표시. 맥 안에서 에이전트를 통한 접속과 상태 전환 확인. 공유 스위치, 접속 수락, 접속 기록, 트레이가 Windows와 같게 동작하는지는 확인 전 | macOS | `macos-host` | 진행 |
