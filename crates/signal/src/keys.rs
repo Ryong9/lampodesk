@@ -21,10 +21,10 @@ use std::fs::File;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use lampodesk_enroll::{new_secret, valid_secret, valid_signal_url, ConnectionCode};
+use lampodesk_enroll::{new_secret, unprotected_signal_url, valid_secret, valid_signal_url, ConnectionCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -33,6 +33,9 @@ const FILE_VERSION: u32 = 1;
 /// all of them.
 pub const MAX_KEYS: usize = 10_000;
 const MAX_NAME_CHARS: usize = 64;
+/// How long a change waits for the lock. Whoever holds it is writing a small file; longer than
+/// this and something is wrong, and a server that waited on it would stop serving meanwhile.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -43,7 +46,8 @@ pub enum Kind {
     Device,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// No `Debug`: a shared key is in here as it is.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeyRecord {
     /// What an administrator names the key by in commands. Not a secret.
     pub id: String,
@@ -75,7 +79,7 @@ impl KeyRecord {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct KeyFile {
     version: u32,
     /// Where apps reach this server. It goes into every connection code.
@@ -93,13 +97,21 @@ pub enum Denied {
     Invalid,
     /// A device key that another device has.
     OtherDevice,
+    /// The key could not be looked into or written down just now. Not the caller's fault.
+    Busy,
 }
 
 pub struct Store {
     path: PathBuf,
     file: KeyFile,
-    /// The file's time and size when `file` was read, to notice a change by.
-    stamp: Option<(SystemTime, u64)>,
+    /// What the file looked like when `file` was read, to notice a change by.
+    stamp: Option<Stamp>,
+    /// What the file looked like when it could last not be read. It is not read again, and
+    /// not complained about again, until it looks different: every connection asks.
+    unreadable: Option<Stamp>,
+    /// How often each device key was shown by a device it does not belong to, since the last
+    /// time that was said in the log.
+    strangers: HashMap<String, u32>,
     /// When each key was last used and from where, not yet written: a file written for every
     /// connection would be written all day.
     used: HashMap<String, (u64, String)>,
@@ -118,9 +130,48 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+/// A file beside the key file: the key file's name with `suffix` added. Added, and not put in
+/// place of the extension: `keys.json` and `state.json` in one folder would otherwise both
+/// write through `*.partial`, and one would end up with the other's content.
+pub fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Time, size and, where there is one, the file's own number: each write makes a new file.
+type Stamp = (SystemTime, u64, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let number = 0;
+    Some((meta.modified().ok()?, meta.len(), number))
+}
+
+/// Refuses to change a key file that belongs to another account. The file written in its
+/// place would belong to whoever ran the command (root, as a rule), and the server, running as
+/// the file's owner, could no longer read it: the command would report a key revoked that the
+/// server went on accepting.
+fn same_owner(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            // SAFETY: takes no arguments and cannot fail.
+            let me = unsafe { libc::geteuid() };
+            if meta.uid() != me {
+                bail!(
+                    "{} belongs to another account. Run this as that account (for example with `sudo -u <account>`), not as root",
+                    path.display()
+                );
+            }
+        }
+    }
+    let _ = path;
+    Ok(())
 }
 
 fn read(path: &Path) -> Result<KeyFile> {
@@ -139,9 +190,12 @@ fn read(path: &Path) -> Result<KeyFile> {
 /// Writes the whole file beside itself and moves it into place, readable by its owner only.
 fn write(path: &Path, file: &KeyFile) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(file).context("serialising the keys")?;
-    let partial = path.with_extension("partial");
+    let partial = beside(path, ".partial");
+    // Made new each time: one left there by somebody else, or a link put in its place, is not
+    // written through.
+    let _ = std::fs::remove_file(&partial);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -156,15 +210,28 @@ fn write(path: &Path, file: &KeyFile) -> Result<()> {
 /// Held while the key file is read, changed and written. The lock is on a file of its own:
 /// the key file itself is replaced by each write, and a lock on what was replaced holds nobody.
 fn lock(path: &Path) -> Result<File> {
-    let lock_path = path.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("opening {}", lock_path.display()))?;
-    file.lock().with_context(|| format!("locking {}", lock_path.display()))?;
-    Ok(file)
+    let lock_path = beside(path, ".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    // Its owner's alone: whoever can open the file can hold the lock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path).with_context(|| format!("opening {}", lock_path.display()))?;
+    // Not waited for without end: the server takes this lock while it serves.
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("{} is held by another program for more than {}s", lock_path.display(), LOCK_WAIT.as_secs())
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", lock_path.display())),
+        }
+    }
 }
 
 fn clean_name(name: &str) -> Result<String> {
@@ -193,8 +260,18 @@ impl Store {
         if !valid_signal_url(public_url) {
             bail!("the public address has to be a WebSocket address apps can reach, like wss://signal.example.com");
         }
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        // Every app would send its key there in the clear, and apps refuse a code that says so.
+        if unprotected_signal_url(public_url) {
+            bail!("the public address has to be encrypted (wss://): keys travel to it. ws:// is for this machine's own address");
+        }
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            // A folder made for the keys is their owner's alone. One that is already there is
+            // left as it is.
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let _lock = lock(path)?;
         if path.symlink_metadata().is_ok() {
@@ -208,8 +285,10 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        // Looked at before it is read: a change in between is then seen as one.
+        let stamp = stamp(path);
         let file = read(path)?;
-        Ok(Self { path: path.to_path_buf(), file, stamp: stamp(path), used: HashMap::new() })
+        Ok(Self { path: path.to_path_buf(), file, stamp, unreadable: None, used: HashMap::new(), strangers: HashMap::new() })
     }
 
     pub fn public_url(&self) -> &str {
@@ -219,23 +298,32 @@ impl Store {
     /// Reads the file again if a command has changed it since it was read.
     fn refresh(&mut self) {
         let current = stamp(&self.path);
-        if current == self.stamp {
+        if current == self.stamp || (current.is_some() && current == self.unreadable) {
             return;
         }
         match read(&self.path) {
             Ok(file) => {
                 self.file = file;
                 self.stamp = current;
+                self.unreadable = None;
             }
-            // Keeps what it has: a file that cannot be read for a moment must not turn every
-            // app away, and must not let everyone in either.
-            Err(e) => log::warn!("the key file changed and cannot be read; the keys from before are kept: {e:#}"),
+            // Keeps what it has: a file that cannot be read must not turn every app away, and
+            // must not let everyone in either. Said once for each state the file is found in,
+            // and said loudly: keys revoked since are still accepted until this is put right.
+            Err(e) => {
+                self.unreadable = current;
+                log::error!(
+                    "the key file changed and cannot be read. The keys from before are kept, so a key revoked since \
+                     is STILL ACCEPTED. Check the file and who owns it: {e:#}"
+                );
+            }
         }
     }
 
     /// Changes the file under the lock, starting from the file as it is at that moment.
     fn change<T>(&mut self, change: impl FnOnce(&mut KeyFile) -> Result<T>) -> Result<T> {
         let _lock = lock(&self.path)?;
+        same_owner(&self.path)?;
         let mut file = read(&self.path)?;
         for key in &mut file.keys {
             if let Some((at, addr)) = self.used.get(&key.id) {
@@ -249,6 +337,7 @@ impl Store {
         write(&self.path, &file)?;
         self.file = file;
         self.stamp = stamp(&self.path);
+        self.unreadable = None;
         self.used.clear();
         Ok(out)
     }
@@ -281,7 +370,10 @@ impl Store {
             let device_hash = sha256_hex(device);
             match owner {
                 Some(owner) if same(&owner, &device_hash) => {}
-                Some(_) => return Err(Denied::OtherDevice),
+                Some(_) => {
+                    *self.strangers.entry(id).or_default() += 1;
+                    return Err(Denied::OtherDevice);
+                }
                 None => self.bind(&id, &device_hash)?,
             }
         }
@@ -312,9 +404,11 @@ impl Store {
             }
             Ok(false) => Err(Denied::OtherDevice),
             // Not written down is not let in: the next device would be taken for the first.
+            // But it is the server that could not write, and the app is told so, not that its
+            // key is bad.
             Err(e) => {
                 log::error!("key {id} could not be tied to its device: {e:#}");
-                Err(Denied::Invalid)
+                Err(Denied::Busy)
             }
         }
     }
@@ -423,6 +517,11 @@ impl Store {
 
     /// Writes down when keys were last used, if any were since the last write.
     pub fn flush(&mut self) {
+        // A code that got into the wrong hands shows as this: the key's own device is fine, and
+        // somebody else keeps trying it.
+        for (id, times) in self.strangers.drain() {
+            log::warn!("key {id} was shown {times} times by a device it does not belong to; if its code may have leaked, revoke it");
+        }
         if self.used.is_empty() {
             return;
         }
@@ -532,7 +631,13 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert!(!path.with_extension("partial").exists());
+        assert!(!beside(&path, ".partial").exists());
+        assert_eq!(beside(&path, ".lock").file_name().unwrap(), "keys.json.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(beside(&path, ".lock")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -573,6 +678,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         assert!(Store::create(&temp("bad-url"), "https://signal.example.com", true).is_err());
+        // Keys travel to the public address; it is encrypted, or it is this machine.
+        assert!(Store::create(&temp("plain-url"), "ws://signal.example.com", true).is_err());
+        assert!(Store::create(&temp("local-url"), "ws://127.0.0.1:8443", true).is_ok());
         let mut store = Store::open(&path).unwrap();
         assert!(store.add("", Kind::Device).is_err());
         assert!(store.add("two\nlines", Kind::Device).is_err());
@@ -583,7 +691,12 @@ mod tests {
 
         std::fs::write(&path, b"{ not json").unwrap();
         assert!(Store::open(&path).is_err());
-        // A server that already has its keys keeps them when the file goes bad under it.
+        // A server that already has its keys keeps them when the file goes bad under it, and
+        // does not read the bad file again for every caller.
         assert_eq!(store.list().len(), 1);
+        let seen = store.unreadable;
+        assert!(seen.is_some());
+        assert_eq!(store.check(None, None, addr()), Err(Denied::Required));
+        assert_eq!(store.unreadable, seen);
     }
 }

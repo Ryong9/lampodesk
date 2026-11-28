@@ -45,7 +45,12 @@ const PAGE: &str = include_str!("admin.html");
 
 /// Where the token of a server's page is kept, beside its key file.
 pub fn token_path(keys: &Path) -> PathBuf {
-    keys.with_extension("admin-token")
+    keys::beside(keys, ".admin-token")
+}
+
+/// Takes away the token of an earlier run: it opens nothing any more.
+pub fn forget_token(keys: &Path) {
+    let _ = std::fs::remove_file(token_path(keys));
 }
 
 /// Makes the token of this run and writes it where only the file's owner reads it.
@@ -82,8 +87,10 @@ pub struct Admin {
     gate: Arc<Gate>,
     state: Arc<Mutex<State>>,
     token: String,
-    /// The Host values this page answers to: its address, and the same port as `localhost`.
-    hosts: [String; 2],
+    /// The Host this page answers to: its own address, as numbers. Not the name `localhost`:
+    /// that name may lead to another address of this machine, where somebody else can listen,
+    /// and a page opened there by mistake would be handed the token.
+    host: String,
 }
 
 impl Admin {
@@ -91,15 +98,15 @@ impl Admin {
         if !listen.ip().is_loopback() {
             bail!("the administrator's page is served on this machine only; {listen} is not an address of this machine alone");
         }
-        Ok(Self { gate, state, token, hosts: [listen.to_string(), format!("localhost:{}", listen.port())] })
+        Ok(Self { gate, state, token, host: listen.to_string() })
     }
 
     fn own_host(&self, value: Option<&HeaderValue>) -> bool {
-        value.and_then(|v| v.to_str().ok()).is_some_and(|host| self.hosts.iter().any(|own| own == host))
+        value.and_then(|v| v.to_str().ok()).is_some_and(|host| host == self.host)
     }
 
     fn own_origin(&self, value: &HeaderValue) -> bool {
-        value.to_str().ok().and_then(|origin| origin.strip_prefix("http://")).is_some_and(|host| self.hosts.iter().any(|own| own == host))
+        value.to_str().ok().and_then(|origin| origin.strip_prefix("http://")).is_some_and(|host| host == self.host)
     }
 }
 
@@ -251,56 +258,80 @@ async fn answer(admin: &Admin, request: Request<Incoming>) -> Reply {
         Ok(body) => body.to_bytes(),
         Err(_) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too much was sent"),
     };
-    let parts: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
-    // Everything that touches the keys happens here, with the keys held and without waiting on
-    // anything else. What has to be done afterwards is carried out of the block.
-    let (answer, live_after_revoke) = {
-        let Some(mut store) = admin.gate.store() else {
-            return refuse(StatusCode::NOT_FOUND, "this server keeps no keys");
-        };
-        let done = |result: Result<keys::KeyRecord>| match result {
-            Ok(record) => json(StatusCode::OK, &Issued { id: record.id, name: record.name, code: String::new() }),
-            Err(e) => refuse(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-        };
-        match (method, parts.as_slice()) {
-            (Method::GET, ["keys"]) => (json(StatusCode::OK, &listing(&mut store)), None),
-            (Method::POST, ["keys"]) => {
-                let Ok(new) = serde_json::from_slice::<NewKey>(&body) else {
-                    return refuse(StatusCode::BAD_REQUEST, "a key needs a name");
-                };
-                let kind = if new.shared { Kind::Shared } else { Kind::Device };
-                let answer = match store.add(&new.name, kind) {
-                    Ok((record, code)) => json(StatusCode::OK, &Issued { id: record.id, name: record.name, code }),
-                    Err(e) => refuse(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-                };
-                (answer, None)
-            }
-            (Method::POST, ["keys", id, "revoke"]) => {
-                let result = store.revoke(id);
-                // Its connections end now, not at the next sweep.
-                let live = result.is_ok().then(|| store.live().into_iter().collect::<HashSet<String>>());
-                (done(result), live)
-            }
-            (Method::POST, ["keys", id, "unbind"]) => (done(store.unbind(id)), None),
-            (Method::GET, ["keys", id, "code"]) => {
-                let answer = match store.code(id) {
-                    Ok(code) => json(StatusCode::OK, &Issued { id: id.to_string(), name: String::new(), code }),
-                    Err(e) => refuse(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-                };
-                (answer, None)
-            }
-            (Method::POST, ["prune"]) => {
-                let answer = match store.prune() {
-                    Ok(_) => json(StatusCode::OK, &listing(&mut store)),
-                    Err(e) => refuse(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-                };
-                (answer, None)
-            }
-            _ => (refuse(StatusCode::NOT_FOUND, "no such request"), None),
-        }
+    let parts: Vec<String> = path.trim_start_matches("/api/").split('/').map(str::to_string).collect();
+    // Everything that touches the keys reads or writes their file. It is done on a thread that
+    // nothing else waits for, with the keys held and nothing awaited meanwhile.
+    let gate = admin.gate.clone();
+    let worked = tokio::task::spawn_blocking(move || work(&gate, &method, &parts, &body)).await;
+    let Ok((answer, live_after_revoke)) = worked else {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "the request could not be carried out");
     };
     if let Some(live) = live_after_revoke {
+        // Its connections end now, not at the next sweep.
         drop_revoked(&*admin.state.lock().await, &live);
     }
     answer
+}
+
+/// Carries out one request on the keys. Returns the answer, and after a revocation the keys
+/// that still let a connection in.
+fn work(gate: &Gate, method: &Method, parts: &[String], body: &[u8]) -> (Reply, Option<HashSet<String>>) {
+    let Some(mut store) = gate.store() else {
+        return (refuse(StatusCode::NOT_FOUND, "this server keeps no keys"), None);
+    };
+    let failed = |e: anyhow::Error| refuse(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match (method, parts.as_slice()) {
+        (&Method::GET, ["keys"]) => (json(StatusCode::OK, &listing(&mut store)), None),
+        (&Method::POST, ["keys"]) => {
+            let Ok(new) = serde_json::from_slice::<NewKey>(body) else {
+                return (refuse(StatusCode::BAD_REQUEST, "a key needs a name"), None);
+            };
+            let kind = if new.shared { Kind::Shared } else { Kind::Device };
+            let answer = match store.add(&new.name, kind) {
+                Ok((record, code)) => {
+                    log::info!("the administrator's page issued key {} (\"{}\")", record.id, record.name);
+                    json(StatusCode::OK, &Issued { id: record.id, name: record.name, code })
+                }
+                Err(e) => failed(e),
+            };
+            (answer, None)
+        }
+        (&Method::POST, ["keys", id, "revoke"]) => match store.revoke(id) {
+            Ok(record) => {
+                log::info!("the administrator's page revoked key {} (\"{}\")", record.id, record.name);
+                let live = store.live().into_iter().collect();
+                (json(StatusCode::OK, &Issued { id: record.id, name: record.name, code: String::new() }), Some(live))
+            }
+            Err(e) => (failed(e), None),
+        },
+        (&Method::POST, ["keys", id, "unbind"]) => match store.unbind(id) {
+            Ok(record) => {
+                log::info!("the administrator's page untied key {} (\"{}\") from its device", record.id, record.name);
+                (json(StatusCode::OK, &Issued { id: record.id, name: record.name, code: String::new() }), None)
+            }
+            Err(e) => (failed(e), None),
+        },
+        (&Method::GET, ["keys", id, "code"]) => {
+            let answer = match store.code(id) {
+                Ok(code) => {
+                    log::info!("the administrator's page showed the code of key {id} again");
+                    json(StatusCode::OK, &Issued { id: id.to_string(), name: String::new(), code })
+                }
+                Err(e) => failed(e),
+            };
+            (answer, None)
+        }
+        (&Method::POST, ["prune"]) => {
+            let answer = match store.prune() {
+                Ok(removed) => {
+                    log::info!("the administrator's page removed the records of {removed} revoked keys");
+                    json(StatusCode::OK, &listing(&mut store))
+                }
+                Err(e) => failed(e),
+            };
+            (answer, None)
+        }
+        _ => (refuse(StatusCode::NOT_FOUND, "no such request"), None),
+    }
 }

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
-use lampodesk_enroll::{key_from_header, refusal, DEVICE_HEADER, KEY_HEADER};
+use lampodesk_enroll::{key_from_header, refusal, DEVICE_HEADER, KEY_HEADER, REFUSAL_HEADER};
 pub use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{self, StatusCode};
 
@@ -40,19 +40,32 @@ impl Gate {
         if request.headers().contains_key("origin") {
             return Err(refuse(StatusCode::FORBIDDEN, refusal::ORIGIN));
         }
-        let Some(mut store) = self.store() else { return Ok(None) };
+        if self.keys.is_none() {
+            return Ok(None);
+        }
+        // Whoever shows nothing is answered without the keys being looked at: that is most of
+        // what a stranger can send, and it waits on nothing.
+        if !request.headers().contains_key(KEY_HEADER) {
+            return Err(refuse(StatusCode::UNAUTHORIZED, refusal::KEY_REQUIRED));
+        }
         let text = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
-        let key = text(KEY_HEADER).and_then(key_from_header);
         // Something in the key's place that is not a key is a wrong key, not a missing one.
-        let checked = match (request.headers().contains_key(KEY_HEADER), key) {
-            (true, None) => Err(Denied::Invalid),
-            (_, key) => store.check(key, text(DEVICE_HEADER), addr.ip()),
+        let Some(key) = text(KEY_HEADER).and_then(key_from_header) else {
+            return Err(refuse(StatusCode::UNAUTHORIZED, refusal::KEY_INVALID));
         };
+        let device = text(DEVICE_HEADER);
+        // Tying a key to its device writes the file. That is not done on a thread the other
+        // connections are waiting for.
+        let checked = off_the_runtime(|| match self.store() {
+            Some(mut store) => store.check(Some(key), device, addr.ip()),
+            None => Err(Denied::Busy),
+        });
         match checked {
             Ok(id) => Ok(Some(id)),
             Err(Denied::Required) => Err(refuse(StatusCode::UNAUTHORIZED, refusal::KEY_REQUIRED)),
             Err(Denied::Invalid) => Err(refuse(StatusCode::UNAUTHORIZED, refusal::KEY_INVALID)),
             Err(Denied::OtherDevice) => Err(refuse(StatusCode::FORBIDDEN, refusal::OTHER_DEVICE)),
+            Err(Denied::Busy) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, refusal::UNAVAILABLE)),
         }
     }
 
@@ -65,9 +78,24 @@ impl Gate {
     }
 }
 
-fn refuse(status: StatusCode, reason: &str) -> ErrorResponse {
+/// Runs something that may wait on a file, without holding up the connections that share this
+/// thread. Where the runtime has one thread only (the tests), it runs in place.
+fn off_the_runtime<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+fn refuse(status: StatusCode, reason: &'static str) -> ErrorResponse {
     let mut response = http::Response::new(Some(reason.to_string()));
     *response.status_mut() = status;
+    // In a header as well as in the body: a proxy on the way may hold the body back or wrap
+    // it, and the app is to tell its user why.
+    let headers = response.headers_mut();
+    headers.insert(REFUSAL_HEADER, http::HeaderValue::from_static(reason));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(reason.len()));
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain"));
     response
 }
 

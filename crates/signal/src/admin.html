@@ -75,7 +75,8 @@ const T = ko ? {
   kShared: "공용", kTaken: "기기 전용 · 등록됨", kFree: "기기 전용 · 아직 등록 안 됨", revoked: "폐기됨", never: "사용한 적 없음",
   revoke: "폐기", unbind: "묶음 풀기", show: "코드 보기", empty: "키가 없습니다. 키를 발급하기 전에는 아무도 이 서버를 쓸 수 없습니다.",
   askRevoke: n => `"${n}" 키를 폐기할까요? 이 키로 접속한 기기는 바로 끊기고 다시 쓸 수 없습니다.`,
-  askUnbind: n => `"${n}" 키의 기기 묶음을 풀까요? 다음에 이 코드를 등록하는 기기가 주인이 됩니다.`,
+  askUnbind: n => `"${n}" 키의 기기 묶음을 풀까요? 다음에 이 코드를 등록하는 기기가 주인이 됩니다. 코드가 남에게 보였을 수 있다면 풀지 말고 폐기하세요.`,
+  askPrune: "폐기한 키의 기록을 목록에서 지울까요?",
   locked: "이 화면은 서버에서 `lampodesk-signal admin-url`이 알려 주는 주소로 열어야 합니다.",
   ago: (n, u) => `${n}${{m:"분", h:"시간", d:"일"}[u]} 전`, now: "방금", from: a => ` · ${a}`, failed: "요청하지 못했습니다."
 } : {
@@ -87,7 +88,8 @@ const T = ko ? {
   kShared: "shared", kTaken: "device · taken", kFree: "device · not used yet", revoked: "revoked", never: "never used",
   revoke: "Revoke", unbind: "Untie", show: "Show code", empty: "No keys. Nobody can use this server until one is issued.",
   askRevoke: n => `Revoke the key "${n}"? Devices connected with it are dropped at once and it cannot be used again.`,
-  askUnbind: n => `Untie the key "${n}" from its device? The next device to enter its code becomes its owner.`,
+  askUnbind: n => `Untie the key "${n}" from its device? The next device to enter its code becomes its owner. If the code may have been seen by someone else, revoke it instead.`,
+  askPrune: "Remove the records of revoked keys from the list?",
   locked: "Open this page from the address `lampodesk-signal admin-url` prints on the server.",
   ago: (n, u) => `${n}${u} ago`, now: "just now", from: a => ` · ${a}`, failed: "The request did not go through."
 };
@@ -103,13 +105,22 @@ $("name").placeholder = T.name;
 // The token arrives in the part of the address that is never sent to a server or kept in its
 // log. It is taken out of the address bar at once and kept for this tab only.
 let token = "";
-try {
-  if (location.hash.length > 1) {
-    sessionStorage.setItem("lampodesk-admin", location.hash.slice(1));
-    history.replaceState(null, "", location.pathname);
-  }
-  token = sessionStorage.getItem("lampodesk-admin") || "";
-} catch (e) { token = location.hash.slice(1); }
+function takeToken() {
+  try {
+    if (location.hash.length > 1) {
+      sessionStorage.setItem("lampodesk-admin", location.hash.slice(1));
+      history.replaceState(null, "", location.pathname);
+    }
+    token = sessionStorage.getItem("lampodesk-admin") || "";
+  } catch (e) { token = location.hash.slice(1); }
+}
+takeToken();
+// A new address pasted into this tab, after the server was started again, is taken as well.
+window.addEventListener("hashchange", () => {
+  if (location.hash.length <= 1) return;
+  takeToken(); $("locked").hidden = true;
+  load().catch(e => { lock(); text("locked", e.message); });
+});
 
 function note(message, good) {
   const box = $("note");
@@ -191,7 +202,10 @@ $("copy").addEventListener("click", async () => {
 });
 $("hide").addEventListener("click", () => { $("code").hidden = true; text("code-text", ""); });
 $("refresh").addEventListener("click", () => load().catch(e => note(e.message)));
-$("prune").addEventListener("click", async () => { try { draw(await call("POST", "prune")); } catch (e) { note(e.message); } });
+$("prune").addEventListener("click", async () => {
+  if (!confirm(T.askPrune)) return;
+  try { draw(await call("POST", "prune")); } catch (e) { note(e.message); }
+});
 
 if (token) load().catch(e => { if ($("locked").hidden) { lock(); text("locked", e.message); } }); else lock();
 </script>

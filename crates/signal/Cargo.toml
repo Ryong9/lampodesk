@@ -8,6 +8,10 @@ license.workspace = true
 name = "lampodesk-signal"
 path = "src/main.rs"
 
+[target.'cfg(unix)'.dependencies]
+# Whose process this is, to compare with whose key file it is.
+libc = "0.2"
+
 [dependencies]
 lampodesk-enroll.workspace = true
 lampodesk-guard.workspace = true

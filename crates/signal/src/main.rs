@@ -236,7 +236,7 @@ impl State {
             Ok(bytes) => {
                 // Written beside the file and moved over it: a server that stops halfway
                 // through a write must not leave a file the next start cannot read.
-                let partial = path.with_extension("partial");
+                let partial = keys::beside(path, ".partial");
                 if let Err(e) = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path)) {
                     log::warn!("could not persist {}: {e}", path.display());
                 }
@@ -369,7 +369,12 @@ fn valid_device_id(id: &str) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        // At its most talkative the WebSocket library prints each request with its headers,
+        // and those carry the apps' keys. Whatever level was asked for, that part of the
+        // library only warns.
+        .filter_module("tungstenite::handshake", log::LevelFilter::Warn)
+        .init();
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Init { file, public_url, mode }) => return init(&file, &public_url, mode),
@@ -390,17 +395,19 @@ async fn main() -> Result<()> {
             Arc::new(access::Gate::new(Some(store)))
         }
         None => {
-            if !cli.listen.ip().is_loopback() {
-                log::warn!(
-                    "no --keys file: anybody who can reach {} can register machines here and ask for connections. \
-                     `lampodesk-signal init` makes the keys of a server that is to face a network",
-                    cli.listen
-                );
-            }
+            // Said for this machine's own address too: that is where a server behind a proxy
+            // listens, and the proxy lets in whoever asks.
+            log::warn!(
+                "no --keys file: this server serves anybody who can reach it, directly or through a proxy. That is for \
+                 testing. `lampodesk-signal init` makes the keys of a server that is to face a network"
+            );
             Arc::new(access::Gate::new(None))
         }
     };
 
+    if let (Some(keys), Some(state)) = (&cli.keys, &cli.state) {
+        anyhow::ensure!(keys != state, "--keys and --state name the same file; they are two different files");
+    }
     let mut state = State { state_file: cli.state.clone(), ..Default::default() };
     match &cli.state {
         Some(path) => match std::fs::read(path) {
@@ -433,17 +440,29 @@ async fn main() -> Result<()> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let Some(live) = gate.sweep() else { return };
+                // Reads and writes the key file: not on a thread the connections share.
+                let sweeper = gate.clone();
+                let Ok(Some(live)) = tokio::task::spawn_blocking(move || sweeper.sweep()).await else { return };
                 drop_revoked(&*state.lock().await, &live);
             }
         });
     }
 
+    if let (Some(keys_path), true) = (&cli.keys, cli.no_admin) {
+        admin::forget_token(keys_path);
+    }
     if let (Some(keys_path), false) = (&cli.keys, cli.no_admin) {
-        let token = admin::new_token(keys_path)?;
-        let page = Arc::new(admin::Admin::new(gate.clone(), state.clone(), token, cli.admin)?);
+        // The port first, the token after: a second server started by mistake fails here, and
+        // has not replaced the token of the one that is running.
         let admin_listener =
             TcpListener::bind(cli.admin).await.with_context(|| format!("bind {} for the administrator's page", cli.admin))?;
+        let token = admin::new_token(keys_path)?;
+        let page = Arc::new(admin::Admin::new(gate.clone(), state.clone(), token, cli.admin)?);
+        #[cfg(windows)]
+        log::warn!(
+            "on Windows the key file, its lock and the page's token take the permissions of their folder. Keep them in \
+             a folder only the server's account can read"
+        );
         log::info!(
             "the administrator's page is on {}; `lampodesk-signal admin-url --keys {}` prints the address to open",
             cli.admin,
@@ -875,7 +894,7 @@ mod tests {
         let (status, page_text) = http(addr, "GET", "/", &[("Host", &host)], "").await;
         assert_eq!(status, 200);
         assert!(page_text.contains("lampodesk") && !page_text.contains(&token));
-        assert_eq!(http(addr, "GET", "/", &[("Host", &local)], "").await.0, 200, "the same page by the name localhost");
+        assert_eq!(http(addr, "GET", "/", &[("Host", &local)], "").await.0, 403, "not by the name localhost, which may be another address");
         assert_eq!(http(addr, "GET", "/api/keys", &[("Host", &host)], "").await.0, 401);
         assert_eq!(http(addr, "GET", "/api/keys", &[("Host", &host), ("x-lampodesk-admin", "guess")], "").await.0, 401);
         // A page from elsewhere: by a name of its own for this address, or through the browser.

@@ -42,6 +42,9 @@ pub mod refusal {
     pub const OTHER_DEVICE: &str = "key-other-device";
     /// The request came from a web page.
     pub const ORIGIN: &str = "origin-not-allowed";
+    /// The server could not decide just now (its key file is busy or cannot be written). Not a
+    /// refusal of this app: asking again is right.
+    pub const UNAVAILABLE: &str = "unavailable";
 }
 
 /// A relay (TURN) server an app is to use, with the account to use it by.
