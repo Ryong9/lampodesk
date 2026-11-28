@@ -474,7 +474,7 @@ pub(crate) async fn run(
     let min = (config.host.min_bitrate_kbps as u64 * 1000).min(max);
     let bitrates = Bitrates { start: (config.host.start_bitrate_kbps as u64 * 1000).clamp(min, max), min, max };
     let Peer { pc, target_bitrate } =
-        peer::build_peer(&config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
+        peer::build_peer(&config.ice_servers, config.ice_relay_only, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
     // Anything below that fails before the session proper must not leave the connection open.
     let close_on_error = peer::CloseOnDrop::new(pc.clone());
 
@@ -687,7 +687,10 @@ pub(crate) async fn run(
                                 }
                                 // The attempt was refunded; from here on it is not a failure.
                                 let address = charged.take().unwrap_or_else(|| UNKNOWN_SOURCE.to_string());
-                                log::info!("[{session}] viewer authenticated");
+                                match peer::path(&pc).await {
+                                    Some(path) => log::info!("[{session}] viewer authenticated; the connection is {path}"),
+                                    None => log::info!("[{session}] viewer authenticated"),
+                                }
                                 if config.host.require_consent {
                                     let timeout_secs = CONSENT_TIMEOUT.as_secs() as u32;
                                     shared.consents.ask(&session, events_tx.clone());
@@ -1206,9 +1209,9 @@ mod tests {
         let (host_tx, mut host_events) = mpsc::unbounded_channel::<Event>();
         let (viewer_tx, mut viewer_events) = mpsc::unbounded_channel::<Event>();
         let Peer { pc: host, .. } =
-            peer::build_peer(&[], Arc::new(Handler { events: host_tx.clone() }), Bitrates::default()).await.unwrap();
+            peer::build_peer(&[], false, Arc::new(Handler { events: host_tx.clone() }), Bitrates::default()).await.unwrap();
         let Peer { pc: viewer, .. } =
-            peer::build_peer(&[], Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
+            peer::build_peer(&[], false, Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
         let control = host.create_data_channel(channel::CONTROL, None).await.unwrap();
         pump_channel(channel::CONTROL, control, host_tx, peer::message_room());
 

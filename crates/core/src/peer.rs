@@ -12,7 +12,8 @@ use rtc::peer_connection::configuration::interceptor_registry::{
 };
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
+use rtc::peer_connection::transport::RTCIceCandidateType;
 use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use webrtc::data_channel::DataChannel;
@@ -114,8 +115,46 @@ pub struct Peer {
 /// Builds a peer connection with H.264 video, NACK/RTCP reports and send-side congestion
 /// control (transport-wide feedback + Google Congestion Control). Both ends must register the
 /// same extensions for the feedback loop to work, so both use this function.
+/// How the two ends reached each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    /// What kind of address each end is using: its own, the one a NAT gave it, or a relay's.
+    pub local: &'static str,
+    pub remote: &'static str,
+}
+
+impl Path {
+    /// Whether the picture and the input travel through a relay server.
+    pub fn relayed(&self) -> bool {
+        self.local == "relay" || self.remote == "relay"
+    }
+}
+
+impl std::fmt::Display for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = if self.relayed() { "relayed" } else { "direct" };
+        write!(f, "{how} (this end: {}, the other: {})", self.local, self.remote)
+    }
+}
+
+fn candidate_kind(kind: RTCIceCandidateType) -> &'static str {
+    match kind {
+        RTCIceCandidateType::Host => "own address",
+        RTCIceCandidateType::Srflx | RTCIceCandidateType::Prflx => "address behind NAT",
+        RTCIceCandidateType::Relay => "relay",
+        _ => "unknown",
+    }
+}
+
+/// The path a connected peer connection is using, once it has one.
+pub async fn path(pc: &Arc<dyn webrtc::peer_connection::PeerConnection>) -> Option<Path> {
+    let pair = pc.sctp().await?.transport().ice_transport().get_selected_candidate_pair().await.ok()??;
+    Some(Path { local: candidate_kind(pair.local().typ), remote: candidate_kind(pair.remote().typ) })
+}
+
 pub async fn build_peer(
     ice_servers: &[IceServer],
+    relay_only: bool,
     handler: Arc<dyn PeerConnectionEventHandler>,
     bitrates: Bitrates,
 ) -> Result<Peer> {
@@ -144,6 +183,7 @@ pub async fn build_peer(
                 })
                 .collect(),
         )
+        .with_ice_transport_policy(if relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All })
         .build();
 
     // The library gives a candidate pair seven checks 200 ms apart and then writes it off for

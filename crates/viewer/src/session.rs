@@ -263,8 +263,13 @@ pub async fn run(
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
     let room = peer::message_room();
     let Peer { pc, .. } =
-        peer::build_peer(&params.config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), Bitrates::default())
-            .await?;
+        peer::build_peer(
+            &params.config.ice_servers,
+            params.config.ice_relay_only,
+            Arc::new(Handler { events: events_tx.clone() }),
+            Bitrates::default(),
+        )
+        .await?;
     pc.add_transceiver_from_kind(
         RtpCodecKind::Video,
         Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, ..Default::default() }),
@@ -476,6 +481,14 @@ pub async fn run(
                                     host_name = format!("{named} ({pretty_id})");
                                 }
                                 log::info!("authenticated with {host_name} [{}]", shown(&ok.os));
+                                if let Some(path) = peer::path(&pc).await {
+                                    log::info!("the connection is {path}");
+                                    // Said in the title for as long as the session lasts: a
+                                    // relayed session is slower, and that is why.
+                                    if path.relayed() {
+                                        host_name.push_str(" · relayed");
+                                    }
+                                }
                                 status(host_name.clone(), Link::Connected);
                                 let to_session = clipboard_tx.clone();
                                 match ClipboardSync::start(move |text| {

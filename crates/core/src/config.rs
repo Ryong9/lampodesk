@@ -24,6 +24,11 @@ pub struct Config {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub device_secret: String,
     pub ice_servers: Vec<IceServer>,
+    /// Connect through a relay only, never directly. Slower, and it needs a relay among
+    /// `ice_servers`; it is there for trying a relay out from a network where a direct
+    /// connection would win, and for not showing the other side this machine's addresses.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ice_relay_only: bool,
     pub host: HostConfig,
     pub viewer: ViewerConfig,
 }
@@ -95,6 +100,7 @@ impl Default for Config {
                 credential: String::new(),
                 from_code: false,
             }],
+            ice_relay_only: false,
             host: HostConfig::default(),
             viewer: ViewerConfig::default(),
         }
