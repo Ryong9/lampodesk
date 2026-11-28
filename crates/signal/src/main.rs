@@ -8,7 +8,10 @@
 //! It speaks plain WebSocket. Put it behind a TLS-terminating reverse proxy (Caddy, nginx) to
 //! serve `wss://`.
 
-use std::collections::HashMap;
+mod access;
+mod keys;
+
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
 use lampodesk_proto::SignalMsg;
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
@@ -46,15 +49,82 @@ const MAX_QUEUED_BYTES: usize = 512 * 1024;
 /// How long the last messages for a client that has gone get to be written out.
 const WRITER_GRACE: Duration = Duration::from_secs(5);
 
+/// How often the keys' file is looked at for keys revoked since, and written with when keys were
+/// last used. A connection whose key was revoked is dropped within this time.
+const KEY_SWEEP: Duration = Duration::from_secs(15);
+
 #[derive(Parser)]
-#[command(name = "lampodesk-signal", about = "lampodesk rendezvous server")]
+#[command(name = "lampodesk-signal", about = "lampodesk rendezvous server", version)]
 struct Cli {
-    /// Address to listen on.
-    #[arg(long, default_value = "0.0.0.0:8443")]
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// Address to listen on. The default is this machine only: the server speaks plain
+    /// WebSocket and belongs behind a TLS proxy. Name another address to face a network.
+    #[arg(long, default_value = "127.0.0.1:8443")]
     listen: SocketAddr,
     /// File that remembers which token owns which device id across restarts.
     #[arg(long)]
     state: Option<PathBuf>,
+    /// The key file made by `init`. With it, only apps that show one of its keys are served.
+    /// Without it, anybody is: that is for testing.
+    #[arg(long)]
+    keys: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Set up the keys of a new server: makes the key file, and with `--mode shared` the one
+    /// key and its connection code.
+    Init {
+        /// Where the key file goes. It must not exist yet.
+        #[arg(long)]
+        file: PathBuf,
+        /// Where apps will reach this server, e.g. wss://signal.example.com. It goes into
+        /// every connection code.
+        #[arg(long)]
+        public_url: String,
+        /// One key for everybody, or a key for each device.
+        #[arg(long, value_enum)]
+        mode: KeyMode,
+    },
+    /// Issue, list and revoke keys. Works on the key file, beside a running server or not.
+    Key {
+        /// The key file made by `init`.
+        #[arg(long)]
+        file: PathBuf,
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KeyMode {
+    /// One key that every app uses.
+    Shared,
+    /// A key for each device, issued one at a time.
+    PerDevice,
+}
+
+#[derive(Subcommand)]
+enum KeyAction {
+    /// Make a key and print its connection code. A device key's code is printed this once.
+    Add {
+        /// Whose key it is, e.g. "Kim's laptop".
+        name: String,
+        /// Make a key any number of devices can use, instead of one that belongs to a device.
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Show the keys: who, which kind, whether a device has taken it, when it was last used.
+    List,
+    /// Stop a key from letting anything in, for good.
+    Revoke { id: String },
+    /// Let a device key be taken by the next device that shows it.
+    Unbind { id: String },
+    /// Print the connection code of a shared key again.
+    Code { id: String },
+    /// Remove the records of revoked keys.
+    Prune,
 }
 
 type ConnId = u64;
@@ -68,12 +138,28 @@ struct Tx {
     queued: Arc<AtomicUsize>,
     /// Told when this client did not take its own answers and is to be dropped.
     overflowed: Arc<Notify>,
+    /// The key this client was let in by, on a server that keeps keys.
+    key: Option<String>,
+    /// Told when that key was revoked.
+    revoked: Arc<Notify>,
 }
 
 impl Tx {
+    #[cfg(test)]
     fn new() -> (Self, mpsc::Receiver<String>) {
+        Self::with_key(None)
+    }
+
+    fn with_key(key: Option<String>) -> (Self, mpsc::Receiver<String>) {
         let (queue, rx) = mpsc::channel(OUTGOING_QUEUE);
-        (Self { queue, queued: Arc::new(AtomicUsize::new(0)), overflowed: Arc::new(Notify::new()) }, rx)
+        let tx = Self {
+            queue,
+            queued: Arc::new(AtomicUsize::new(0)),
+            overflowed: Arc::new(Notify::new()),
+            key,
+            revoked: Arc::new(Notify::new()),
+        };
+        (tx, rx)
     }
 
     /// Queues a message for this client if there is room for it. This is for what somebody else
@@ -169,6 +255,86 @@ impl State {
     }
 }
 
+fn init(file: &std::path::Path, public_url: &str, mode: KeyMode) -> Result<()> {
+    let (_, code) = keys::Store::create(file, public_url, matches!(mode, KeyMode::Shared))?;
+    println!("Key file: {}", file.display());
+    println!("Start the server with: lampodesk-signal --keys {}", file.display());
+    match code {
+        Some(code) => {
+            println!();
+            println!("One key for everybody. Enter this connection code in each app:");
+            println!("{code}");
+            println!();
+            println!("Whoever has the code can use this server. `key list` shows the key, `key code` prints the code again.");
+        }
+        None => {
+            println!();
+            println!("A key for each device. Issue one with:");
+            println!("  lampodesk-signal key --file {} add \"<whose device>\"", file.display());
+        }
+    }
+    Ok(())
+}
+
+/// How long ago, in the largest unit that fits.
+fn ago(then: u64, now: u64) -> String {
+    let seconds = now.saturating_sub(then);
+    match seconds {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", seconds / 60),
+        3600..=86_399 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86_400),
+    }
+}
+
+fn key_command(file: &std::path::Path, action: KeyAction) -> Result<()> {
+    let mut store = keys::Store::open(file)?;
+    match action {
+        KeyAction::Add { name, shared } => {
+            let kind = if shared { keys::Kind::Shared } else { keys::Kind::Device };
+            let (record, code) = store.add(&name, kind)?;
+            println!("Key {} for \"{}\". Its connection code:", record.id, record.name);
+            println!("{code}");
+            if kind == keys::Kind::Device {
+                println!();
+                println!("This code is shown this once. It works on the first device that enters it, and on no other.");
+            }
+        }
+        KeyAction::List => {
+            println!("Server: {}", store.public_url());
+            let keys = store.list();
+            if keys.is_empty() {
+                println!("No keys. This server lets nobody in until one is added.");
+            }
+            let now = keys::now();
+            for key in keys {
+                let kind = match key.kind {
+                    keys::Kind::Shared => "shared",
+                    keys::Kind::Device if key.bound() => "device, taken",
+                    keys::Kind::Device => "device, not used yet",
+                };
+                let used = match (&key.last_used, &key.last_addr) {
+                    (Some(at), Some(addr)) => format!("last used {} from {addr}", ago(*at, now)),
+                    _ => "never used".into(),
+                };
+                let state = if key.revoked { "REVOKED  " } else { "" };
+                println!("{}  {state}{}  ({kind}; made {}; {used})", key.id, key.name, ago(key.created, now));
+            }
+        }
+        KeyAction::Revoke { id } => {
+            let record = store.revoke(&id)?;
+            println!("Key {} (\"{}\") is revoked. A running server drops its connections within {}s.", record.id, record.name, KEY_SWEEP.as_secs());
+        }
+        KeyAction::Unbind { id } => {
+            let record = store.unbind(&id)?;
+            println!("Key {} (\"{}\") belongs to the next device that enters its code.", record.id, record.name);
+        }
+        KeyAction::Code { id } => println!("{}", store.code(&id)?),
+        KeyAction::Prune => println!("Removed the records of {} revoked keys.", store.prune()?),
+    }
+    Ok(())
+}
+
 fn token_hash(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -186,8 +352,31 @@ fn valid_device_id(id: &str) -> bool {
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Init { file, public_url, mode }) => return init(&file, &public_url, mode),
+        Some(Command::Key { file, action }) => return key_command(&file, action),
+        None => {}
+    }
     // It holds a few hundred bytes for each machine it knows of and each connection.
     lampodesk_guard::watch("lampodesk-signal", 1024);
+
+    let gate = match &cli.keys {
+        Some(path) => {
+            let mut store = keys::Store::open(path)?;
+            log::info!("serving apps that show one of {} keys from {}", store.live().len(), path.display());
+            Arc::new(access::Gate::new(Some(store)))
+        }
+        None => {
+            if !cli.listen.ip().is_loopback() {
+                log::warn!(
+                    "no --keys file: anybody who can reach {} can register machines here and ask for connections. \
+                     `lampodesk-signal init` makes the keys of a server that is to face a network",
+                    cli.listen
+                );
+            }
+            Arc::new(access::Gate::new(None))
+        }
+    };
 
     let mut state = State { state_file: cli.state.clone(), ..Default::default() };
     match &cli.state {
@@ -212,6 +401,21 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(cli.listen).await.with_context(|| format!("bind {}", cli.listen))?;
     log::info!("listening on ws://{}", cli.listen);
 
+    // Keys revoked while their apps are connected: the connection is ended, not left until it
+    // happens to drop. A host keeps one open for days.
+    {
+        let (gate, state) = (gate.clone(), state.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(KEY_SWEEP);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(live) = gate.sweep() else { return };
+                drop_revoked(&*state.lock().await, &live);
+            }
+        });
+    }
+
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         // A failed accept is the system being short of something, sockets as a rule. That passes;
@@ -228,28 +432,47 @@ async fn main() -> Result<()> {
             log::debug!("{addr}: turned away, {MAX_CONNECTIONS} connections are open");
             continue;
         };
-        let state = state.clone();
+        let (state, gate) = (state.clone(), gate.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(e) = serve(stream, addr, state).await {
+            if let Err(e) = serve(stream, addr, state, gate).await {
                 log::debug!("{addr}: {e:#}");
             }
         });
     }
 }
 
-async fn serve(stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<State>>) -> Result<()> {
+/// Tells every connection that was let in by a key no longer in `live` to end.
+fn drop_revoked(state: &State, live: &HashSet<String>) {
+    for tx in state.conns.values() {
+        if tx.key.as_ref().is_some_and(|key| !live.contains(key)) {
+            tx.revoked.notify_one();
+        }
+    }
+}
+
+async fn serve(stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<State>>, gate: Arc<access::Gate>) -> Result<()> {
     stream.set_nodelay(true).ok();
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_async_with_config(stream, Some(config)))
-        .await
-        .context("no handshake in time")??;
+    // Decided on the request itself: a caller that is refused never becomes a connection.
+    let mut key = None;
+    let admit = |request: &access::Request, response: access::Response| {
+        key = gate.admit(request, addr)?;
+        Ok(response)
+    };
+    let ws = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::accept_hdr_async_with_config(stream, admit, Some(config)),
+    )
+    .await
+    .context("no handshake in time")??;
     let (mut sink, mut source) = ws.split();
 
-    let (tx, mut rx) = Tx::new();
+    let (tx, mut rx) = Tx::with_key(key);
     let overflowed = tx.overflowed.clone();
+    let revoked = tx.revoked.clone();
     let queued = tx.queued.clone();
     let id = {
         let mut st = state.lock().await;
@@ -274,6 +497,7 @@ async fn serve(stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<State>>) ->
         loop {
             let next = tokio::select! {
                 _ = overflowed.notified() => anyhow::bail!("not reading what it is sent"),
+                _ = revoked.notified() => anyhow::bail!("its key was revoked"),
                 next = tokio::time::timeout(IDLE_TIMEOUT, source.next()) => next,
             };
             let frame = match next {
@@ -446,6 +670,139 @@ mod tests {
         assert_eq!(state.hosts.get("123456789"), Some(&1));
         assert!(state.conns.contains_key(&1));
         assert!(tokio::time::timeout(Duration::from_millis(20), host.overflowed.notified()).await.is_err());
+    }
+
+    /// A server on a port of its own, serving until the test ends.
+    async fn serving(gate: access::Gate) -> (String, Arc<Mutex<State>>, Arc<access::Gate>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (state, gate) = (Arc::new(Mutex::new(State::default())), Arc::new(gate));
+        let (accept_state, accept_gate) = (state.clone(), gate.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, addr)) = listener.accept().await {
+                tokio::spawn(serve(stream, addr, accept_state.clone(), accept_gate.clone()));
+            }
+        });
+        (url, state, gate)
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+    /// Connects as an app would, with the headers given. Err is the status and the reason the
+    /// server refused with.
+    async fn connect(url: &str, headers: &[(&'static str, String)]) -> Result<Client, (u16, String)> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Error;
+
+        let mut request = url.into_client_request().unwrap();
+        for (name, value) in headers {
+            request.headers_mut().insert(*name, value.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((client, _)) => Ok(client),
+            Err(Error::Http(response)) => {
+                let body = response.body().as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+                Err((response.status().as_u16(), body.unwrap_or_default()))
+            }
+            Err(other) => panic!("neither connected nor refused: {other}"),
+        }
+    }
+
+    async fn registers(client: &mut Client, device_id: &str) -> bool {
+        let register = SignalMsg::Register { device_id: device_id.into(), token: "t".repeat(32) };
+        client.send(Message::text(register.to_json())).await.unwrap();
+        loop {
+            match client.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    return matches!(SignalMsg::from_json(text.as_str()).unwrap(), SignalMsg::Registered);
+                }
+                Some(Ok(_)) => continue,
+                _ => return false,
+            }
+        }
+    }
+
+    fn key_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lampodesk-signal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("keys.json")
+    }
+
+    #[tokio::test]
+    async fn a_server_without_keys_serves_anybody_but_a_web_page() {
+        let (url, _, _) = serving(access::Gate::new(None)).await;
+        let mut app = connect(&url, &[]).await.expect("an app is let in");
+        assert!(registers(&mut app, "111-111-111").await);
+        // An app that was given a key for some other server is not turned away for showing it.
+        let key = lampodesk_enroll::key_header_value(&lampodesk_enroll::new_secret());
+        assert!(connect(&url, &[("authorization", key)]).await.is_ok());
+
+        let refused = connect(&url, &[("origin", "https://evil.example".into())]).await.unwrap_err();
+        assert_eq!(refused, (403, "origin-not-allowed".into()));
+    }
+
+    #[tokio::test]
+    async fn a_server_with_keys_serves_the_device_a_key_belongs_to() {
+        use lampodesk_enroll::{key_header_value, new_secret, ConnectionCode};
+
+        let path = key_file("device");
+        let (mut store, _) = keys::Store::create(&path, "wss://signal.example.com", false).unwrap();
+        let (record, code) = store.add("a", keys::Kind::Device).unwrap();
+        let key = key_header_value(&ConnectionCode::decode(&code).unwrap().key);
+        let (url, state, gate) = serving(access::Gate::new(Some(store))).await;
+        let with = |device: &str| vec![("authorization", key.clone()), ("x-lampodesk-device", device.to_string())];
+        let (mine, theirs) = (new_secret(), new_secret());
+
+        assert_eq!(connect(&url, &[]).await.unwrap_err(), (401, "key-required".into()));
+        assert_eq!(
+            connect(&url, &[("authorization", key_header_value(&new_secret()))]).await.unwrap_err(),
+            (401, "key-invalid".into())
+        );
+        // Whoever is refused has left nothing behind.
+        assert!(state.lock().await.conns.is_empty());
+
+        // The device that enrols, as its host and as its viewer at once.
+        let mut host = connect(&url, &with(&mine)).await.expect("the first device is let in");
+        assert!(registers(&mut host, "222-222-222").await);
+        let _viewer = connect(&url, &with(&mine)).await.expect("and again, from the same device");
+        assert_eq!(connect(&url, &with(&theirs)).await.unwrap_err(), (403, "key-other-device".into()));
+
+        // Revoked while connected: the connections end, and the key lets nothing in.
+        let mut command = keys::Store::open(&path).unwrap();
+        command.revoke(&record.id).unwrap();
+        drop_revoked(&*state.lock().await, &gate.sweep().unwrap());
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(frame)) = host.next().await {
+                if frame.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the host's connection was not ended");
+        assert_eq!(connect(&url, &with(&mine)).await.unwrap_err(), (401, "key-invalid".into()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.lock().await.hosts.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the revoked device's host is off the server");
+    }
+
+    #[tokio::test]
+    async fn a_shared_key_serves_every_device_that_has_it() {
+        use lampodesk_enroll::{key_header_value, new_secret, ConnectionCode};
+
+        let path = key_file("shared");
+        let (store, code) = keys::Store::create(&path, "wss://signal.example.com", true).unwrap();
+        let key = key_header_value(&ConnectionCode::decode(&code.unwrap()).unwrap().key);
+        let (url, _, _) = serving(access::Gate::new(Some(store))).await;
+        for _ in 0..3 {
+            let device = new_secret();
+            assert!(connect(&url, &[("authorization", key.clone()), ("x-lampodesk-device", device)]).await.is_ok());
+        }
+        assert_eq!(connect(&url, &[]).await.unwrap_err(), (401, "key-required".into()));
     }
 
     #[tokio::test]
