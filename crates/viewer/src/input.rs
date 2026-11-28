@@ -43,6 +43,14 @@ pub fn usb_code(key: PhysicalKey) -> Option<u32> {
     Some(((page as u32) << 16) | map.usb as u32)
 }
 
+const USB_LANG1: u32 = 0x07_0090;
+const USB_LANG2: u32 = 0x07_0091;
+
+/// The Hangul/English and Hanja keys.
+fn is_language_key(usb: u32) -> bool {
+    matches!(usb, USB_LANG1 | USB_LANG2)
+}
+
 /// Key-up and repeat use the usage chosen at key-down, even if the input layout changes.
 #[derive(Default)]
 pub struct HeldKeys(HashMap<PhysicalKey, u32>);
@@ -62,11 +70,18 @@ impl HeldKeys {
             usb
         } else if repeat {
             let Some(&usb) = self.0.get(&physical) else { return };
+            // A language key is a switch, not a key that types: every press the host is told
+            // of turns the input source over. Held a little long (where right Alt is the
+            // Hangul key, Windows repeats it after half a second), it would turn it over and
+            // back again.
+            if is_language_key(usb) {
+                return;
+            }
             usb
         } else {
             let mapped = match (macos_host, logical) {
-                (true, Key::Named(NamedKey::HangulMode)) => Some(0x07_0090),
-                (true, Key::Named(NamedKey::HanjaMode)) => Some(0x07_0091),
+                (true, Key::Named(NamedKey::HangulMode)) => Some(USB_LANG1),
+                (true, Key::Named(NamedKey::HanjaMode)) => Some(USB_LANG2),
                 _ => usb_code(physical),
             };
             // Some language keys have no key-up. A new press can have a different meaning.
@@ -142,8 +157,29 @@ mod tests {
         ] {
             keys.update(physical, &Key::Named(logical), down, repeat, true, |k| sent.push((k.usb, k.down)));
         }
-        assert_eq!(sent, [(0x07_0090, true), (0x07_0090, true), (0x07_0090, false)]);
+        // The repeat is not sent: to the host every press of this key is a switch.
+        assert_eq!(sent, [(0x07_0090, true), (0x07_0090, false)]);
         assert_eq!(keys.into_usages().count(), 0);
+    }
+
+    #[test]
+    fn an_ordinary_key_repeats_and_a_language_key_does_not() {
+        for (physical, logical, macos, expected) in [
+            // Right Alt as itself repeats, as every key did before.
+            (KeyCode::AltRight, NamedKey::Alt, true, vec![(0x07_00e6, true), (0x07_00e6, true), (0x07_00e6, true), (0x07_00e6, false)]),
+            // Right Alt as the Hangul key, held: one press reaches a Mac host.
+            (KeyCode::AltRight, NamedKey::HangulMode, true, vec![(0x07_0090, true), (0x07_0090, false)]),
+            (KeyCode::ControlRight, NamedKey::HanjaMode, true, vec![(0x07_0091, true), (0x07_0091, false)]),
+            // A Windows host gets the key by its place, repeats and all.
+            (KeyCode::AltRight, NamedKey::HangulMode, false, vec![(0x07_00e6, true), (0x07_00e6, true), (0x07_00e6, true), (0x07_00e6, false)]),
+        ] {
+            let mut keys = HeldKeys::default();
+            let mut sent = Vec::new();
+            for (down, repeat) in [(true, false), (true, true), (true, true), (false, false)] {
+                keys.update(physical.into(), &Key::Named(logical), down, repeat, macos, |k| sent.push((k.usb, k.down)));
+            }
+            assert_eq!(sent, expected, "{physical:?}, {logical:?}, macOS={macos}");
+        }
     }
 
     #[test]
