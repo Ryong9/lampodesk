@@ -16,6 +16,9 @@ anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 futures-util.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 log.workspace = true
 rand.workspace = true
 serde.workspace = true

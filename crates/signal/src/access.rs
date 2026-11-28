@@ -24,7 +24,7 @@ impl Gate {
         Self { keys: keys.map(Mutex::new) }
     }
 
-    fn store(&self) -> Option<std::sync::MutexGuard<'_, Store>> {
+    pub(crate) fn store(&self) -> Option<std::sync::MutexGuard<'_, Store>> {
         // A check that panicked half way leaves keys that are still the keys.
         self.keys.as_ref().map(|keys| keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }

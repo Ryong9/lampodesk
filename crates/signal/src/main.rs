@@ -9,6 +9,7 @@
 //! serve `wss://`.
 
 mod access;
+mod admin;
 mod keys;
 
 use std::collections::{HashMap, HashSet};
@@ -69,6 +70,14 @@ struct Cli {
     /// Without it, anybody is: that is for testing.
     #[arg(long)]
     keys: Option<PathBuf>,
+    /// Where the administrator's page for the keys is served. An address of this machine only;
+    /// reach it from elsewhere through an SSH port forward. `lampodesk-signal admin-url` prints
+    /// the address to open.
+    #[arg(long, default_value = "127.0.0.1:8444")]
+    admin: SocketAddr,
+    /// Do not serve the administrator's page. Keys are then managed with `key` commands.
+    #[arg(long)]
+    no_admin: bool,
 }
 
 #[derive(Subcommand)]
@@ -86,6 +95,16 @@ enum Command {
         /// One key for everybody, or a key for each device.
         #[arg(long, value_enum)]
         mode: KeyMode,
+    },
+    /// Print the address of the administrator's page of a running server. Whoever opens it can
+    /// issue and revoke keys.
+    AdminUrl {
+        /// The key file the server was started with.
+        #[arg(long)]
+        keys: PathBuf,
+        /// The address the server was told to serve the page on.
+        #[arg(long, default_value = "127.0.0.1:8444")]
+        admin: SocketAddr,
     },
     /// Issue, list and revoke keys. Works on the key file, beside a running server or not.
     Key {
@@ -355,6 +374,10 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Init { file, public_url, mode }) => return init(&file, &public_url, mode),
         Some(Command::Key { file, action }) => return key_command(&file, action),
+        Some(Command::AdminUrl { keys, admin }) => {
+            println!("{}", admin::url(&keys, admin)?);
+            return Ok(());
+        }
         None => {}
     }
     // It holds a few hundred bytes for each machine it knows of and each connection.
@@ -414,6 +437,19 @@ async fn main() -> Result<()> {
                 drop_revoked(&*state.lock().await, &live);
             }
         });
+    }
+
+    if let (Some(keys_path), false) = (&cli.keys, cli.no_admin) {
+        let token = admin::new_token(keys_path)?;
+        let page = Arc::new(admin::Admin::new(gate.clone(), state.clone(), token, cli.admin)?);
+        let admin_listener =
+            TcpListener::bind(cli.admin).await.with_context(|| format!("bind {} for the administrator's page", cli.admin))?;
+        log::info!(
+            "the administrator's page is on {}; `lampodesk-signal admin-url --keys {}` prints the address to open",
+            cli.admin,
+            keys_path.display()
+        );
+        tokio::spawn(admin::serve(admin_listener, page));
     }
 
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -789,6 +825,110 @@ mod tests {
         })
         .await
         .expect("the revoked device's host is off the server");
+    }
+
+    /// One request to the administrator's page, as a browser or anything else would make it.
+    async fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut request = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let status = answer.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+        (status, answer.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn the_administrators_page_answers_its_owner_and_nobody_else() {
+        use lampodesk_enroll::{key_header_value, new_secret, ConnectionCode};
+
+        let path = key_file("admin");
+        let (store, _) = keys::Store::create(&path, "wss://signal.example.com", false).unwrap();
+        let (url, state, gate) = serving(access::Gate::new(Some(store))).await;
+        let token = admin::new_token(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let page = Arc::new(admin::Admin::new(gate.clone(), state.clone(), token.clone(), addr).unwrap());
+        tokio::spawn(admin::serve(listener, page));
+        let host = addr.to_string();
+        let local = format!("localhost:{}", addr.port());
+        let own = [("Host", host.as_str()), ("x-lampodesk-admin", token.as_str())];
+
+        // The token is its owner's alone, and the address to open carries it after the '#'.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(admin::token_path(&path)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(admin::url(&path, addr).unwrap(), format!("http://{addr}/#{token}"));
+        assert!(admin::Admin::new(gate.clone(), state.clone(), token.clone(), "0.0.0.0:8444".parse().unwrap()).is_err());
+
+        // The page itself is not a secret and holds none; what it asks for is.
+        let (status, page_text) = http(addr, "GET", "/", &[("Host", &host)], "").await;
+        assert_eq!(status, 200);
+        assert!(page_text.contains("lampodesk") && !page_text.contains(&token));
+        assert_eq!(http(addr, "GET", "/", &[("Host", &local)], "").await.0, 200, "the same page by the name localhost");
+        assert_eq!(http(addr, "GET", "/api/keys", &[("Host", &host)], "").await.0, 401);
+        assert_eq!(http(addr, "GET", "/api/keys", &[("Host", &host), ("x-lampodesk-admin", "guess")], "").await.0, 401);
+        // A page from elsewhere: by a name of its own for this address, or through the browser.
+        let rebound = [("Host", "evil.example:8444"), ("x-lampodesk-admin", token.as_str())];
+        assert_eq!(http(addr, "GET", "/api/keys", &rebound, "").await.0, 403);
+        let cross = [("Host", host.as_str()), ("Origin", "https://evil.example"), ("x-lampodesk-admin", token.as_str())];
+        assert_eq!(http(addr, "POST", "/api/keys", &cross, r#"{"name":"x"}"#).await.0, 403);
+        assert_eq!(http(addr, "GET", "/", &[], "").await.0, 403, "no Host is nobody's page");
+        assert_eq!(http(addr, "GET", "/api/nothing", &own, "").await.0, 404);
+        assert_eq!(http(addr, "POST", "/api/keys", &own, &format!(r#"{{"name":"{}"}}"#, "x".repeat(8000))).await.0, 413);
+        assert_eq!(http(addr, "POST", "/api/keys", &own, r#"{"name":""}"#).await.0, 400);
+        assert!(keys::Store::open(&path).unwrap().list().is_empty(), "none of that made a key");
+
+        // Issued from the page, a key is listed without anything it could be worked out from.
+        let (status, issued) = http(addr, "POST", "/api/keys", &own, r#"{"name":"Kim's laptop"}"#).await;
+        assert_eq!(status, 200);
+        let issued: serde_json::Value = serde_json::from_str(&issued).unwrap();
+        let code = ConnectionCode::decode(issued["code"].as_str().unwrap()).unwrap();
+        assert_eq!(code.signal_url, "wss://signal.example.com");
+        let id = issued["id"].as_str().unwrap().to_string();
+        let (_, list) = http(addr, "GET", "/api/keys", &own, "").await;
+        assert!(list.contains("Kim's laptop") && !list.contains(&code.key) && !list.contains("hash"), "{list}");
+        assert_eq!(http(addr, "GET", &format!("/api/keys/{id}/code"), &own, "").await.0, 400, "a device key's code is shown once");
+
+        // The device enrols; revoking from the page ends its connection at once.
+        let device = new_secret();
+        let headers = [("authorization", key_header_value(&code.key)), ("x-lampodesk-device", device)];
+        let mut app = connect(&url, &headers).await.expect("the key issued from the page lets its device in");
+        let (_, list) = http(addr, "GET", "/api/keys", &own, "").await;
+        assert!(list.contains(r#""taken":true"#), "{list}");
+        assert_eq!(http(addr, "POST", &format!("/api/keys/{id}/revoke"), &own, "").await.0, 200);
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(frame)) = app.next().await {
+                if frame.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the revoked key's connection was not ended");
+        assert_eq!(connect(&url, &headers).await.unwrap_err(), (401, "key-invalid".into()));
+
+        // A shared key's code can be asked for again; untying is for device keys.
+        let (_, shared) = http(addr, "POST", "/api/keys", &own, r#"{"name":"everyone","shared":true}"#).await;
+        let shared: serde_json::Value = serde_json::from_str(&shared).unwrap();
+        let shared_id = shared["id"].as_str().unwrap();
+        let (status, again) = http(addr, "GET", &format!("/api/keys/{shared_id}/code"), &own, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&again).unwrap()["code"], shared["code"]);
+        assert_eq!(http(addr, "POST", &format!("/api/keys/{shared_id}/unbind"), &own, "").await.0, 400);
+        let (status, pruned) = http(addr, "POST", "/api/prune", &own, "").await;
+        assert_eq!(status, 200);
+        assert!(!pruned.contains("Kim's laptop") && pruned.contains("everyone"));
     }
 
     #[tokio::test]
