@@ -200,7 +200,12 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
     while !control.stopped() {
         let paused = control.paused();
         let mut rebuild = false;
-        match stage.capture.wait(if paused { PAUSE_WAIT } else { IDLE_WAIT }) {
+        let mut wait = if paused { PAUSE_WAIT } else { IDLE_WAIT };
+        if settings.constant_rate && !paused {
+            // Up in time for the next picture that is owed, not up to a whole wait late.
+            wait = wait.min(frame_interval.saturating_sub(last_feed.elapsed())).max(Duration::from_micros(200));
+        }
+        match stage.capture.wait(wait) {
             Wake::Frame(frame) => {
                 newest = Some(frame);
                 dirty = true;
@@ -263,7 +268,7 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
 
         let Some(frame) = newest.as_mut() else { continue };
         // For measuring only: the same picture again, as if the screen had changed.
-        let synthetic = settings.constant_rate && !dirty && last_feed.elapsed() >= frame_interval.mul_f64(0.9);
+        let synthetic = settings.constant_rate && !dirty && last_feed.elapsed() >= frame_interval;
         if !dirty && !force_keyframe && !synthetic {
             continue;
         }
@@ -271,6 +276,9 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
             // An old picture sent now shows the screen as it is now.
             frame.capture_us = lampodesk_core::clock::now_us();
         }
+        // Counted from before the encoder's work, so that the pace does not depend on how long
+        // that takes.
+        last_feed = Instant::now();
 
         match stage.encoder.encode(&frame.picture, frame.capture_us, force_keyframe)? {
             Some(encoded) => {
@@ -286,7 +294,6 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
             None => log::debug!("the encoder left a frame out"),
         }
         dirty = false;
-        last_feed = Instant::now();
     }
     Ok(())
 }
