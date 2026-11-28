@@ -137,6 +137,9 @@ pub struct Controller {
     settings_note: Option<Note>,
     new_password: String,
     new_password_again: String,
+    /// A connection code being entered. Kept out of sight like a password: whoever reads it
+    /// off the screen can use the server.
+    connection_code: String,
     /// A password the agent generated, on show until dismissed.
     generated: Option<String>,
     password_note: Option<Note>,
@@ -177,6 +180,7 @@ impl Controller {
             settings_note: None,
             new_password: String::new(),
             new_password_again: String::new(),
+            connection_code: String::new(),
             generated: None,
             password_note: None,
             home_note: None,
@@ -296,6 +300,15 @@ impl Controller {
             Outcome::Done(Done::SettingsSaved) => {
                 self.draft = None;
                 self.settings_note = Some(Note::good(self.t("저장했습니다.", "Saved.")));
+            }
+            Outcome::Done(Done::Enrolled) => {
+                self.connection_code.clear();
+                // The server's address changed with it; the form starts again from what is saved.
+                self.draft = None;
+                self.settings_note = Some(Note::good(self.t(
+                    "연결 코드를 등록했습니다. 이제 이 서버를 씁니다.",
+                    "The connection code was taken. This app now uses that server.",
+                )));
             }
             Outcome::Done(Done::PasswordChanged) => {
                 self.new_password.clear();
@@ -727,11 +740,38 @@ impl Controller {
         card(ui, |ui| {
             ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
             ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
-            ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
+            if saved.enrolled {
+                // The address came with a key. Changed on its own, the key would be sent
+                // wherever the new address pointed, so it is shown and not edited.
+                ui.label(RichText::new(&saved.signal_url).monospace());
+                muted(ui, self.t(
+                    "연결 코드로 정해진 서버입니다. 다른 서버를 쓰려면 그 서버의 연결 코드를 등록하세요.",
+                    "This server was set by a connection code. To use another server, enter that server's code.",
+                ));
+            } else {
+                ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
+                muted(ui, self.t(
+                    "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
+                    "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
+                ));
+            }
+            ui.add_space(8.0);
+            ui.label(self.t("연결 코드", "Connection code"));
+            ui.add(TextEdit::singleline(&mut self.connection_code).password(true).desired_width(f32::INFINITY));
             muted(ui, self.t(
-                "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
-                "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
+                "서버 관리자에게 받은 코드를 붙여 넣으세요. 서버 주소가 코드에 들어 있습니다.",
+                "Paste the code the server's administrator gave you. It carries the server's address.",
             ));
+            let code = self.connection_code.trim().to_string();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(model::looks_like_connection_code(&code), primary(self.t("코드 등록", "Enter code"))).clicked() {
+                    self.settings_note = None;
+                    self.link.send(Command::Enroll(code));
+                }
+                if in_session {
+                    muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));
+                }
+            });
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -1229,6 +1269,36 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.log(ui, snapshot));
             // Nothing is painted here, so the font texture has nowhere to go.
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn the_settings_page_draws_with_a_connection_code_and_without_one() {
+        let nowhere = std::env::temp_dir().join(format!("ldk-ui-settings-{}", std::process::id()));
+        for lang in [Lang::Ko, Lang::En] {
+            for enrolled in [false, true] {
+                let mut snapshot = snapshot(None);
+                snapshot.settings = Some(Settings {
+                    signal_url: "wss://signal.example.com".into(),
+                    allow_input: true,
+                    allow_clipboard: true,
+                    allow_file_transfer: true,
+                    require_consent: false,
+                    enrolled,
+                });
+                let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+                // Half typed, and typed whole: the button is drawn disabled and enabled.
+                for code in ["", "LD1.abc", &format!("LD1.{}", "a".repeat(80))] {
+                    controller.connection_code = code.to_string();
+                    let ctx = egui::Context::default();
+                    for _ in 0..3 {
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.settings(ui, &snapshot));
+                        output.textures_delta.clear();
+                    }
+                }
+                // Drawing sends nothing and keeps what was typed.
+                assert_eq!(controller.connection_code.len(), 84);
+            }
         }
     }
 
