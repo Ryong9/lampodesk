@@ -191,6 +191,8 @@ struct KeyView {
 #[derive(Serialize)]
 struct Listing {
     public_url: String,
+    /// Where the relay is that connection codes carry, if any. Not its account.
+    relay: Option<String>,
     now: u64,
     keys: Vec<KeyView>,
 }
@@ -224,7 +226,8 @@ fn listing(store: &mut Store) -> Listing {
             last_addr: key.last_addr,
         })
         .collect();
-    Listing { public_url: store.public_url().to_string(), now: keys::now(), keys }
+    let relay = store.relay_urls().map(|urls| urls.join(", "));
+    Listing { public_url: store.public_url().to_string(), relay, now: keys::now(), keys }
 }
 
 /// Compares without stopping at the first difference.

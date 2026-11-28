@@ -2657,6 +2657,7 @@ dependencies = [
  "libc",
  "log",
  "rand 0.9.5",
+ "rpassword",
  "serde",
  "serde_json",
  "sha2",

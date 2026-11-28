@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use lampodesk_enroll::{new_secret, unprotected_signal_url, valid_secret, valid_signal_url, ConnectionCode};
+use lampodesk_enroll::{new_secret, unprotected_signal_url, valid_secret, valid_signal_url, ConnectionCode, Relay};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -84,6 +84,10 @@ struct KeyFile {
     version: u32,
     /// Where apps reach this server. It goes into every connection code.
     public_url: String,
+    /// A relay server for apps that cannot reach each other directly, with the account to use
+    /// it by. It goes into every connection code made from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<Relay>,
     #[serde(default)]
     keys: Vec<KeyRecord>,
 }
@@ -277,7 +281,7 @@ impl Store {
         if path.symlink_metadata().is_ok() {
             bail!("{} already exists; it is left as it is", path.display());
         }
-        write(path, &KeyFile { version: FILE_VERSION, public_url: public_url.to_string(), keys: Vec::new() })?;
+        write(path, &KeyFile { version: FILE_VERSION, public_url: public_url.to_string(), relay: None, keys: Vec::new() })?;
         drop(_lock);
         let mut store = Self::open(path)?;
         let code = if shared { Some(store.add("shared", Kind::Shared)?.1) } else { None };
@@ -293,6 +297,21 @@ impl Store {
 
     pub fn public_url(&self) -> &str {
         &self.file.public_url
+    }
+
+    /// The relay connection codes carry, as where it is. Its account is not told.
+    pub fn relay_urls(&mut self) -> Option<Vec<String>> {
+        self.refresh();
+        self.file.relay.as_ref().map(|relay| relay.urls.clone())
+    }
+
+    /// Sets, or with `None` takes away, the relay that connection codes carry. Codes handed out
+    /// before do not change: an app learns of the relay when it is given a code made after.
+    pub fn set_relay(&mut self, relay: Option<Relay>) -> Result<()> {
+        self.change(|file| {
+            file.relay = relay;
+            Ok(())
+        })
     }
 
     /// Reads the file again if a command has changed it since it was read.
@@ -418,8 +437,10 @@ impl Store {
     pub fn add(&mut self, name: &str, kind: Kind) -> Result<(KeyRecord, String)> {
         let name = clean_name(name)?;
         let key = new_secret();
-        let public_url = self.file.public_url.clone();
+        let mut heading = (String::new(), None);
         let record = self.change(|file| {
+            // Read under the lock with the rest: the address and the relay as they are now.
+            heading = (file.public_url.clone(), file.relay.clone());
             if file.keys.len() >= MAX_KEYS {
                 bail!("this server already keeps {MAX_KEYS} keys; revoked ones are removed with `key prune`");
             }
@@ -438,7 +459,7 @@ impl Store {
             file.keys.push(record.clone());
             Ok(record)
         })?;
-        Ok((record, ConnectionCode { signal_url: public_url, key, relay: None }.encode()))
+        Ok((record, ConnectionCode { signal_url: heading.0, key, relay: heading.1 }.encode()))
     }
 
     /// The keys as they are now, with when each was last used.
@@ -503,7 +524,7 @@ impl Store {
         let key = record.secret.clone().with_context(|| {
             format!("key {id} is a device key: its code was shown once, when it was made. Make a new key instead")
         })?;
-        Ok(ConnectionCode { signal_url: self.file.public_url.clone(), key, relay: None }.encode())
+        Ok(ConnectionCode { signal_url: self.file.public_url.clone(), key, relay: self.file.relay.clone() }.encode())
     }
 
     /// Removes the records of revoked keys.
@@ -638,6 +659,29 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(beside(&path, ".lock")).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn codes_carry_the_relay_from_when_it_is_set() {
+        let path = temp("relay");
+        let (mut store, code) = Store::create(&path, URL, true).unwrap();
+        assert!(ConnectionCode::decode(&code.unwrap()).unwrap().relay.is_none());
+        assert!(store.relay_urls().is_none());
+
+        let relay = Relay { urls: vec!["turn:203.0.113.9:3478?transport=udp".into()], username: "lampodesk".into(), credential: new_secret() };
+        store.set_relay(Some(relay.clone())).unwrap();
+        assert_eq!(store.relay_urls().unwrap(), relay.urls);
+        // A new key's code, and the shared key's code shown again, both carry it now.
+        let (_, device_code) = store.add("a", Kind::Device).unwrap();
+        assert_eq!(ConnectionCode::decode(&device_code).unwrap().relay, Some(relay.clone()));
+        let shared = store.list()[0].id.clone();
+        assert_eq!(ConnectionCode::decode(&store.code(&shared).unwrap()).unwrap().relay, Some(relay.clone()));
+        // Another program sees it, and its account is in the file its owner alone reads.
+        assert_eq!(Store::open(&path).unwrap().relay_urls().unwrap(), relay.urls);
+
+        store.set_relay(None).unwrap();
+        let (_, later) = store.add("b", Kind::Device).unwrap();
+        assert!(ConnectionCode::decode(&later).unwrap().relay.is_none());
     }
 
     #[test]

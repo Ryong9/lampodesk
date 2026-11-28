@@ -57,7 +57,11 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        // The protocol's server writes a line for every packet that arrives at a relay without
+        // leave to, and anybody on the internet can send those. It is held to warnings.
+        .filter_module("turn", log::LevelFilter::Warn)
+        .init();
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Run) {
         Command::Init { public_ip, port } => init(&cli.config, public_ip, port),

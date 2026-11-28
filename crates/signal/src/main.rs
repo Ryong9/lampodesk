@@ -106,6 +106,15 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8444")]
         admin: SocketAddr,
     },
+    /// Say which relay server apps are to use. It goes into every connection code made from
+    /// then on.
+    Relay {
+        /// The key file made by `init`.
+        #[arg(long)]
+        file: PathBuf,
+        #[command(subcommand)]
+        action: RelayAction,
+    },
     /// Issue, list and revoke keys. Works on the key file, beside a running server or not.
     Key {
         /// The key file made by `init`.
@@ -122,6 +131,17 @@ enum KeyMode {
     Shared,
     /// A key for each device, issued one at a time.
     PerDevice,
+}
+
+#[derive(Subcommand)]
+enum RelayAction {
+    /// Take the line `lampodesk-relay init` printed, typed at a prompt or read from standard
+    /// input. It holds the relay's account, so it is never an argument.
+    Set,
+    /// Stop putting a relay into connection codes.
+    Clear,
+    /// Show where the relay is. Its account is not shown.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -306,6 +326,36 @@ fn ago(then: u64, now: u64) -> String {
     }
 }
 
+fn relay_command(file: &std::path::Path, action: RelayAction) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let mut store = keys::Store::open(file)?;
+    let show = |store: &mut keys::Store| match store.relay_urls() {
+        Some(urls) => println!("Relay: {}", urls.join(", ")),
+        None => println!("Relay: none. Apps connect directly or not at all."),
+    };
+    match action {
+        RelayAction::Set => {
+            let line = if std::io::stdin().is_terminal() {
+                rpassword::prompt_password("Relay line: ").context("reading the relay line")?
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).context("reading the relay line")?;
+                line
+            };
+            store.set_relay(Some(lampodesk_enroll::Relay::decode(&line)?))?;
+            show(&mut store);
+            println!("Connection codes made from now on carry it. Apps that already have a code learn of it from a new one.");
+        }
+        RelayAction::Clear => {
+            store.set_relay(None)?;
+            show(&mut store);
+        }
+        RelayAction::Show => show(&mut store),
+    }
+    Ok(())
+}
+
 fn key_command(file: &std::path::Path, action: KeyAction) -> Result<()> {
     let mut store = keys::Store::open(file)?;
     match action {
@@ -321,6 +371,9 @@ fn key_command(file: &std::path::Path, action: KeyAction) -> Result<()> {
         }
         KeyAction::List => {
             println!("Server: {}", store.public_url());
+            if let Some(urls) = store.relay_urls() {
+                println!("Relay:  {}", urls.join(", "));
+            }
             let keys = store.list();
             if keys.is_empty() {
                 println!("No keys. This server lets nobody in until one is added.");
@@ -379,6 +432,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Init { file, public_url, mode }) => return init(&file, &public_url, mode),
         Some(Command::Key { file, action }) => return key_command(&file, action),
+        Some(Command::Relay { file, action }) => return relay_command(&file, action),
         Some(Command::AdminUrl { keys, admin }) => {
             println!("{}", admin::url(&keys, admin)?);
             return Ok(());
