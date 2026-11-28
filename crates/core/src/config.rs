@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// Rendezvous server. `wss://` in production; `ws://` is for local development only.
     pub signal_url: String,
+    /// The key this app was given for a signaling server that keeps keys. Empty on an app that
+    /// was given none; such an app can use a server that serves anybody.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub signal_key: String,
+    /// What tells this device from every other to that server. Made when a connection code is
+    /// entered, and never shown.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub device_secret: String,
     pub ice_servers: Vec<IceServer>,
     pub host: HostConfig,
     pub viewer: ViewerConfig,
@@ -70,6 +78,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             signal_url: "ws://127.0.0.1:8443".into(),
+            signal_key: String::new(),
+            device_secret: String::new(),
             ice_servers: vec![IceServer {
                 urls: vec!["stun:stun.l.google.com:19302".into()],
                 username: String::new(),
@@ -102,6 +112,36 @@ impl Default for HostConfig {
 }
 
 impl Config {
+    /// Takes a connection code as an administrator handed it over: from now on this app uses
+    /// the server the code names, with the key the code carries. The device's own secret is
+    /// made the first time and kept through later codes, so that a new code for the same
+    /// server finds the same device.
+    pub fn enroll(&mut self, code: &str) -> Result<()> {
+        let code = lampodesk_enroll::ConnectionCode::decode(code)?;
+        self.signal_url = code.signal_url;
+        self.signal_key = code.key;
+        if !lampodesk_enroll::valid_secret(&self.device_secret) {
+            self.device_secret = lampodesk_enroll::new_secret();
+        }
+        if let Some(relay) = code.relay {
+            // The relay the code names takes the place of one an earlier code named; servers
+            // that only tell an address (STUN) are kept.
+            self.ice_servers.retain(|server| server.credential.is_empty());
+            self.ice_servers.push(IceServer { urls: relay.urls, username: relay.username, credential: relay.credential });
+        }
+        Ok(())
+    }
+
+    /// Whether a connection code has been entered.
+    pub fn enrolled(&self) -> bool {
+        !self.signal_key.is_empty()
+    }
+
+    /// What to show the signaling server with every connection, if this app was given a key.
+    pub fn signal_access(&self) -> Option<crate::signal::Access> {
+        self.enrolled().then(|| crate::signal::Access { key: self.signal_key.clone(), device: self.device_secret.clone() })
+    }
+
     pub fn default_path() -> PathBuf {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("lampodesk").join("config.toml")
     }
@@ -278,6 +318,44 @@ pub fn format_device_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_code_names_the_server_and_a_relay() {
+        use lampodesk_enroll::{new_secret, ConnectionCode, Relay};
+
+        let mut config = Config::default();
+        assert!(!config.enrolled() && config.signal_access().is_none());
+        assert!(config.enroll("LD1.nonsense").is_err());
+        assert!(!config.enrolled(), "a bad code leaves the configuration alone");
+
+        let relay = Relay { urls: vec!["turn:relay.example:3478?transport=udp".into()], username: "u".into(), credential: new_secret() };
+        let code = ConnectionCode { signal_url: "wss://signal.example".into(), key: new_secret(), relay: Some(relay.clone()) };
+        config.enroll(&code.encode()).unwrap();
+        assert_eq!(config.signal_url, "wss://signal.example");
+        let access = config.signal_access().expect("an enrolled app shows its key");
+        assert_eq!(access.key, code.key);
+        assert_eq!(access.device, config.device_secret);
+        // The address-only server from before stays; the relay is added with its account.
+        assert_eq!(config.ice_servers.len(), 2);
+        assert_eq!(config.ice_servers[1].credential, relay.credential);
+
+        // A later code with another relay replaces the relay and keeps the device.
+        let device = config.device_secret.clone();
+        let other = Relay { credential: new_secret(), ..relay };
+        let again = ConnectionCode { relay: Some(other.clone()), key: new_secret(), ..code };
+        config.enroll(&again.encode()).unwrap();
+        assert_eq!(config.device_secret, device);
+        assert_eq!(config.ice_servers.len(), 2);
+        assert_eq!(config.ice_servers[1].credential, other.credential);
+
+        // What is written to disk reads back the same.
+        let text = toml::to_string_pretty(&config).unwrap();
+        let read: Config = toml::from_str(&text).unwrap();
+        assert_eq!((read.signal_key, read.device_secret), (config.signal_key, config.device_secret));
+        // And a configuration from before keys reads as not enrolled.
+        let old: Config = toml::from_str("signal_url = \"ws://127.0.0.1:8443\"\n").unwrap();
+        assert!(!old.enrolled());
+    }
 
     #[test]
     fn identity_is_generated_once() {

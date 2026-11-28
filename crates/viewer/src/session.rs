@@ -249,7 +249,7 @@ pub async fn run(
     let pretty_id = lampodesk_core::config::format_device_id(&params.device_id);
 
     status(format!("{pretty_id}: contacting server…"), Link::Connecting);
-    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url).await?;
+    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url, params.config.signal_access().as_ref()).await?;
     let _ = signal.send(SignalMsg::Connect { device_id: params.device_id.clone() });
     let session = match tokio::time::timeout(SETUP_TIMEOUT, from_host.recv()).await {
         Err(_) => bail!("the signaling server did not answer"),

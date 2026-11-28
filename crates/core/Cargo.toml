@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 lampodesk-proto.workspace = true
+lampodesk-enroll.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true

@@ -31,6 +31,8 @@ impl Gate {
 
     /// Decides whether the request becomes a connection. On a server that keeps keys, returns
     /// the id of the key it was let in by.
+    // The refusal is the response the WebSocket library sends, in the type it asks for.
+    #[allow(clippy::result_large_err)]
     pub fn admit(&self, request: &Request, addr: SocketAddr) -> Result<Option<String>, ErrorResponse> {
         // The apps do not send this header, and a browser always does for a page's script. A
         // page somebody was lured to must not be able to use their network's access to this

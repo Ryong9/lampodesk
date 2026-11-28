@@ -90,6 +90,10 @@ pub struct Settings {
     /// Ask the person at this machine before letting in a viewer that proved the password.
     #[serde(default)]
     pub require_consent: bool,
+    /// A connection code has been entered: the server is the one the code named, and its
+    /// address is not changed on its own.
+    #[serde(default)]
+    pub enrolled: bool,
 }
 
 /// A change to some settings; absent fields stay as they are.
@@ -191,6 +195,9 @@ pub enum Request {
         password: Option<String>,
     },
     RecentLog,
+    /// Takes a connection code handed over by a signaling server's administrator. Answers with
+    /// the settings as they are afterwards.
+    Enroll { code: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,9 +485,10 @@ mod tests {
             allow_clipboard: true,
             allow_file_transfer: false,
             require_consent: true,
+            enrolled: true,
         })
         .unwrap();
-        for secret in ["password", "token", "credential"] {
+        for secret in ["password", "token", "credential", "key", "secret"] {
             assert!(!text.contains(secret), "{text}");
         }
     }

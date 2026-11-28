@@ -3,9 +3,12 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use lampodesk_enroll::{key_header_value, refusal, DEVICE_HEADER, KEY_HEADER};
 use lampodesk_proto::SignalMsg;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
 /// Keep-alive interval. Comfortably inside the server's idle timeout and short enough to keep
@@ -28,7 +31,41 @@ pub struct SignalConn {
     pub rx: mpsc::UnboundedReceiver<SignalMsg>,
 }
 
-pub async fn connect(url: &str) -> Result<SignalConn> {
+/// What an app shows a signaling server that keeps keys.
+#[derive(Clone)]
+pub struct Access {
+    pub key: String,
+    /// This device's own secret, which is what a key that belongs to one device is tied to.
+    pub device: String,
+}
+
+/// The server answered, and will not serve this app. Trying again changes nothing: the reason
+/// is for a person.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What to tell a person about a refusal, from what the server said.
+fn refusal_text(status: u16, reason: &str) -> Option<&'static str> {
+    Some(match reason.trim() {
+        refusal::KEY_REQUIRED => "this server only serves apps that have its connection code. Ask its administrator for one and enter it",
+        refusal::KEY_INVALID => "this server does not accept this app's key: it was revoked, or the connection code is for another server. Ask the administrator for a new code",
+        refusal::OTHER_DEVICE => "this app's key belongs to another device. Each device needs a connection code of its own: ask the administrator for one",
+        refusal::ORIGIN => "the server refuses connections made from web pages",
+        // A proxy in front of the server, or a server from before keys, answering in its own words.
+        _ if status == 401 || status == 403 => "the server refused this app",
+        _ => return None,
+    })
+}
+
+pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
     // rustls needs a process-wide crypto provider before the first TLS handshake. Installing it
     // twice is an error we can ignore.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -36,10 +73,28 @@ pub async fn connect(url: &str) -> Result<SignalConn> {
     let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(limits), false))
+    let mut request = url.into_client_request().with_context(|| format!("{url} is not a signaling server's address"))?;
+    if let Some(access) = access {
+        // In the request's headers and not in its address: an address is what proxies log.
+        let header = |value: &str| HeaderValue::from_str(value).ok().context("this app's key cannot be sent as it is; enter the connection code again");
+        request.headers_mut().insert(KEY_HEADER, header(&key_header_value(&access.key))?);
+        request.headers_mut().insert(DEVICE_HEADER, header(&access.device)?);
+    }
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(request, Some(limits), false))
         .await
-        .with_context(|| format!("timed out connecting to {url}"))?
-        .with_context(|| format!("connecting to {url}"))?;
+        .with_context(|| format!("timed out connecting to {url}"))?;
+    let (ws, _) = match connected {
+        Ok(connected) => connected,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            let status = response.status().as_u16();
+            let reason = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+            match refusal_text(status, &reason) {
+                Some(text) => return Err(Refused(text.to_string()).into()),
+                None => anyhow::bail!("connecting to {url}: the server answered {status}"),
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("connecting to {url}")),
+    };
     let (mut sink, mut source) = ws.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SignalMsg>();

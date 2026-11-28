@@ -526,6 +526,7 @@ mod tests {
             allow_clipboard: true,
             allow_file_transfer: false,
             require_consent: false,
+            enrolled: false,
         }
     }
 

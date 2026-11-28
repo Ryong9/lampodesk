@@ -293,7 +293,19 @@ impl Agent {
             allow_clipboard: inner.config.host.allow_clipboard,
             allow_file_transfer: inner.config.host.allow_file_transfer,
             require_consent: inner.config.host.require_consent,
+            enrolled: inner.config.enrolled(),
         }
+    }
+
+    /// Takes a connection code. The server and the key change together, and whoever is
+    /// connected through the old server is disconnected by the restart.
+    fn enroll(&self, code: String) -> Result<Settings, ControlError> {
+        // Decided on a copy first: a code that is not one must leave everything as it was.
+        let mut trial = self.inner.lock().unwrap().config.clone();
+        trial.enroll(&code).map_err(|e| invalid(format!("{e:#}")))?;
+        self.update_config(|config| *config = trial)?;
+        self.restart_if_sharing();
+        Ok(self.settings())
     }
 
     fn set_settings(&self, patch: SettingsPatch) -> Result<Settings, ControlError> {
@@ -304,6 +316,11 @@ impl Agent {
             }
         }
         let before = self.settings();
+        // The server came with a key in a connection code. An address changed on its own would
+        // send that key to wherever the new address points.
+        if before.enrolled && patch.signal_url.as_ref().is_some_and(|url| *url != before.signal_url) {
+            return Err(invalid("this app was set up with a connection code; to use another server, enter that server's code"));
+        }
         self.update_config(|config| {
             if let Some(url) = patch.signal_url {
                 config.signal_url = url;
@@ -364,6 +381,7 @@ impl Handler for Agent {
             Request::SetSharing { on } => self.set_sharing(on).map(|()| json!({})),
             Request::GetSettings => reply(self.settings()),
             Request::SetSettings { settings } => reply(self.set_settings(settings)?),
+            Request::Enroll { code } => reply(self.enroll(code)?),
             Request::SetPassword { password } => reply(self.set_password(password)?),
             Request::DisconnectSession { session } => {
                 self.backend.disconnect(Some(&session));
@@ -617,6 +635,55 @@ mod tests {
         assert_eq!(error.code, ControlError::UNSUPPORTED);
         // Switching off is always allowed.
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_connection_code_changes_the_server_and_restarts_sharing() {
+        use lampodesk_core::enroll::{new_secret, ConnectionCode};
+
+        let path = seeded("enroll", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let before = Config::load(&path).unwrap();
+        assert!(!before.enrolled());
+
+        // What is not a code changes nothing.
+        let error = agent.handle(Request::Enroll { code: "not a code".into() }).await.unwrap_err();
+        assert_eq!(error.code, ControlError::INVALID);
+        assert_eq!(Config::load(&path).unwrap().signal_url, before.signal_url);
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 1);
+
+        let key = new_secret();
+        let code = ConnectionCode { signal_url: "wss://company.example".into(), key: key.clone(), relay: None }.encode();
+        let reply = agent.handle(Request::Enroll { code }).await.unwrap();
+        assert_eq!(reply["signal_url"], "wss://company.example");
+        assert_eq!(reply["enrolled"], true);
+        assert!(!reply.to_string().contains(&key), "the key is not told back");
+        let saved = Config::load(&path).unwrap();
+        assert_eq!((saved.signal_url.as_str(), saved.signal_key.as_str()), ("wss://company.example", key.as_str()));
+        assert!(lampodesk_core::enroll::valid_secret(&saved.device_secret));
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 2, "sharing goes on with the new server");
+
+        // Nothing a controller can ask for afterwards carries the key or the device's secret.
+        for request in [Request::Status, Request::GetSettings] {
+            let text = agent.handle(request).await.unwrap().to_string();
+            assert!(!text.contains(&key) && !text.contains(&saved.device_secret), "{text}");
+        }
+
+        // The address alone is not changed any more: the key would go wherever it pointed.
+        let elsewhere = SettingsPatch { signal_url: Some("wss://elsewhere.example".into()), ..Default::default() };
+        let error = agent.handle(Request::SetSettings { settings: elsewhere }).await.unwrap_err();
+        assert_eq!(error.code, ControlError::INVALID);
+        assert_eq!(Config::load(&path).unwrap().signal_url, "wss://company.example");
+        // Other settings are, and saving the same address is not a change of it.
+        let other = SettingsPatch { signal_url: Some("wss://company.example".into()), allow_clipboard: Some(false), ..Default::default() };
+        agent.handle(Request::SetSettings { settings: other }).await.unwrap();
+
+        // A new code for the same server keeps the device what it was.
+        let second = ConnectionCode { signal_url: "wss://company.example".into(), key: new_secret(), relay: None }.encode();
+        agent.handle(Request::Enroll { code: second }).await.unwrap();
+        assert_eq!(Config::load(&path).unwrap().device_secret, saved.device_secret);
         cleanup(&path);
     }
 

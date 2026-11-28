@@ -2466,6 +2466,7 @@ dependencies = [
  "env_logger",
  "futures-util",
  "hmac",
+ "lampodesk-enroll",
  "lampodesk-proto",
  "libc",
  "log",

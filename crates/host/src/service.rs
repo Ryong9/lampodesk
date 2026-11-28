@@ -57,7 +57,15 @@ enum Disconnect {
 
 async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
     let config = &shared.config;
-    let SignalConn { tx, mut rx } = signal::connect(&config.signal_url).await?;
+    let SignalConn { tx, mut rx } = match signal::connect(&config.signal_url, config.signal_access().as_ref()).await {
+        Ok(conn) => conn,
+        // The server will not serve this app, and says why. Asking again every few seconds
+        // would not change its answer; the reason is shown, and a person acts on it.
+        Err(e) => match e.downcast::<signal::Refused>() {
+            Ok(refused) => return Ok(Disconnect::Refused(refused.0)),
+            Err(e) => return Err(e),
+        },
+    };
     let _ = tx.send(SignalMsg::Register {
         device_id: config.host.device_id.clone(),
         token: config.host.token.clone(),

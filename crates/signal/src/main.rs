@@ -458,6 +458,7 @@ async fn serve(stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<State>>, ga
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     // Decided on the request itself: a caller that is refused never becomes a connection.
     let mut key = None;
+    #[allow(clippy::result_large_err)]
     let admit = |request: &access::Request, response: access::Response| {
         key = gate.admit(request, addr)?;
         Ok(response)

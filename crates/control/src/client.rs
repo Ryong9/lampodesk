@@ -143,6 +143,11 @@ impl Client {
         self.call(Request::SetSettings { settings }).await
     }
 
+    /// Enters a connection code: the agent uses the server the code names from now on.
+    pub async fn enroll(&self, code: String) -> Result<Settings, ControlError> {
+        self.call(Request::Enroll { code }).await
+    }
+
     /// Replaces the access password. With `None` the agent generates one and returns it; that is
     /// the only time it can be read.
     pub async fn set_password(&self, password: Option<String>) -> Result<PasswordReply, ControlError> {

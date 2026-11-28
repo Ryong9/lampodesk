@@ -1250,6 +1250,7 @@ mod tests {
                 allow_clipboard: true,
                 allow_file_transfer: true,
                 require_consent: true,
+                enrolled: false,
             });
             snapshot
         };
