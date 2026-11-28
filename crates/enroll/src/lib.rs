@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 const PREFIX: &str = "LD1.";
 /// No code is this long. Longer input is not looked at.
 const MAX_CODE_CHARS: usize = 4096;
+/// The most a relay's addresses, account name and password come to together.
+const MAX_RELAY_CHARS: usize = 1024;
 /// Bytes of randomness in a key and in a device's secret.
 const SECRET_BYTES: usize = 32;
 
@@ -99,7 +101,11 @@ impl Relay {
     }
 
     fn usable(&self) -> bool {
-        !self.urls.is_empty()
+        // All of it together is short enough that a connection code carrying it, with the
+        // server's address and the key beside it, stays within what a code may be.
+        let chars = self.urls.iter().map(String::len).sum::<usize>() + self.username.len() + self.credential.len();
+        chars <= MAX_RELAY_CHARS
+            && !self.urls.is_empty()
             && self.urls.len() <= 8
             && self.urls.iter().all(|u| (u.starts_with("turn:") || u.starts_with("turns:")) && plain(u, 256))
             && plain(&self.username, 256)

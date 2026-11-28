@@ -23,5 +23,7 @@ tokio.workspace = true
 toml.workspace = true
 # The relay protocol's server: allocations, permissions, channels, lifetimes. What a server on
 # the internet needs around it (limits, where it may relay to) is in this crate.
-turn = { version = "0.17", features = ["metrics"] }
+# One exact version: how a relay is tied to its client (see `guard.rs`) leans on how this server
+# works inside, and a newer one is to be read before it is taken.
+turn = { version = "=0.17.3", features = ["metrics"] }
 webrtc-util = "0.17"

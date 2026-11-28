@@ -7,10 +7,38 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::Rate;
+use crate::policy::Network;
 
 /// The shortest password an account may have. An account is all that stands between the
 /// internet and the use of this server's bandwidth.
 pub const MIN_PASSWORD_CHARS: usize = 16;
+
+/// Text that is not printed: a configuration written to a log is otherwise a secret given away.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.is_empty() { "(none)" } else { "(not shown)" })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -26,20 +54,29 @@ pub struct Config {
     pub realm: String,
     /// Relays open at once. A relayed session uses two, one for each end.
     pub max_allocations: u64,
-    /// What one relay may send to peers, in kilobits a second.
+    /// Relays one address may have open at once. Everybody behind one office's router is one
+    /// address.
+    pub max_allocations_per_ip: u64,
+    /// What one relay may carry each way, in kilobits a second.
     pub max_kbps_per_allocation: u64,
+    /// What all relays together may carry, in kilobits a second. Zero for no bound but the
+    /// line's.
+    pub max_total_kbps: u64,
     /// Requests answered: each second, and at once.
     pub request_rate: (f64, f64),
     /// The same, from one address.
     pub request_rate_per_ip: (f64, f64),
     /// Relay to private and loopback addresses too. Off for a server on the internet.
     pub allow_private_peers: bool,
+    /// Addresses no relay deals with, whatever else is allowed: `203.0.113.0/24`, or one
+    /// address. For the server's other public addresses, and its neighbours'.
+    pub denied_peers: Vec<String>,
     /// Accounts that do not expire.
     pub users: Vec<User>,
     /// The secret behind accounts that expire: the user name is the time the account ends,
     /// and the password is worked out from the name and this.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub shared_secret: String,
+    #[serde(skip_serializing_if = "Secret::is_empty")]
+    pub shared_secret: Secret,
 }
 
 // No `Debug` of the password: a configuration printed in a log is a password given away.
@@ -65,12 +102,15 @@ impl Default for Config {
             relay_ports: (49152, 65535),
             realm: "lampodesk".into(),
             max_allocations: 200,
+            max_allocations_per_ip: 100,
             max_kbps_per_allocation: 40_000,
+            max_total_kbps: 0,
             request_rate: (50.0, 500.0),
             request_rate_per_ip: (10.0, 60.0),
             allow_private_peers: false,
+            denied_peers: Vec::new(),
             users: Vec::new(),
-            shared_secret: String::new(),
+            shared_secret: Secret::default(),
         }
     }
 }
@@ -122,19 +162,30 @@ impl Config {
         Rate { per_second: self.request_rate_per_ip.0, burst: self.request_rate_per_ip.1 }
     }
 
+    pub fn denied_peers(&self) -> Result<Vec<Network>> {
+        self.denied_peers.iter().map(|text| text.parse::<Network>().map_err(|e| anyhow::anyhow!("denied_peers: {e}"))).collect()
+    }
+
+    /// What one address may have open: never more than there are relays.
+    pub fn max_allocations_per_ip(&self) -> u64 {
+        self.max_allocations_per_ip.min(self.max_allocations)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let public_ip = self.public_ip()?;
         if public_ip.is_unspecified() || public_ip.is_multicast() {
             bail!("public_ip has to be an address clients can send to");
         }
-        if public_ip.is_ipv4() != self.relay_bind_ip.is_ipv4() {
-            bail!("public_ip and relay_bind_ip have to be of the same kind (both IPv4 or both IPv6)");
+        // Not tried, so not offered: the address families of client, relay and peer would all
+        // have to agree, and nothing here has been run that way.
+        if !public_ip.is_ipv4() || !self.relay_bind_ip.is_ipv4() || !self.listen.is_ipv4() {
+            bail!("public_ip, relay_bind_ip and listen have to be IPv4 addresses: IPv6 is not supported yet");
         }
         let (first, last) = self.relay_ports;
         if first == 0 || last < first {
             bail!("relay_ports has to be a range of ports, first and last, like [49152, 65535]");
         }
-        if (first..=last).contains(&self.listen.port()) && self.listen.ip().is_ipv4() == self.relay_bind_ip.is_ipv4() {
+        if (first..=last).contains(&self.listen.port()) {
             bail!("the port the server listens on ({}) is inside relay_ports", self.listen.port());
         }
         if self.realm.is_empty() || self.realm.len() > 64 || !self.realm.bytes().all(|b| b.is_ascii_graphic()) {
@@ -143,9 +194,16 @@ impl Config {
         if self.max_allocations == 0 || self.max_allocations > u64::from(last - first) + 1 {
             bail!("max_allocations has to be at least 1 and at most the number of relay_ports ({})", u64::from(last - first) + 1);
         }
+        if self.max_allocations_per_ip == 0 {
+            bail!("max_allocations_per_ip has to be at least 1");
+        }
         if self.max_kbps_per_allocation < 100 {
             bail!("max_kbps_per_allocation below 100 would not carry a picture");
         }
+        if self.max_total_kbps != 0 && self.max_total_kbps < self.max_kbps_per_allocation {
+            bail!("max_total_kbps has to be at least max_kbps_per_allocation, or 0 for no bound");
+        }
+        self.denied_peers()?;
         for (name, (per_second, burst)) in [("request_rate", self.request_rate), ("request_rate_per_ip", self.request_rate_per_ip)] {
             let ok = per_second.is_finite() && burst.is_finite() && per_second > 0.0 && burst >= 1.0;
             if !ok {
@@ -172,7 +230,7 @@ impl Config {
                 bail!("the password of account {} is shorter than {MIN_PASSWORD_CHARS} characters", user.name);
             }
         }
-        if !self.shared_secret.is_empty() && self.shared_secret.chars().count() < MIN_PASSWORD_CHARS {
+        if !self.shared_secret.is_empty() && self.shared_secret.reveal().chars().count() < MIN_PASSWORD_CHARS {
             bail!("shared_secret is shorter than {MIN_PASSWORD_CHARS} characters");
         }
         Ok(())
@@ -200,8 +258,18 @@ mod tests {
         read.validate().unwrap();
         assert_eq!(read.relay_ports, (49152, 65535));
         assert_eq!(read.users[0].password, good().users[0].password);
-        // Printed for debugging, an account says who and not what.
-        assert!(!format!("{:?}", good()).contains("a-password-of-enough-length"));
+        // Printed for debugging, an account says who and not what, and the secret is not there.
+        let mut with_secret = good();
+        with_secret.shared_secret = "a-shared-secret-of-enough-length".into();
+        let printed = format!("{with_secret:?}");
+        assert!(!printed.contains("a-password-of-enough-length") && !printed.contains("a-shared-secret"), "{printed}");
+        // Written to its file, the secret is there.
+        let text = toml::to_string_pretty(&with_secret).unwrap();
+        let read: Config = toml::from_str(&text).unwrap();
+        assert_eq!(read.shared_secret.reveal(), "a-shared-secret-of-enough-length");
+        // A configuration made before a setting existed has that setting as it would be new.
+        let old: Config = toml::from_str("public_ip = \"203.0.113.9\"\nmax_allocations = 20\n").unwrap();
+        assert_eq!((old.max_allocations_per_ip, old.max_allocations_per_ip()), (100, 20), "one address never has more than there are");
     }
 
     #[test]
@@ -214,7 +282,12 @@ mod tests {
         };
         wrong(|c| c.public_ip = None, "public_ip");
         wrong(|c| c.public_ip = Some("0.0.0.0".parse().unwrap()), "public_ip");
-        wrong(|c| c.relay_bind_ip = "::".parse().unwrap(), "same kind");
+        wrong(|c| c.relay_bind_ip = "::".parse().unwrap(), "IPv6");
+        wrong(|c| c.public_ip = Some("2001:db8::9".parse().unwrap()), "IPv6");
+        wrong(|c| c.listen = "[::]:3478".parse().unwrap(), "IPv6");
+        wrong(|c| c.max_allocations_per_ip = 0, "max_allocations_per_ip");
+        wrong(|c| c.max_total_kbps = 1000, "max_total_kbps");
+        wrong(|c| c.denied_peers = vec!["10.0.0.0/40".into()], "denied_peers");
         wrong(|c| c.relay_ports = (50000, 49000), "relay_ports");
         wrong(|c| c.relay_ports = (3000, 4000), "inside relay_ports");
         wrong(|c| c.max_allocations = 0, "max_allocations");

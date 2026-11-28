@@ -58,9 +58,11 @@ enum Command {
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        // The protocol's server writes a line for every packet that arrives at a relay without
-        // leave to, and anybody on the internet can send those. It is held to warnings.
-        .filter_module("turn", log::LevelFilter::Warn)
+        // The protocol's server writes a line, some of them as errors, for every datagram it can
+        // make nothing of and for every packet that arrives at a relay without leave to, and
+        // anybody on the internet can send those as fast as the line carries them. What this
+        // server did is counted here instead, and written once a minute.
+        .filter_module("turn", log::LevelFilter::Off)
         .init();
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Run) {
@@ -85,14 +87,9 @@ fn init(path: &std::path::Path, public_ip: IpAddr, port: u16) -> Result<()> {
     let account = User { name: "lampodesk".into(), password: new_secret() };
     let mut config = Config { public_ip: Some(public_ip), users: vec![account.clone()], ..Config::default() };
     config.listen.set_port(port);
-    if public_ip.is_ipv6() {
-        config.listen.set_ip(IpAddr::from([0u16; 8]));
-        config.relay_bind_ip = IpAddr::from([0u16; 8]);
-    }
     config.validate()?;
     config.create(path)?;
-    let host = if public_ip.is_ipv6() { format!("[{public_ip}]") } else { public_ip.to_string() };
-    let relay = Relay { urls: vec![format!("turn:{host}:{port}?transport=udp")], username: account.name, credential: account.password };
+    let relay = Relay { urls: vec![format!("turn:{public_ip}:{port}?transport=udp")], username: account.name, credential: account.password };
     println!("Configuration: {}", path.display());
     println!("Start the server with: lampodesk-relay --config {}", path.display());
     println!("Open in the firewall: UDP {port}, and UDP {}-{}.", config.relay_ports.0, config.relay_ports.1);
@@ -107,12 +104,15 @@ fn init(path: &std::path::Path, public_ip: IpAddr, port: u16) -> Result<()> {
 /// Says what the server is about to do. No secrets.
 fn describe(config: &Config) {
     log::info!(
-        "relays are announced under {}, on ports {}-{}; at most {} at once, each sending at most {} kbit/s",
+        "relays are announced under {}, on ports {}-{}; at most {} at once and {} for one address, each carrying at most {} \
+         kbit/s each way{}",
         config.public_ip.map(|ip| ip.to_string()).unwrap_or_default(),
         config.relay_ports.0,
         config.relay_ports.1,
         config.max_allocations,
-        config.max_kbps_per_allocation
+        config.max_allocations_per_ip(),
+        config.max_kbps_per_allocation,
+        if config.max_total_kbps == 0 { String::new() } else { format!(", all together at most {} kbit/s", config.max_total_kbps) }
     );
     log::info!(
         "{} fixed accounts{}; requests answered: {} a second ({} at once), {} a second from one address ({} at once)",
@@ -162,11 +162,18 @@ async fn run(config: Config) -> Result<()> {
     let mut last = running.stats.snapshot().0;
     let stop = stop_requested();
     tokio::pin!(stop);
+    // Whether the server stopped without being asked to.
+    let mut gave_up = false;
     loop {
         tokio::select! {
             _ = &mut stop => break,
             closed = running.closed.recv() => {
-                let Some(closed) = closed else { break };
+                // The last of what tells of closing relays is gone: the protocol's server is
+                // no longer there to tell.
+                let Some(closed) = closed else {
+                    gave_up = true;
+                    break;
+                };
                 log::info!(
                     "a relay of account {} for {} closed after carrying {:.1} MB",
                     closed.username,
@@ -185,5 +192,9 @@ async fn run(config: Config) -> Result<()> {
     }
     log::info!("stopping; {}", running.stats.snapshot().1);
     running.close().await;
+    if gave_up {
+        // Not a clean exit: whatever keeps this server running should start it again.
+        anyhow::bail!("the relay server stopped by itself");
+    }
     Ok(())
 }
