@@ -21,8 +21,8 @@ cargo test --workspace
 ```
 
 - Windows: Visual Studio C++ 빌드 도구 필요.
-- macOS: `xcode-select --install` 후 같은 명령. 뷰어가 대상이다. 호스트는 구현 중이며 화면 보기와 조작까지 들어 있다
-  (`docs/macos-host-design.md`).
+- macOS: `xcode-select --install` 후 같은 명령. 뷰어가 대상이다. 호스트는 구현 중이며 화면 보기, 조작, 포인터 모양
+  전달까지 들어 있다(`docs/macos-host-design.md`).
 
 ## 실행
 
