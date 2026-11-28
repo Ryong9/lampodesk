@@ -10,7 +10,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::ffi::*;
 use crate::{check, Owned};
@@ -22,6 +22,10 @@ const MAX_ACCESS_UNIT_BYTES: usize = 32 * 1024 * 1024;
 /// the average that limit sits. A keyframe of a busy screen needs the room.
 const RATE_WINDOW_SECS: f64 = 1.0;
 const RATE_HEADROOM: f64 = 1.5;
+/// The hard limit is never below this. An encoder keeps to the limit by leaving pictures out,
+/// and under a limit smaller than a keyframe of the screen it would leave out every keyframe:
+/// the viewer would wait for a picture that cannot come.
+const RATE_LIMIT_FLOOR_BYTES: i64 = 512 * 1024;
 
 /// A pixel buffer (`CVPixelBuffer`) kept alive for as long as this value is.
 pub struct PixelBuffer(NonNull<c_void>);
@@ -145,7 +149,10 @@ pub struct Encoder {
     output: Box<Mutex<Output>>,
     width: u32,
     height: u32,
+    /// The bitrate the encoder last took. Zero until it has taken one.
     bitrate: u32,
+    /// Said once in the log, not every time the caller tries again.
+    bitrate_refused: bool,
     low_latency: bool,
     started: Instant,
     last_pts: i64,
@@ -162,53 +169,70 @@ impl Encoder {
         if width == 0 || height == 0 || (width | height) & 1 != 0 {
             bail!("the encoder needs even, non-zero dimensions (got {width}x{height})");
         }
-        let output: Box<Mutex<Output>> = Box::default();
-        let refcon = (&*output as *const Mutex<Output>).cast_mut().cast::<c_void>();
-
         // Low-latency rate control puts out every frame as soon as it is encoded and keeps close
         // to the bitrate it is told, which is what a live screen needs. Where the system or the
-        // encoder does not offer it, the ordinary real-time mode does.
-        let mut opened = None;
-        let mut last_status = 0;
+        // encoder does not offer it, or does not get as far as being ready with it, the ordinary
+        // real-time mode does.
+        let mut failure = None;
         for low_latency in [true, false] {
-            let mut session: VTCompressionSessionRef = ptr::null_mut();
-            let status = unsafe {
-                let mut keys = vec![kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder];
-                if low_latency {
-                    keys.push(kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+            match Self::open(width, height, fps, bitrate, low_latency) {
+                Ok(encoder) => return Ok(encoder),
+                Err(e) => {
+                    log::debug!("no encoder with low_latency={low_latency}: {e:#}");
+                    failure = Some(e);
                 }
-                let values = vec![kCFBooleanTrue; keys.len()];
-                let specification = dictionary(&keys, &values)?;
-                VTCompressionSessionCreate(
-                    ptr::null(),
-                    width as i32,
-                    height as i32,
-                    K_CM_VIDEO_CODEC_TYPE_H264,
-                    specification.0.cast_const(),
-                    ptr::null(),
-                    ptr::null(),
-                    Some(output_callback),
-                    refcon,
-                    &mut session,
-                )
-            };
-            if status == 0 && !session.is_null() {
-                opened = Some((session, low_latency));
-                break;
             }
-            last_status = status;
         }
-        let Some((session, low_latency)) = opened else {
-            bail!("no hardware H.264 encoder is available for {width}x{height} (OSStatus {last_status})");
-        };
+        Err(failure.expect("two modes were tried")).with_context(|| format!("no hardware H.264 encoder for {width}x{height}"))
+    }
 
-        let mut encoder =
-            Self { session, output, width, height, bitrate: 0, low_latency, started: Instant::now(), last_pts: -1 };
+    fn open(width: u32, height: u32, fps: u32, bitrate: u32, low_latency: bool) -> Result<Self> {
+        let output: Box<Mutex<Output>> = Box::default();
+        let refcon = (&*output as *const Mutex<Output>).cast_mut().cast::<c_void>();
+        let mut session: VTCompressionSessionRef = ptr::null_mut();
+        let status = unsafe {
+            let mut keys = vec![kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder];
+            if low_latency {
+                keys.push(kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+            }
+            let values = vec![kCFBooleanTrue; keys.len()];
+            let specification = dictionary(&keys, &values)?;
+            VTCompressionSessionCreate(
+                ptr::null(),
+                width as i32,
+                height as i32,
+                K_CM_VIDEO_CODEC_TYPE_H264,
+                specification.0.cast_const(),
+                ptr::null(),
+                ptr::null(),
+                Some(output_callback),
+                refcon,
+                &mut session,
+            )
+        };
+        if status != 0 || session.is_null() {
+            bail!("VTCompressionSessionCreate failed (OSStatus {status})");
+        }
+
+        // From here the session is the encoder's, and is let go of with it on every way out.
+        let mut encoder = Self {
+            session,
+            output,
+            width,
+            height,
+            bitrate: 0,
+            bitrate_refused: false,
+            low_latency,
+            started: Instant::now(),
+            last_pts: -1,
+        };
         unsafe {
             encoder.set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, "real-time");
             encoder.set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel, "profile");
             // No B-frames: they would hold a frame back until a later one arrives.
-            encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "frame reordering");
+            if !encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "frame reordering") {
+                log::warn!("the encoder may reorder frames, which delays every one of them");
+            }
             // Keyframes only when asked for. A periodic one is a burst of data that shows as a
             // hitch, and a viewer that lost data asks for one itself.
             encoder.set_number(kVTCompressionPropertyKey_MaxKeyFrameInterval, i32::MAX, "keyframe interval");
@@ -239,15 +263,26 @@ impl Encoder {
         self.bitrate
     }
 
+    /// Asks for a new bitrate. `bitrate()` changes only when the encoder took it, so a caller
+    /// that compares the two tries again.
     pub fn set_bitrate(&mut self, bitrate: u32) {
         let bitrate = bitrate.clamp(50_000, i32::MAX as u32);
-        self.bitrate = bitrate;
         unsafe {
-            self.set_number(kVTCompressionPropertyKey_AverageBitRate, bitrate as i32, "average bitrate");
+            if self.set_number(kVTCompressionPropertyKey_AverageBitRate, bitrate as i32, "average bitrate") {
+                self.bitrate = bitrate;
+                self.bitrate_refused = false;
+            } else if !self.bitrate_refused {
+                self.bitrate_refused = true;
+                log::warn!(
+                    "the encoder did not take a bitrate of {} kbit/s and keeps to {} kbit/s",
+                    bitrate / 1000,
+                    self.bitrate / 1000
+                );
+            }
             // The average alone is a wish; this is the limit. Low-latency rate control does not
             // take one and keeps to the average by itself.
             if !self.low_latency {
-                let bytes = (bitrate as f64 / 8.0 * RATE_WINDOW_SECS * RATE_HEADROOM) as i64;
+                let bytes = ((bitrate as f64 / 8.0 * RATE_WINDOW_SECS * RATE_HEADROOM) as i64).max(RATE_LIMIT_FLOOR_BYTES);
                 let limits = [number_i64(bytes), number_f64(RATE_WINDOW_SECS)];
                 if let [Some(bytes), Some(seconds)] = &limits {
                     let values = [bytes.0.cast_const(), seconds.0.cast_const()];
@@ -276,8 +311,15 @@ impl Encoder {
         }
         // The rate controller reads the time between pictures off these, so they are real time.
         // They must also only ever go up.
-        let pts = (self.started.elapsed().as_micros() as i64).max(self.last_pts + 1);
+        let pts = (self.started.elapsed().as_micros() as i64).max(self.last_pts.saturating_add(1));
         self.last_pts = pts;
+
+        // Nothing of an earlier call that failed half way is taken for this one's result.
+        {
+            let mut output = self.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            output.frames.clear();
+            output.error = None;
+        }
 
         unsafe {
             let properties = if keyframe {
@@ -302,7 +344,7 @@ impl Encoder {
             )?;
         }
 
-        let mut output = self.output.lock().unwrap();
+        let mut output = self.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(error) = output.error.take() {
             output.frames.clear();
             bail!(error);
@@ -315,26 +357,28 @@ impl Encoder {
 
     /// Sets a property the encoder may not have. That is not worth failing over: the encoder then
     /// works with its own choice, and the log says which.
-    unsafe fn set(&self, key: CFStringRef, value: CFTypeRef, what: &str) {
+    /// Returns whether the encoder took it.
+    unsafe fn set(&self, key: CFStringRef, value: CFTypeRef, what: &str) -> bool {
         let status = VTSessionSetProperty(self.session, key, value);
         if status != 0 {
             log::debug!("the encoder did not take the {what} setting (OSStatus {status})");
         }
+        status == 0
     }
 
-    unsafe fn set_number(&self, key: CFStringRef, value: i32, what: &str) {
+    unsafe fn set_number(&self, key: CFStringRef, value: i32, what: &str) -> bool {
         let number = Owned(CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT32_TYPE, (&value as *const i32).cast()).cast_mut());
-        if !number.0.is_null() {
-            self.set(key, number.0.cast_const(), what);
-        }
+        !number.0.is_null() && self.set(key, number.0.cast_const(), what)
     }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // Invalidating waits for a callback that is running, so nothing writes to `output` after
-        // this, and `output` is dropped after it.
+        // Nothing may write to `output` once it is gone, and it goes right after this. Asking
+        // for every frame to be completed returns when the callbacks for them have; a call that
+        // failed half way may have left one on its way. The session is then closed for good.
         unsafe {
+            VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID);
             VTCompressionSessionInvalidate(self.session);
             CFRelease(self.session.cast_const());
         }
