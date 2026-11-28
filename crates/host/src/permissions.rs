@@ -45,16 +45,43 @@ pub fn require_screen_recording() -> Result<()> {
     anyhow::bail!(SCREEN_RECORDING_HELP)
 }
 
+/// What to tell someone whose Mac has not allowed this program to act as keyboard and mouse.
+pub const ACCESSIBILITY_HELP: &str = "this Mac has not allowed this program to control it. Allow it in System Settings > \
+     Privacy & Security > Accessibility, then start the program again";
+
 /// Whether this process may inject keyboard and mouse input.
 pub fn accessibility() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { mac::AXIsProcessTrusted() != 0 }
+        unsafe { mac::AXIsProcessTrusted() != 0 || mac::CGPreflightPostEventAccess() }
     }
     #[cfg(not(target_os = "macos"))]
     {
         true
     }
+}
+
+/// Has the system ask its user to allow this program to control the machine, and puts it on the
+/// list in System Settings. As with the screen, the answer does not reach a program that is
+/// already running.
+pub fn request_accessibility() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { mac::CGRequestPostEventAccess() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Whether viewers will be able to use this machine and not only see it. When they will not,
+/// asks the system to put the question to its user, and returns what to tell them.
+pub fn check_accessibility() -> Result<(), &'static str> {
+    if accessibility() || request_accessibility() {
+        return Ok(());
+    }
+    Err(ACCESSIBILITY_HELP)
 }
 
 #[cfg(target_os = "macos")]
@@ -63,6 +90,8 @@ mod mac {
     extern "C" {
         pub fn CGPreflightScreenCaptureAccess() -> bool;
         pub fn CGRequestScreenCaptureAccess() -> bool;
+        pub fn CGPreflightPostEventAccess() -> bool;
+        pub fn CGRequestPostEventAccess() -> bool;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]

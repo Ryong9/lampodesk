@@ -111,6 +111,12 @@ impl HostBackend for LocalHost {
         // On macOS the person at the machine has to have allowed it. Without that there is
         // nothing to share, and saying so now is better than registering and failing every viewer.
         lampodesk_host::permissions::require_screen_recording()?;
+        // Being allowed to see and not to control is still worth sharing: viewers watch.
+        if config.host.allow_input {
+            if let Err(help) = lampodesk_host::permissions::check_accessibility() {
+                log::warn!("viewers will see the screen and not be able to use it: {help}");
+            }
+        }
 
         let mut running = self.running.lock().unwrap();
         // A start without a stop in between would leave two hosts registered under one ID.

@@ -21,8 +21,8 @@ cargo test --workspace
 ```
 
 - Windows: Visual Studio C++ 빌드 도구 필요.
-- macOS: `xcode-select --install` 후 같은 명령. 뷰어가 대상이다. 호스트는 구현 중이며 화면 보기까지 들어 있고
-  조작은 아직 없다(`docs/macos-host-design.md`).
+- macOS: `xcode-select --install` 후 같은 명령. 뷰어가 대상이다. 호스트는 구현 중이며 화면 보기와 조작까지 들어 있다
+  (`docs/macos-host-design.md`).
 
 ## 실행
 
@@ -115,8 +115,8 @@ scripts\install.ps1 -Uninstall
 
 - 인증 잠금은 호스트가 보는 주소 기준이다. 같은 공인 IP를 쓰는 사람들(사무실 NAT, 통신사 NAT, 같은 TURN
   중계 서버)은 잠금을 공유하므로, 그 안의 누군가가 5번 실패하면 같은 주소의 다른 사용자도 5분간 잠긴다.
-- 호스트는 Windows만 완성되어 있다. macOS 호스트는 화면 보기까지 구현했고 실제 접속으로는 아직 확인하지
-  않았다. 화면 기록 권한이 필요하다. 하드웨어 H.264 인코더가 없는 PC에서는 동작하지 않는다.
+- 호스트는 Windows만 완성되어 있다. macOS 호스트는 화면 보기를 맥 한 대 안에서 확인했고, 조작은 구현만 하고
+  실행해 보지 않았다. 화면 기록 권한이 필요하고, 조작에는 손쉬운 사용 권한도 필요하다. 하드웨어 H.264 인코더가 없는 PC에서는 동작하지 않는다.
 - 호스트가 일반 권한으로 실행되므로 관리자 권한 창, UAC 창, 로그인 화면은 조작할 수 없다.
   (SYSTEM 서비스로 설치해야 해결된다.)
 - macOS 뷰어의 VideoToolbox 디코더에 문제가 있으면 `--software-decoder`로 소프트웨어 디코더를 쓴다.

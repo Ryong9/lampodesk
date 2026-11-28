@@ -1,0 +1,562 @@
+//! Input injection with Core Graphics events (`CGEventPost`).
+//!
+//! Keys are injected as virtual key codes, which name a place on the keyboard and not a
+//! character. That lets this Mac's own keyboard layout and input source interpret them — Hangul
+//! composition and layout-dependent shortcuts behave as if the keyboard were plugged in here.
+//!
+//! macOS delivers none of this unless its user has allowed this program to control the machine
+//! (System Settings > Privacy & Security > Accessibility). Events posted without that are dropped
+//! without an error, which is why [`MacInjector::new`] asks first.
+//!
+//! Limits: input may not reach the login window or the lock screen, the media keys of the
+//! consumer page are not injected, and Caps Lock is kept as this injector's own state rather
+//! than the keyboard's (the light does not change).
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use keycode::KeyMap;
+use lampodesk_proto as proto;
+
+use super::{split_usb, unit, Injector};
+use crate::video::DisplayRect;
+
+const USB_PAGE_KEYBOARD: u16 = 0x07;
+
+/// `kCGEventSourceStateHIDSystemState`: events made from this source look like hardware's.
+const SOURCE_HID_SYSTEM: i32 = 1;
+/// `kCGHIDEventTap`: where hardware events enter, so the pointer on the screen moves too.
+const TAP_HID: u32 = 0;
+
+// CGEventType
+const LEFT_DOWN: u32 = 1;
+const LEFT_UP: u32 = 2;
+const RIGHT_DOWN: u32 = 3;
+const RIGHT_UP: u32 = 4;
+const MOUSE_MOVED: u32 = 5;
+const LEFT_DRAGGED: u32 = 6;
+const RIGHT_DRAGGED: u32 = 7;
+const FLAGS_CHANGED: u32 = 12;
+const OTHER_DOWN: u32 = 25;
+const OTHER_UP: u32 = 26;
+const OTHER_DRAGGED: u32 = 27;
+
+// CGEventField
+const FIELD_CLICK_STATE: u32 = 1;
+const FIELD_DELTA_X: u32 = 4;
+const FIELD_DELTA_Y: u32 = 5;
+const FIELD_AUTOREPEAT: u32 = 8;
+
+// CGEventFlags, and below them the bits that say which of a pair of modifier keys is down.
+const FLAG_CAPS_LOCK: u64 = 0x1_0000;
+const FLAG_SHIFT: u64 = 0x2_0000;
+const FLAG_CONTROL: u64 = 0x4_0000;
+const FLAG_OPTION: u64 = 0x8_0000;
+const FLAG_COMMAND: u64 = 0x10_0000;
+const FLAG_NUMERIC_PAD: u64 = 0x20_0000;
+const FLAG_FUNCTION: u64 = 0x80_0000;
+
+/// `kCGScrollEventUnitPixel`. Pixels rather than lines, so that the small steps of a touchpad at
+/// the viewer scroll smoothly here.
+const SCROLL_UNIT_PIXEL: u32 = 0;
+/// How far one notch of a classic wheel scrolls.
+const PIXELS_PER_NOTCH: f32 = 40.0;
+
+/// Two presses of a button count as a double click when they are this close in time and place.
+/// macOS does not count for injected events, and its own setting is only readable through
+/// AppKit; this is that setting's default.
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+const MULTI_CLICK_DISTANCE: f64 = 4.0;
+
+// Virtual key codes that the table does not have, or that need deciding here.
+const VK_CAPS_LOCK: u16 = 0x39;
+const VK_JIS_EISU: u16 = 0x66;
+const VK_JIS_KANA: u16 = 0x68;
+const VK_F13: u16 = 0x69;
+const VK_F14: u16 = 0x6b;
+const VK_F15: u16 = 0x71;
+const VK_HELP: u16 = 0x72;
+
+const USB_CAPS_LOCK: u16 = 0x39;
+const USB_LANG1: u16 = 0x90;
+const USB_LANG2: u16 = 0x91;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
+    fn CGEventCreateMouseEvent(source: *mut c_void, mouse_type: u32, position: CGPoint, button: u32) -> *mut c_void;
+    fn CGEventCreateKeyboardEvent(source: *mut c_void, virtual_key: u16, key_down: bool) -> *mut c_void;
+    /// The form of `CGEventCreateScrollWheelEvent` without a variable argument list.
+    fn CGEventCreateScrollWheelEvent2(
+        source: *mut c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> *mut c_void;
+    fn CGEventSetType(event: *mut c_void, event_type: u32);
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(object: *const c_void);
+}
+
+/// A `CGEventSource`, released when dropped.
+struct Source(*mut c_void);
+
+// An event source is a reference-counted, immutable description; Core Graphics allows events to
+// be made from it and posted on any thread.
+unsafe impl Send for Source {}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+/// Fills in an event, posts it and lets go of it. A null event (Core Graphics could not make
+/// one) is left out.
+fn post(event: *mut c_void, fill: impl FnOnce(*mut c_void)) {
+    if event.is_null() {
+        log::debug!("an input event could not be made");
+        return;
+    }
+    fill(event);
+    unsafe {
+        CGEventPost(TAP_HID, event);
+        CFRelease(event);
+    }
+}
+
+/// A press of a mouse button, remembered for counting the next one.
+#[derive(Clone, Copy, Debug)]
+struct Click {
+    button: proto::Button,
+    at: Instant,
+    position: CGPoint,
+    count: i64,
+}
+
+/// How many presses in a row this one is: 2 for a double click, 3 for a triple.
+fn click_count(previous: Option<Click>, button: proto::Button, at: Instant, position: CGPoint) -> i64 {
+    match previous {
+        Some(p)
+            if p.button == button
+                && at.saturating_duration_since(p.at) <= MULTI_CLICK_INTERVAL
+                && (position.x - p.position.x).abs() <= MULTI_CLICK_DISTANCE
+                && (position.y - p.position.y).abs() <= MULTI_CLICK_DISTANCE =>
+        {
+            p.count.saturating_add(1)
+        }
+        _ => 1,
+    }
+}
+
+/// Where a normalised position on the captured display is on the desktop, in the points
+/// Core Graphics events use. The display's rectangle is in points too, so a capture that was
+/// scaled down, or a Retina display, changes nothing here.
+fn to_point(display: DisplayRect, x: f32, y: f32) -> CGPoint {
+    CGPoint {
+        x: display.left as f64 + unit(x) * (display.width.max(1) - 1) as f64,
+        y: display.top as f64 + unit(y) * (display.height.max(1) - 1) as f64,
+    }
+}
+
+/// (event when pressed, when released, when moved while held, button number)
+fn button_events(button: proto::Button) -> (u32, u32, u32, u32) {
+    match button {
+        proto::Button::Left => (LEFT_DOWN, LEFT_UP, LEFT_DRAGGED, 0),
+        proto::Button::Right => (RIGHT_DOWN, RIGHT_UP, RIGHT_DRAGGED, 1),
+        proto::Button::Middle => (OTHER_DOWN, OTHER_UP, OTHER_DRAGGED, 2),
+        proto::Button::Back => (OTHER_DOWN, OTHER_UP, OTHER_DRAGGED, 3),
+        proto::Button::Forward => (OTHER_DOWN, OTHER_UP, OTHER_DRAGGED, 4),
+    }
+}
+
+/// The event a movement of the pointer is, given the buttons held: with a button down it has to
+/// be a drag of that button, or windows do not move and nothing is selected.
+fn move_event(held: &HashSet<i32>) -> (u32, u32) {
+    [proto::Button::Left, proto::Button::Right, proto::Button::Middle, proto::Button::Back, proto::Button::Forward]
+        .into_iter()
+        .find(|b| held.contains(&(*b as i32)))
+        .map(|b| {
+            let (_, _, dragged, number) = button_events(b);
+            (dragged, number)
+        })
+        .unwrap_or((MOUSE_MOVED, 0))
+}
+
+/// The virtual key code for a USB key, for the keys that are sent as they are. `None` for keys
+/// a Mac has no place for and for anything off the keyboard page.
+fn virtual_key(usb: u32) -> Option<u16> {
+    let (page, usage) = split_usb(usb);
+    if page != USB_PAGE_KEYBOARD {
+        return None;
+    }
+    match usage {
+        // What these keys are on an Apple keyboard, where the table has nothing.
+        0x46 => Some(VK_F13), // Print Screen
+        0x47 => Some(VK_F14), // Scroll Lock
+        0x48 => Some(VK_F15), // Pause
+        0x75 => Some(VK_HELP),
+        _ => match KeyMap::from_usb_code(page, usage).ok()?.mac {
+            0xffff => None,
+            code => Some(code),
+        },
+    }
+}
+
+/// The flag a modifier key sets, and the bit that says which of the pair it is.
+fn modifier_flags(usage: u16) -> Option<u64> {
+    Some(match usage {
+        0xe0 => FLAG_CONTROL | 0x0001,
+        0xe1 => FLAG_SHIFT | 0x0002,
+        0xe2 => FLAG_OPTION | 0x0020,
+        0xe3 => FLAG_COMMAND | 0x0008,
+        0xe4 => FLAG_CONTROL | 0x2000,
+        0xe5 => FLAG_SHIFT | 0x0004,
+        0xe6 => FLAG_OPTION | 0x0040,
+        0xe7 => FLAG_COMMAND | 0x0010,
+        _ => return None,
+    })
+}
+
+/// The flags a key carries by being where it is on the keyboard, as hardware sets them.
+fn position_flags(usage: u16) -> u64 {
+    match usage {
+        // Arrows.
+        0x4f..=0x52 => FLAG_FUNCTION | FLAG_NUMERIC_PAD,
+        // F1 to F12, Print Screen to Pause (F13 to F15 here), Insert to Page Down, F13 to F24, Help.
+        0x3a..=0x4e | 0x68..=0x73 | 0x75 => FLAG_FUNCTION,
+        // The numeric keypad.
+        0x53..=0x63 | 0x67 => FLAG_NUMERIC_PAD,
+        _ => 0,
+    }
+}
+
+pub struct MacInjector {
+    source: Source,
+    held_keys: HashSet<u32>,
+    held_buttons: HashSet<i32>,
+    caps_lock: bool,
+    /// The key the Hangul/English key was last sent as, and is released as.
+    language_key: u16,
+    position: Option<CGPoint>,
+    click: Option<Click>,
+    /// Scrolling smaller than one pixel, carried over to the next event.
+    wheel_remainder: (f32, f32),
+}
+
+impl MacInjector {
+    pub fn new() -> anyhow::Result<Self> {
+        if !crate::permissions::accessibility() {
+            anyhow::bail!(crate::permissions::ACCESSIBILITY_HELP);
+        }
+        let source = Source(unsafe { CGEventSourceCreate(SOURCE_HID_SYSTEM) });
+        if source.0.is_null() {
+            anyhow::bail!("Core Graphics gave no event source");
+        }
+        // By default the keyboard and mouse of this Mac are ignored for a quarter of a second
+        // after each injected event. The person sitting at it keeps the use of both.
+        unsafe { CGEventSourceSetLocalEventsSuppressionInterval(source.0, 0.0) };
+        Ok(Self {
+            source,
+            held_keys: HashSet::new(),
+            held_buttons: HashSet::new(),
+            caps_lock: false,
+            language_key: VK_JIS_EISU,
+            position: None,
+            click: None,
+            wheel_remainder: (0.0, 0.0),
+        })
+    }
+
+    /// The modifier flags of the keys held now.
+    fn flags(&self) -> u64 {
+        let held = self.held_keys.iter().filter_map(|usb| modifier_flags(split_usb(*usb).1)).fold(0, |a, b| a | b);
+        held | if self.caps_lock { FLAG_CAPS_LOCK } else { 0 }
+    }
+
+    fn post_mouse(&mut self, event_type: u32, button: u32, position: CGPoint, clicks: i64) {
+        let flags = self.flags();
+        let delta = self.position.map(|p| (position.x - p.x, position.y - p.y)).unwrap_or((0.0, 0.0));
+        self.position = Some(position);
+        post(unsafe { CGEventCreateMouseEvent(self.source.0, event_type, position, button) }, |event| unsafe {
+            CGEventSetFlags(event, flags);
+            CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, clicks);
+            // Some programs follow the movement rather than the position.
+            CGEventSetIntegerValueField(event, FIELD_DELTA_X, delta.0.round() as i64);
+            CGEventSetIntegerValueField(event, FIELD_DELTA_Y, delta.1.round() as i64);
+        });
+    }
+
+    fn move_to(&mut self, position: CGPoint) {
+        if self.position == Some(position) {
+            return;
+        }
+        let (event_type, button) = move_event(&self.held_buttons);
+        let clicks = if event_type == MOUSE_MOVED { 0 } else { self.click.map_or(1, |c| c.count) };
+        self.post_mouse(event_type, button, position, clicks);
+    }
+
+    fn post_key(&mut self, virtual_key: u16, down: bool, flags: u64, modifier: bool, repeat: bool) {
+        post(unsafe { CGEventCreateKeyboardEvent(self.source.0, virtual_key, down) }, |event| unsafe {
+            if modifier {
+                // A modifier is not a key going down or up but the flags changing.
+                CGEventSetType(event, FLAGS_CHANGED);
+            }
+            CGEventSetFlags(event, flags);
+            if repeat {
+                CGEventSetIntegerValueField(event, FIELD_AUTOREPEAT, 1);
+            }
+        });
+    }
+
+    /// The virtual key a USB key is sent as now. The Hangul/English key has no place on a Mac's
+    /// keyboard: it is sent as the two keys of a Japanese keyboard that choose the other and the
+    /// Latin input source, in turn.
+    fn resolve(&mut self, usb: u32, down: bool, repeat: bool) -> Option<u16> {
+        let (page, usage) = split_usb(usb);
+        if page == USB_PAGE_KEYBOARD && usage == USB_LANG1 {
+            if down && !repeat {
+                self.language_key = if self.language_key == VK_JIS_KANA { VK_JIS_EISU } else { VK_JIS_KANA };
+            }
+            return Some(self.language_key);
+        }
+        if page == USB_PAGE_KEYBOARD && usage == USB_LANG2 {
+            // Hanja. A Mac converts with Option+Return, which this key cannot stand for.
+            return None;
+        }
+        virtual_key(usb)
+    }
+}
+
+impl Injector for MacInjector {
+    fn mouse_move(&mut self, display: DisplayRect, x: f32, y: f32) {
+        self.move_to(to_point(display, x, y));
+    }
+
+    fn mouse_button(&mut self, display: DisplayRect, button: proto::Button, down: bool, x: f32, y: f32) {
+        if down {
+            self.held_buttons.insert(button as i32);
+        } else if !self.held_buttons.remove(&(button as i32)) {
+            return;
+        }
+        // A release on a screen that is not known any more happens where the pointer was left.
+        let position = match (display.width > 0 && display.height > 0, self.position) {
+            (true, _) => to_point(display, x, y),
+            (false, Some(last)) => last,
+            (false, None) => return,
+        };
+        let (pressed, released, _, number) = button_events(button);
+        let clicks = if down {
+            let count = click_count(self.click, button, Instant::now(), position);
+            self.click = Some(Click { button, at: Instant::now(), position, count });
+            count
+        } else {
+            self.click.filter(|c| c.button == button).map_or(1, |c| c.count)
+        };
+        // The event carries its own position, so the click lands where it was made even when
+        // the movement before it was lost.
+        self.post_mouse(if down { pressed } else { released }, number, position, clicks);
+    }
+
+    fn mouse_wheel(&mut self, dx: f32, dy: f32) {
+        let finite = |v: f32| if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+        let total = (
+            self.wheel_remainder.0 + finite(dx) * PIXELS_PER_NOTCH,
+            self.wheel_remainder.1 + finite(dy) * PIXELS_PER_NOTCH,
+        );
+        let whole = (total.0.trunc(), total.1.trunc());
+        self.wheel_remainder = (total.0 - whole.0, total.1 - whole.1);
+        if whole == (0.0, 0.0) {
+            return;
+        }
+        let flags = self.flags();
+        // Up is positive for both. Sideways, Core Graphics counts to the left as positive and
+        // the viewer to the right.
+        let event = unsafe {
+            CGEventCreateScrollWheelEvent2(self.source.0, SCROLL_UNIT_PIXEL, 2, whole.1 as i32, -(whole.0 as i32), 0)
+        };
+        post(event, |event| unsafe { CGEventSetFlags(event, flags) });
+    }
+
+    fn key(&mut self, usb: u32, down: bool) {
+        let repeat = down && self.held_keys.contains(&usb);
+        let Some(virtual_key) = self.resolve(usb, down, repeat) else {
+            log::debug!("no key on a Mac for USB key {usb:#08x}");
+            return;
+        };
+        if down {
+            self.held_keys.insert(usb);
+        } else if !self.held_keys.remove(&usb) {
+            return;
+        }
+        let usage = split_usb(usb).1;
+        if usage == USB_CAPS_LOCK {
+            // Each press turns it over; the release changes nothing.
+            if down && !repeat {
+                self.caps_lock = !self.caps_lock;
+                self.post_key(VK_CAPS_LOCK, true, self.flags(), true, false);
+            }
+            return;
+        }
+        if modifier_flags(usage).is_some() {
+            if !repeat {
+                // `held_keys` is already as it is after this event, and so are the flags.
+                self.post_key(virtual_key, down, self.flags(), true, false);
+            }
+            return;
+        }
+        self.post_key(virtual_key, down, self.flags() | position_flags(usage), false, repeat);
+    }
+
+    fn release_all(&mut self) {
+        // Ordinary keys first, while the modifiers they were pressed with are still down.
+        let mut held: Vec<u32> = std::mem::take(&mut self.held_keys).into_iter().collect();
+        held.sort_by_key(|usb| modifier_flags(split_usb(*usb).1).is_some());
+        self.held_keys = held.iter().copied().collect();
+        for usb in held {
+            self.key(usb, false);
+        }
+        for button in std::mem::take(&mut self.held_buttons) {
+            let (Ok(button), Some(position)) = (proto::Button::try_from(button), self.position) else { continue };
+            let (_, released, _, number) = button_events(button);
+            self.post_mouse(released, number, position, 1);
+        }
+    }
+}
+
+impl Drop for MacInjector {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: u32 = 0x07_0000;
+
+    #[test]
+    fn common_keys_have_their_virtual_key_codes() {
+        assert_eq!(virtual_key(KEY | 0x04), Some(0x00)); // A, whose code is zero
+        assert_eq!(virtual_key(KEY | 0x28), Some(0x24)); // Return
+        assert_eq!(virtual_key(KEY | 0x2c), Some(0x31)); // Space
+        assert_eq!(virtual_key(KEY | 0x2a), Some(0x33)); // Backspace is Delete on a Mac
+        assert_eq!(virtual_key(KEY | 0x4c), Some(0x75)); // Delete is Forward Delete
+        assert_eq!(virtual_key(KEY | 0x29), Some(0x35)); // Escape
+        assert_eq!(virtual_key(KEY | 0x2b), Some(0x30)); // Tab
+        assert_eq!(virtual_key(KEY | 0x50), Some(0x7b)); // Left arrow
+        assert_eq!(virtual_key(KEY | 0x52), Some(0x7e)); // Up arrow
+        assert_eq!(virtual_key(KEY | 0x3a), Some(0x7a)); // F1
+        assert_eq!(virtual_key(KEY | 0x45), Some(0x6f)); // F12
+        assert_eq!(virtual_key(KEY | 0x58), Some(0x4c)); // Keypad Enter
+    }
+
+    #[test]
+    fn modifiers_land_on_the_keys_in_the_same_places() {
+        // The Windows key is where Command is, and Alt where Option is.
+        assert_eq!(virtual_key(KEY | 0xe0), Some(0x3b)); // Left Control
+        assert_eq!(virtual_key(KEY | 0xe1), Some(0x38)); // Left Shift
+        assert_eq!(virtual_key(KEY | 0xe2), Some(0x3a)); // Left Alt: Option
+        assert_eq!(virtual_key(KEY | 0xe3), Some(0x37)); // Left Windows: Command
+        assert_eq!(virtual_key(KEY | 0xe4), Some(0x3e)); // Right Control
+        assert_eq!(virtual_key(KEY | 0xe5), Some(0x3c)); // Right Shift
+        assert_eq!(virtual_key(KEY | 0xe6), Some(0x3d)); // Right Alt: Option
+        assert_eq!(virtual_key(KEY | 0xe7), Some(0x36)); // Right Windows: Command
+        assert_eq!(modifier_flags(0xe3), Some(FLAG_COMMAND | 0x08));
+        assert_eq!(modifier_flags(0xe6), Some(FLAG_OPTION | 0x40));
+        assert_eq!(modifier_flags(0x04), None);
+    }
+
+    #[test]
+    fn keys_the_table_lacks_are_filled_in_or_left_out() {
+        assert_eq!(virtual_key(KEY | 0x46), Some(VK_F13)); // Print Screen
+        assert_eq!(virtual_key(KEY | 0x47), Some(VK_F14)); // Scroll Lock
+        assert_eq!(virtual_key(KEY | 0x48), Some(VK_F15)); // Pause
+        assert_eq!(virtual_key(KEY | 0x75), Some(VK_HELP));
+        assert_eq!(virtual_key(KEY | 0x66), None); // Power
+        assert_eq!(virtual_key(KEY | 0xffff), None);
+        // Media keys are on another page, and are not keyboard events on a Mac.
+        assert_eq!(virtual_key(0x0c_00cd), None);
+        assert_eq!(virtual_key(0x0c_0004), None, "a usage of another page is not the letter with the same number");
+    }
+
+    #[test]
+    fn keys_carry_the_flags_of_their_place() {
+        assert_eq!(position_flags(0x50), FLAG_FUNCTION | FLAG_NUMERIC_PAD); // Left arrow
+        assert_eq!(position_flags(0x3a), FLAG_FUNCTION); // F1
+        assert_eq!(position_flags(0x4a), FLAG_FUNCTION); // Home
+        assert_eq!(position_flags(0x59), FLAG_NUMERIC_PAD); // Keypad 1
+        assert_eq!(position_flags(0x04), 0); // A
+        assert_eq!(position_flags(0x28), 0); // Return
+    }
+
+    #[test]
+    fn positions_are_in_the_points_of_the_display() {
+        // A Retina display: 1512x982 points, whatever the pixels are.
+        let display = DisplayRect { left: 0, top: 0, width: 1512, height: 982 };
+        assert_eq!(to_point(display, 0.0, 0.0), CGPoint { x: 0.0, y: 0.0 });
+        assert_eq!(to_point(display, 1.0, 1.0), CGPoint { x: 1511.0, y: 981.0 });
+        assert_eq!(to_point(display, 0.5, 0.5), CGPoint { x: 755.5, y: 490.5 });
+        // A second display to the left of and above the main one has negative coordinates.
+        let second = DisplayRect { left: -1920, top: -200, width: 1920, height: 1080 };
+        assert_eq!(to_point(second, 0.0, 0.0), CGPoint { x: -1920.0, y: -200.0 });
+        assert_eq!(to_point(second, 1.0, 1.0), CGPoint { x: -1.0, y: 879.0 });
+        // Out-of-range input cannot leave the captured display.
+        assert_eq!(to_point(second, 9.0, -4.0), CGPoint { x: -1.0, y: -200.0 });
+        assert_eq!(to_point(second, f32::NAN, f32::NAN), CGPoint { x: -960.5, y: 339.5 });
+    }
+
+    #[test]
+    fn presses_close_in_time_and_place_count_up() {
+        let start = Instant::now();
+        let here = CGPoint { x: 100.0, y: 100.0 };
+        let left = proto::Button::Left;
+        assert_eq!(click_count(None, left, start, here), 1);
+
+        let first = Click { button: left, at: start, position: here, count: 1 };
+        let soon = start + Duration::from_millis(200);
+        assert_eq!(click_count(Some(first), left, soon, here), 2);
+        assert_eq!(click_count(Some(first), left, soon, CGPoint { x: 103.0, y: 98.0 }), 2, "a hand is not that steady");
+        let second = Click { count: 2, at: soon, ..first };
+        assert_eq!(click_count(Some(second), left, soon + Duration::from_millis(200), here), 3);
+
+        assert_eq!(click_count(Some(first), left, start + Duration::from_millis(900), here), 1, "too late");
+        assert_eq!(click_count(Some(first), left, soon, CGPoint { x: 140.0, y: 100.0 }), 1, "somewhere else");
+        assert_eq!(click_count(Some(first), proto::Button::Right, soon, here), 1, "another button");
+        // A clock that went backwards is not a reason to panic.
+        assert_eq!(click_count(Some(Click { at: soon, ..first }), left, start, here), 2);
+    }
+
+    #[test]
+    fn moving_with_a_button_down_is_a_drag_of_that_button() {
+        let mut held = HashSet::new();
+        assert_eq!(move_event(&held), (MOUSE_MOVED, 0));
+        held.insert(proto::Button::Right as i32);
+        assert_eq!(move_event(&held), (RIGHT_DRAGGED, 1));
+        held.insert(proto::Button::Left as i32);
+        assert_eq!(move_event(&held), (LEFT_DRAGGED, 0), "the left button comes first");
+        let mut other = HashSet::new();
+        other.insert(proto::Button::Back as i32);
+        assert_eq!(move_event(&other), (OTHER_DRAGGED, 3));
+    }
+}
