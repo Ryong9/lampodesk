@@ -174,7 +174,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 
 | 항목 | 내용 | 담당 | 브랜치 | 상태 |
 |---|---|---|---|---|
-| 시그널링 서버 보강 | `docs/signal-hardening.md` "조치 계획"의 1~3단계: 속도·수량 제한, 등록 정리, 접근 통제. 2단계의 "소유권 거부 시 새 ID 생성"은 호스트 쪽 변경 | macOS 구현, Windows 확인 | `signal-hardening` | 대기 |
+| 시그널링 서버 보강 | `docs/signal-hardening.md` "조치 계획"의 1~3단계: 속도·수량 제한, 등록 정리, 접근 통제. 2단계의 "소유권 거부 시 새 ID 생성"은 호스트 쪽 변경. 일부는 이미 들어가 있고, 남은 것의 구체적인 방법은 같은 문서의 "상세 설계"(2026-11-28) | macOS 구현, Windows 확인 | `signal-hardening` | 설계 확인 대기 |
 | 연결 경로 표시 | 선택된 경로(직접, 중계)를 로그와 뷰어 상태에 표시 | macOS 구현, Windows 확인 | `turn-support` | 대기 |
 | 중계 전용 시험 옵션 | 직접 연결 후보를 쓰지 않는 옵션. TURN 경로를 같은 망에서 시험하기 위한 것 | macOS 구현, Windows 확인 | `turn-support` | 대기 |
 | 중계 서버 | 직접 만드는 중계 서버 `lampodesk-relay`(`crates/relay`). 설계는 `docs/relay-server-design.md`. 선행 작업과 단계도 그 문서에 있음. `main` 병합은 나중에 하고 `relay-server` 브랜치로 관리(2026-11-28 결정) | macOS 구현, Windows 확인 | `relay-server` | 설계 확인 대기 |
