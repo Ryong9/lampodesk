@@ -12,6 +12,7 @@ members = [
     "crates/app",
     "crates/guard",
     "crates/icon",
+    "crates/enroll",
 ]
 
 [workspace.package]
@@ -27,9 +28,11 @@ lampodesk-control = { path = "crates/control" }
 lampodesk-host = { path = "crates/host" }
 lampodesk-guard = { path = "crates/guard" }
 lampodesk-icon = { path = "crates/icon" }
+lampodesk-enroll = { path = "crates/enroll" }
 
 anyhow = "1"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"

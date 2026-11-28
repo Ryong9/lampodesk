@@ -1,0 +1,13 @@
+[package]
+name = "lampodesk-enroll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What a signaling server and an app agree on about access keys: the connection code and the handshake headers"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true

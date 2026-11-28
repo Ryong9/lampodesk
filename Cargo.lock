@@ -2483,6 +2483,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lampodesk-enroll"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lampodesk-guard"
 version = "0.1.0"
 dependencies = [
@@ -2549,10 +2560,12 @@ dependencies = [
  "clap",
  "env_logger",
  "futures-util",
+ "lampodesk-enroll",
  "lampodesk-guard",
  "lampodesk-proto",
  "log",
  "rand 0.9.5",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
