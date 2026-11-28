@@ -357,8 +357,9 @@ pub fn recent_failures(entries: &[LogEntry], now_unix: u64) -> Option<(usize, us
 /// Whether what was typed can be a connection code, so that the button is not offered for a
 /// stray word. Whether it is one is for the agent to say.
 pub fn looks_like_connection_code(text: &str) -> bool {
-    let text = text.trim();
-    text.len() > 40 && text.starts_with("LD1.") && !text.contains(char::is_whitespace)
+    // Spaces and line ends are not part of a code; a mail program may have put some in.
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    text.len() > 40 && text.starts_with("LD1.")
 }
 
 #[cfg(test)]
@@ -531,7 +532,8 @@ mod tests {
         assert!(!looks_like_connection_code(""));
         assert!(!looks_like_connection_code("LD1."));
         assert!(!looks_like_connection_code("wss://signal.example.com"));
-        assert!(!looks_like_connection_code(&format!("LD1.{} {}", "a".repeat(30), "b".repeat(30))));
+        assert!(looks_like_connection_code(&format!("LD1.{}\n {}", "a".repeat(30), "b".repeat(30))), "wrapped by a mail program");
+        assert!(!looks_like_connection_code(&format!("LD2.{}", "a".repeat(60))));
         assert!(looks_like_connection_code(&format!("  LD1.{}\n", "a".repeat(60))));
     }
 

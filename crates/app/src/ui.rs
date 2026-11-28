@@ -737,6 +737,11 @@ impl Controller {
         let service = snapshot.agent.as_ref().is_some_and(|a| a.mode == Mode::Service);
 
         let mut draft = self.draft.take().unwrap_or_else(|| SettingsDraft::from_settings(saved));
+        if saved.enrolled {
+            // Not editable here, so never different from what is saved: an address typed before
+            // the code was entered would otherwise have every later save refused.
+            draft.signal_url = saved.signal_url.clone();
+        }
         card(ui, |ui| {
             ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
             ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
@@ -757,16 +762,18 @@ impl Controller {
             }
             ui.add_space(8.0);
             ui.label(self.t("연결 코드", "Connection code"));
-            ui.add(TextEdit::singleline(&mut self.connection_code).password(true).desired_width(f32::INFINITY));
+            ui.add(TextEdit::singleline(&mut self.connection_code).password(true).char_limit(4096).desired_width(f32::INFINITY));
             muted(ui, self.t(
                 "서버 관리자에게 받은 코드를 붙여 넣으세요. 서버 주소가 코드에 들어 있습니다.",
                 "Paste the code the server's administrator gave you. It carries the server's address.",
             ));
-            let code = self.connection_code.trim().to_string();
             ui.horizontal(|ui| {
-                if ui.add_enabled(model::looks_like_connection_code(&code), primary(self.t("코드 등록", "Enter code"))).clicked() {
+                let ready = model::looks_like_connection_code(&self.connection_code);
+                if ui.add_enabled(ready, primary(self.t("코드 등록", "Enter code"))).clicked() {
                     self.settings_note = None;
-                    self.link.send(Command::Enroll(code));
+                    // Taken out of the field as it is sent: it is not left behind in a window
+                    // that may sit hidden for days, and the button cannot send it twice.
+                    self.link.send(Command::Enroll(std::mem::take(&mut self.connection_code)));
                 }
                 if in_session {
                     muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));

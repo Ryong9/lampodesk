@@ -193,7 +193,13 @@ async fn carry_out(client: &Client, command: Command) -> Result<Done, ControlErr
             .request(lampodesk_control::Request::AnswerConsent { session, allow })
             .await
             .map(|_| Done::ConsentAnswered),
-        Command::Enroll(code) => client.enroll(code).await.map(|_| Done::Enrolled),
+        Command::Enroll(code) => client.enroll(code).await.map(|_| Done::Enrolled).map_err(|mut e| {
+            // An agent from before connection codes says only that it does not know the request.
+            if e.code == ControlError::UNKNOWN_REQUEST {
+                e.message = "the agent that is running is older than this window and knows no connection codes; restart it".into();
+            }
+            e
+        }),
         Command::SetPassword(password) => client.set_password(password).await.map(|reply| match reply.generated {
             Some(generated) => Done::PasswordGenerated(generated),
             None => Done::PasswordChanged,

@@ -152,7 +152,6 @@ fn print_status(status: &Status) {
     }
 }
 
-/// Reads a new password without echoing it, or from piped input.
 /// Reads a connection code without leaving it on the screen or in the shell's history.
 fn read_connection_code() -> Result<String> {
     use std::io::IsTerminal;
@@ -166,6 +165,7 @@ fn read_connection_code() -> Result<String> {
     Ok(code.trim().to_string())
 }
 
+/// Reads a new password without echoing it, or from piped input.
 fn read_new_password() -> Result<String> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
@@ -203,17 +203,38 @@ async fn enroll(endpoint: &std::path::Path, config_path: &std::path::Path) -> Re
     let server = match lampodesk_control::connect(endpoint).await {
         Ok(client) => {
             let client: Client = client;
-            client.enroll(code).await?.signal_url
+            let settings = client.enroll(code).await.map_err(|e| {
+                if e.code == lampodesk_control::ControlError::UNKNOWN_REQUEST {
+                    anyhow::anyhow!("the agent that is running is older than this program and knows no connection codes; restart it")
+                } else {
+                    e.into()
+                }
+            })?;
+            println!("If a viewer was connected, it was disconnected.");
+            settings.signal_url
         }
-        Err(_) => {
+        // Nothing is listening there: no agent runs, and the configuration is the place.
+        Err(e) if nobody_listening(&e) => {
             let mut config = Config::load(config_path)?;
             config.enroll(&code)?;
             config.save(config_path)?;
             config.signal_url
         }
+        // Something is there and did not answer. Writing the file behind a running agent's back
+        // would be undone by the agent's next save, with the code seeming to have been taken.
+        Err(e) => return Err(e).context("an agent seems to be running and did not answer; nothing was changed"),
     };
     println!("This app now uses {server}.");
     Ok(())
+}
+
+/// Whether connecting failed because there is no agent to connect to, and not for anything else.
+fn nobody_listening(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
 }
 
 async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()> {

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use lampodesk_enroll::{key_header_value, refusal, DEVICE_HEADER, KEY_HEADER};
+use lampodesk_enroll::{key_header_value, refusal, DEVICE_HEADER, KEY_HEADER, REFUSAL_HEADER};
 use lampodesk_proto::SignalMsg;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -52,15 +52,15 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// What to tell a person about a refusal, from what the server said.
-fn refusal_text(status: u16, reason: &str) -> Option<&'static str> {
+/// What to tell a person about a refusal, from the reason the server gave. `None` when the
+/// answer is not one of this server's refusals: a proxy in front of it, or something else
+/// altogether, saying no in its own words. That may pass, and is tried again like any failure.
+fn refusal_text(reason: &str) -> Option<&'static str> {
     Some(match reason.trim() {
         refusal::KEY_REQUIRED => "this server only serves apps that have its connection code. Ask its administrator for one and enter it",
         refusal::KEY_INVALID => "this server does not accept this app's key: it was revoked, or the connection code is for another server. Ask the administrator for a new code",
         refusal::OTHER_DEVICE => "this app's key belongs to another device. Each device needs a connection code of its own: ask the administrator for one",
         refusal::ORIGIN => "the server refuses connections made from web pages",
-        // A proxy in front of the server, or a server from before keys, answering in its own words.
-        _ if status == 401 || status == 403 => "the server refused this app",
         _ => return None,
     })
 }
@@ -87,8 +87,10 @@ pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
         Ok(connected) => connected,
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
             let status = response.status().as_u16();
-            let reason = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-            match refusal_text(status, &reason) {
+            // The header first: behind a proxy the body may not have come with the status.
+            let from_header = response.headers().get(REFUSAL_HEADER).and_then(|value| value.to_str().ok());
+            let from_body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+            match refusal_text(from_header.unwrap_or(&from_body)) {
                 Some(text) => return Err(Refused(text.to_string()).into()),
                 None => anyhow::bail!("connecting to {url}: the server answered {status}"),
             }

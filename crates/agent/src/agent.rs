@@ -247,9 +247,19 @@ impl Agent {
 
     /// Changes the configuration and writes it to disk; nothing is kept if the write fails.
     fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<(), ControlError> {
+        self.try_update_config(|config| {
+            change(config);
+            Ok(())
+        })
+    }
+
+    /// Changes the configuration and writes it down, or does neither. What `change` decides, it
+    /// decides on the configuration as it is under the lock: two requests at once do not each
+    /// start from a copy the other has already replaced.
+    fn try_update_config(&self, change: impl FnOnce(&mut Config) -> Result<(), ControlError>) -> Result<(), ControlError> {
         let mut inner = self.inner.lock().unwrap();
         let mut config = inner.config.clone();
-        change(&mut config);
+        change(&mut config)?;
         config.save(&self.config_path).map_err(internal)?;
         inner.config = config;
         Ok(())
@@ -300,11 +310,20 @@ impl Agent {
     /// Takes a connection code. The server and the key change together, and whoever is
     /// connected through the old server is disconnected by the restart.
     fn enroll(&self, code: String) -> Result<Settings, ControlError> {
-        // Decided on a copy first: a code that is not one must leave everything as it was.
-        let mut trial = self.inner.lock().unwrap().config.clone();
-        trial.enroll(&code).map_err(|e| invalid(format!("{e:#}")))?;
-        self.update_config(|config| *config = trial)?;
-        self.restart_if_sharing();
+        let mut changed = false;
+        // A code that is not one fails here and leaves everything as it was.
+        self.try_update_config(|config| {
+            let before = (config.signal_url.clone(), config.signal_key.clone(), config.ice_servers.clone());
+            config.enroll(&code).map_err(|e| invalid(format!("{e:#}")))?;
+            changed = before != (config.signal_url.clone(), config.signal_key.clone(), config.ice_servers.clone());
+            Ok(())
+        })?;
+        // The same code entered again changes nothing and disconnects nobody. Unless the server
+        // had been refusing this app: then entering the code is asking it to try again.
+        let refused = self.inner.lock().unwrap().state == AgentState::Error;
+        if changed || refused {
+            self.restart_if_sharing();
+        }
         Ok(self.settings())
     }
 
@@ -316,13 +335,14 @@ impl Agent {
             }
         }
         let before = self.settings();
-        // The server came with a key in a connection code. An address changed on its own would
-        // send that key to wherever the new address points.
-        if before.enrolled && patch.signal_url.as_ref().is_some_and(|url| *url != before.signal_url) {
-            return Err(invalid("this app was set up with a connection code; to use another server, enter that server's code"));
-        }
-        self.update_config(|config| {
+        self.try_update_config(|config| {
             if let Some(url) = patch.signal_url {
+                // The server came with a key in a connection code, and the two belong together.
+                if config.enrolled() && url != config.signal_url {
+                    return Err(invalid(
+                        "this app was set up with a connection code; to use another server, enter that server's code",
+                    ));
+                }
                 config.signal_url = url;
             }
             if let Some(allow) = patch.allow_input {
@@ -337,6 +357,7 @@ impl Agent {
             if let Some(require) = patch.require_consent {
                 config.host.require_consent = require;
             }
+            Ok(())
         })?;
         // The backend works from the configuration it was started with, so a change means a
         // restart, which disconnects whoever is connected. Saving the same values must not.

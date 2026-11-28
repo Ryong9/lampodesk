@@ -360,6 +360,7 @@ mod tests {
             Request::SetSettings { settings: SettingsPatch { allow_input: Some(false), ..Default::default() } },
             Request::SetPassword { password: Some("correct horse".into()) },
             Request::RecentLog,
+            Request::Enroll { code: "LD1.abc".into() },
         ];
         for (i, request) in requests.iter().enumerate() {
             let (id, decoded) = decode_request(&encode_request(i as u64, request)).unwrap();
@@ -473,6 +474,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!settings.require_consent);
+        assert!(!settings.enrolled, "an agent from before connection codes has none");
         // And a status with nobody waiting looks to an older controller as it always did.
         assert!(!serde_json::to_string(&status).unwrap().contains("consent"));
     }

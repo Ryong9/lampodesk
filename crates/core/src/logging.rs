@@ -23,6 +23,9 @@ const DEFAULT_FILTER: &str = concat!(
 pub fn init(file: Option<&Path>) {
     let env = env_logger::Env::default().filter_or("LAMPODESK_LOG", DEFAULT_FILTER);
     let mut builder = env_logger::Builder::from_env(env);
+    // At its most talkative the WebSocket library prints each request with its headers, and an
+    // enrolled app's headers carry its key. Whatever level was asked for, that is not printed.
+    builder.filter_module("tungstenite::handshake", log::LevelFilter::Debug);
     builder.format(|buf, record| {
         let now = crate::clock::now_us();
         let (secs, micros) = (now / 1_000_000, now % 1_000_000);
@@ -62,7 +65,20 @@ struct CappedLog {
 
 impl CappedLog {
     fn open(path: &Path, limit: u64) -> std::io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        // A log says who connected from where, and a debugging run says more. It is its owner's.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let file = options.open(path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self { path: path.to_path_buf(), file: Some(file), size, limit })
     }

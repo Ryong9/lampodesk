@@ -26,6 +26,9 @@ pub const KEY_HEADER: &str = "authorization";
 const KEY_SCHEME: &str = "Bearer ";
 /// The header the device's own secret travels in.
 pub const DEVICE_HEADER: &str = "x-lampodesk-device";
+/// The header a server's refusal carries its reason in. The reason is in the body too, but a
+/// proxy between the two may hold a body back or wrap it; a header arrives with the status.
+pub const REFUSAL_HEADER: &str = "x-lampodesk-refusal";
 
 /// Why a server turned a connection away before it was made. These go in the body of the
 /// refusal, for the app to tell its user something they can act on.
@@ -42,7 +45,7 @@ pub mod refusal {
 }
 
 /// A relay (TURN) server an app is to use, with the account to use it by.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Relay {
     #[serde(rename = "u")]
     pub urls: Vec<String>,
@@ -52,8 +55,21 @@ pub struct Relay {
     pub credential: String,
 }
 
+// Printed for debugging, these say where and not what: a code in a log is a code given away.
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Relay").field("urls", &self.urls).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ConnectionCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionCode").field("signal_url", &self.signal_url).field("relay", &self.relay).finish_non_exhaustive()
+    }
+}
+
 /// What an administrator hands to the user of one app.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionCode {
     /// Where the signaling server is, as apps reach it (`wss://...`).
     #[serde(rename = "s")]
@@ -71,9 +87,13 @@ impl ConnectionCode {
         format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
     }
 
-    /// Reads a code as it was pasted: spaces and line ends around it are not part of it.
+    /// Reads a code as it was pasted. Spaces and line ends are not part of it, around it or
+    /// inside it: a mail program that wrapped the line has not changed the code.
     pub fn decode(text: &str) -> Result<Self> {
-        let text = text.trim();
+        if text.len() > MAX_CODE_CHARS * 2 {
+            bail!("this is too long to be a connection code");
+        }
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         if text.len() > MAX_CODE_CHARS {
             bail!("this is too long to be a connection code");
         }
@@ -105,10 +125,44 @@ impl ConnectionCode {
     }
 }
 
-/// Whether `url` is where a signaling server can be: `ws://` or `wss://` and a host.
+/// Whether `url` is where a signaling server can be: `ws://` or `wss://`, a host, a port if
+/// one is given, and at most a path. No user name in it, and no query: an address is shown in
+/// windows and written to logs, and those are places for an address only.
 pub fn valid_signal_url(url: &str) -> bool {
-    let rest = url.strip_prefix("wss://").or_else(|| url.strip_prefix("ws://"));
-    rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/')) && plain(url, 512)
+    let Some(rest) = url.strip_prefix("wss://").or_else(|| url.strip_prefix("ws://")) else { return false };
+    if !plain(url, 512) || rest.contains(['@', '?', '#', '\\']) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.strip_prefix('[') {
+        // An IPv6 address in brackets, with or without a port after them.
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((host, after)) => (host, after.strip_prefix(':')),
+            None => return false,
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+    let port_ok = port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port != 0));
+    // After a bracketed host nothing but a port may follow.
+    let tail_ok = !authority.starts_with('[') || authority.ends_with(']') || port.is_some();
+    host_ok && port_ok && tail_ok
+}
+
+/// Whether what travels to `url` can be read on the way: a `ws://` address that is not this
+/// machine's own.
+pub fn unprotected_signal_url(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("ws://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+        None => host_port.rsplit_once(':').map_or(host_port, |(host, _)| host),
+    };
+    !(host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// Text that fits in a header or a configuration line as it is: printable ASCII without
@@ -154,8 +208,13 @@ mod tests {
         assert!(text.starts_with("LD1."));
         assert!(text.bytes().all(|b| b.is_ascii_graphic()), "one line, nothing a chat program would mangle");
         assert_eq!(ConnectionCode::decode(&text).unwrap(), plain);
-        // As people paste it: with a line end, with spaces around it.
+        // As people paste it: with a line end, with spaces around it, wrapped by a mail program.
         assert_eq!(ConnectionCode::decode(&format!("  {text}\r\n")).unwrap(), plain);
+        let (head, tail) = text.split_at(text.len() / 2);
+        assert_eq!(ConnectionCode::decode(&format!("{head}\n  {tail}")).unwrap(), plain);
+        // Printed for debugging, it says where and not what.
+        let printed = format!("{with_relay_code:?}", with_relay_code = plain);
+        assert!(printed.contains("signal.example.com") && !printed.contains(&plain.key), "{printed}");
 
         let with_relay = ConnectionCode {
             relay: Some(Relay {
@@ -213,8 +272,23 @@ mod tests {
         assert!(valid_signal_url("wss://signal.example.com"));
         assert!(valid_signal_url("ws://127.0.0.1:8443"));
         assert!(valid_signal_url("wss://signal.example.com/path"));
+        assert!(valid_signal_url("wss://signal.example.com:8443"));
+        assert!(valid_signal_url("ws://[::1]:8443"));
         assert!(!valid_signal_url("http://signal.example.com"));
         assert!(!valid_signal_url("wss:///nohost"));
         assert!(!valid_signal_url("signal.example.com"));
+        // What the dialer would refuse, or what does not belong in an address that is shown.
+        assert!(!valid_signal_url("wss://signal.example.com:99999"));
+        assert!(!valid_signal_url("wss://signal.example.com:port"));
+        assert!(!valid_signal_url("wss://user:secret@signal.example.com"));
+        assert!(!valid_signal_url("wss://signal.example.com/?key=abc"));
+        assert!(!valid_signal_url("wss://[::1"));
+
+        assert!(unprotected_signal_url("ws://signal.example.com"));
+        assert!(unprotected_signal_url("ws://192.168.0.10:8443"));
+        assert!(!unprotected_signal_url("wss://signal.example.com"));
+        assert!(!unprotected_signal_url("ws://127.0.0.1:8443"));
+        assert!(!unprotected_signal_url("ws://localhost:8443/path"));
+        assert!(!unprotected_signal_url("ws://[::1]:8443"));
     }
 }
