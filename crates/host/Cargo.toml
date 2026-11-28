@@ -59,7 +59,16 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 lampodesk-vt.workspace = true
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSObject", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSGeometry", "NSObject", "NSString"] }
+# The shape of the pointer is something only AppKit tells.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSCursor",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "objc2-core-graphics",
+] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
     "std",
     "SCError",

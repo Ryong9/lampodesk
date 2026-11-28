@@ -5,6 +5,7 @@
 //! memory on the way.
 
 mod capture;
+mod cursor;
 
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
@@ -15,6 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use lampodesk_vt::Encoder;
 
 use self::capture::{Capture, Frame, Wake};
+use self::cursor::Pointer;
 use super::{DisplayRect, EncodedFrame, VideoControl, VideoEvent, VideoSettings};
 
 /// The hardware H.264 encoder takes pictures up to about this size. A larger display (5K, 6K) is
@@ -31,9 +33,9 @@ const BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// How often the display is looked at for a change of resolution or position. The capture goes
 /// on through such a change with the size it was started with, so nothing else would tell.
 const GEOMETRY_CHECK: Duration = Duration::from_secs(1);
-/// Until the pointer's shape is sent to the viewer on its own, the pointer is part of the
-/// picture: a viewer without it would have nothing to aim with.
-const POINTER_IN_PICTURE: bool = true;
+/// How often the pointer's shape is looked at. A change shows at the viewer this much late at
+/// most; the pointer's movement does not wait for it.
+const POINTER_CHECK: Duration = Duration::from_millis(33);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -153,11 +155,11 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(settings: &VideoSettings, control: &VideoControl, bitrate: u32) -> Result<Self> {
+    fn new(settings: &VideoSettings, control: &VideoControl, bitrate: u32, pointer_in_picture: bool) -> Result<Self> {
         let display = display(settings.display)?;
         let (width, height) = capture_size(display.pixel_width, display.pixel_height);
         let encoder = Encoder::new(width, height, settings.fps, bitrate)?;
-        let capture = Capture::start(display.id, width, height, settings.fps, POINTER_IN_PICTURE)?;
+        let capture = Capture::start(display.id, width, height, settings.fps, pointer_in_picture)?;
         control.set_display_rect(display.rect);
         log::info!(
             "capturing display {} ({}x{} pixels as {width}x{height}), encoding with {}",
@@ -184,7 +186,17 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
     let frame_interval = Duration::from_secs_f64(1.0 / settings.fps.max(1) as f64);
     let wanted_bitrate = || control.target_bitrate.load(Ordering::Relaxed).clamp(100_000, 200_000_000) as u32;
 
-    let mut stage = build_stage(&settings, &control, wanted_bitrate())?;
+    // The pointer's shape goes to the viewer on its own, and the viewer draws it. Where the
+    // system does not tell the shape, the pointer is part of the picture instead: a viewer
+    // without either would have nothing to aim with.
+    let mut pointer = Pointer::new();
+    let pointer_in_picture = pointer.is_none();
+    if pointer_in_picture {
+        log::info!("the pointer's shape cannot be read here; it is drawn into the picture");
+    }
+    let mut last_pointer_check = Instant::now() - POINTER_CHECK;
+
+    let mut stage = build_stage(&settings, &control, wanted_bitrate(), pointer_in_picture)?;
     sink(stage.config(&settings));
 
     // The newest picture of the screen. Kept after it was encoded: a keyframe of a screen that
@@ -239,7 +251,7 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
             newest = None;
             dirty = false;
             drop(stage);
-            stage = build_stage(&settings, &control, bitrate)?;
+            stage = build_stage(&settings, &control, bitrate, pointer_in_picture)?;
             sink(stage.config(&settings));
             force_keyframe = true;
             last_geometry_check = Instant::now();
@@ -251,6 +263,13 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
         // is then.
         if paused {
             continue;
+        }
+
+        if last_pointer_check.elapsed() >= POINTER_CHECK {
+            last_pointer_check = Instant::now();
+            if let Some(image) = pointer.as_mut().and_then(Pointer::changed) {
+                sink(VideoEvent::Cursor(image));
+            }
         }
 
         if control.take_keyframe_request() {
@@ -300,11 +319,16 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
 
 /// Builds the capture stage, retrying for a while: right after a display was connected, woke up
 /// or changed its mode, it is briefly not there to be captured.
-fn build_stage(settings: &VideoSettings, control: &VideoControl, bitrate: u32) -> Result<Stage> {
+fn build_stage(
+    settings: &VideoSettings,
+    control: &VideoControl,
+    bitrate: u32,
+    pointer_in_picture: bool,
+) -> Result<Stage> {
     let started = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        match Stage::new(settings, control, bitrate) {
+        match Stage::new(settings, control, bitrate, pointer_in_picture) {
             Ok(stage) => return Ok(stage),
             // Waiting does not grant a permission.
             Err(e) if !crate::permissions::screen_recording() => return Err(e).context("starting screen capture"),
