@@ -1,5 +1,6 @@
 //! The relay's configuration file.
 
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -8,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::limits::Rate;
 use crate::policy::Network;
+
+#[cfg(windows)]
+mod windows;
 
 /// The shortest password an account may have. An account is all that stands between the
 /// internet and the use of this server's bandwidth.
@@ -136,18 +140,23 @@ impl Config {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        use std::io::Write;
-        options
-            .open(path)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .with_context(|| format!("creating {} (a file that is already there is left as it is)", path.display()))
+        #[cfg(windows)]
+        let file = windows::create_private(path);
+        #[cfg(not(windows))]
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path)
+        };
+        let mut file = file.with_context(|| {
+            format!("creating {} (a file that is already there is left as it is)", path.display())
+        })?;
+        file.write_all(text.as_bytes()).with_context(|| format!("writing {}", path.display()))
     }
 
     pub fn public_ip(&self) -> Result<IpAddr> {
