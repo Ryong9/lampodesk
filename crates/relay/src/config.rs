@@ -181,6 +181,9 @@ impl Config {
         if !public_ip.is_ipv4() || !self.relay_bind_ip.is_ipv4() || !self.listen.is_ipv4() {
             bail!("public_ip, relay_bind_ip and listen have to be IPv4 addresses: IPv6 is not supported yet");
         }
+        if self.listen.port() == 0 {
+            bail!("listen needs a fixed UDP port between 1 and 65535");
+        }
         let (first, last) = self.relay_ports;
         if first == 0 || last < first {
             bail!("relay_ports has to be a range of ports, first and last, like [49152, 65535]");
@@ -281,6 +284,7 @@ mod tests {
             assert!(error.contains(says), "{error}");
         };
         wrong(|c| c.public_ip = None, "public_ip");
+        wrong(|c| c.listen.set_port(0), "fixed UDP port");
         wrong(|c| c.public_ip = Some("0.0.0.0".parse().unwrap()), "public_ip");
         wrong(|c| c.relay_bind_ip = "::".parse().unwrap(), "IPv6");
         wrong(|c| c.public_ip = Some("2001:db8::9".parse().unwrap()), "IPv6");

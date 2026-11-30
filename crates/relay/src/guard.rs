@@ -226,6 +226,7 @@ impl Conn for Listener {
 /// The socket of one relay: what it sends to peers and takes from them.
 pub struct Relay {
     inner: Arc<dyn Conn + Send + Sync>,
+    port: u16,
     /// Whose relay this is.
     client: SocketAddr,
     policy: Arc<PeerPolicy>,
@@ -255,6 +256,7 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        self.policy.unregister(self.port, &self.inner);
         self.stats.open.fetch_sub(1, Ordering::Relaxed);
         self.clients.close(self.client);
     }
@@ -285,7 +287,7 @@ impl Conn for Relay {
                 }
                 Err(e) => return Err(e),
             };
-            if !self.policy.allows(from) {
+            if self.policy.authorize(from).is_none() {
                 Stats::add(&self.stats.dropped_address, 1);
                 continue;
             }
@@ -307,10 +309,10 @@ impl Conn for Relay {
     /// written to the log for every packet, and the picture's rate control is what is meant
     /// to notice instead.
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> UtilResult<usize> {
-        if !self.policy.allows(target) {
+        let Some(_allowed_peer) = self.policy.authorize(target) else {
             Stats::add(&self.stats.dropped_address, 1);
             return Ok(buf.len());
-        }
+        };
         if !self.within(&self.outgoing, buf.len()) {
             Stats::add(&self.stats.dropped_rate, 1);
             return Ok(buf.len());
@@ -332,6 +334,7 @@ impl Conn for Relay {
     }
 
     async fn close(&self) -> UtilResult<()> {
+        self.policy.unregister(self.port, &self.inner);
         self.inner.close().await
     }
 
@@ -386,7 +389,9 @@ impl<G: RelayAddressGenerator + Send + Sync> RelayAddressGenerator for Relays<G>
                 Stats::add(&self.stats.opened, 1);
                 // One second of what it may carry can go at once: a keyframe is a burst.
                 let budget = || Mutex::new(Bucket::new(self.bytes_per_second, self.bytes_per_second));
+                self.policy.register(address.port(), &inner);
                 let relay = Relay {
+                    port: address.port(),
                     inner,
                     client,
                     policy: self.policy.clone(),

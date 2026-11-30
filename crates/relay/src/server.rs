@@ -82,10 +82,13 @@ impl Running {
 
 pub async fn start(config: &Config) -> Result<Running> {
     config.validate()?;
+    let socket = UdpSocket::bind(config.listen).await.with_context(|| format!("listening on {}", config.listen))?;
+    start_on(config, socket).await
+}
+
+async fn start_on(config: &Config, socket: UdpSocket) -> Result<Running> {
     let public_ip = config.public_ip()?;
     let stats = Arc::new(Stats::default());
-
-    let socket = UdpSocket::bind(config.listen).await.with_context(|| format!("listening on {}", config.listen))?;
     let local = socket.local_addr().context("the address listened on")?;
     let limiter = Arc::new(RequestLimiter::new(config.request_rate(), config.request_rate_per_ip()));
     let clients = Arc::new(Clients::new(CLIENT_REQUESTS, config.max_allocations_per_ip()));
@@ -95,7 +98,7 @@ pub async fn start(config: &Config) -> Result<Running> {
         allow_private: config.allow_private_peers,
         own: public_ip,
         listen_port: local.port(),
-        relay_ports: config.relay_ports,
+        open_ports: Mutex::default(),
         denied: config.denied_peers()?,
     };
     let total_bytes = config.max_total_kbps as f64 * 1000.0 / 8.0;
@@ -156,7 +159,7 @@ mod tests {
     fn config(change: impl FnOnce(&mut Config)) -> Config {
         let mut config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
-            public_ip: Some(IpAddr::from([127, 0, 0, 1])),
+            public_ip: Some(IpAddr::from([203, 0, 113, 9])),
             relay_bind_ip: IpAddr::from([127, 0, 0, 1]),
             relay_ports: (20000, 60000),
             users: vec![User { name: "lampodesk".into(), password: PASSWORD.into() }],
@@ -166,6 +169,21 @@ mod tests {
         };
         change(&mut config);
         config
+    }
+
+    // Hold the chosen port throughout setup. Production configurations require a fixed
+    // listener; tests may run in parallel without guessing an unused port.
+    async fn start(config: &Config) -> Result<Running> {
+        let socket = UdpSocket::bind(config.listen).await?;
+        let mut config = config.clone();
+        config.listen = socket.local_addr()?;
+        let (first, last) = config.relay_ports;
+        if (first..=last).contains(&config.listen.port()) {
+            let middle = first + (last - first) / 2;
+            config.relay_ports = if config.listen.port() <= middle { (middle + 1, last) } else { (first, middle) };
+        }
+        config.validate()?;
+        super::start_on(&config, socket).await
     }
 
     async fn client(server: SocketAddr, name: &str, password: &str) -> Client {
@@ -197,7 +215,7 @@ mod tests {
         let client = client(running.local, "lampodesk", PASSWORD).await;
         let relay = within("allocating", client.allocate()).await.expect("the account is given a relay");
         let relay_addr = relay.local_addr().unwrap();
-        assert_eq!(relay_addr.ip(), IpAddr::from([127, 0, 0, 1]), "announced under the public address");
+        assert_eq!(relay_addr.ip(), IpAddr::from([203, 0, 113, 9]), "announced under the public address");
         assert!((20000..=60000).contains(&relay_addr.port()), "on a port of the configured range");
         assert_eq!(running.open_relays().await, 1);
         assert_eq!(running.stats.open.load(Ordering::Relaxed), 1);
@@ -209,9 +227,10 @@ mod tests {
         within("sending", relay.send_to(b"to the peer", peer_addr)).await.unwrap();
         let mut buf = [0u8; 64];
         let (len, from) = within("the peer receiving", peer.recv_from(&mut buf)).await.unwrap();
-        assert_eq!((&buf[..len], from), (&b"to the peer"[..], relay_addr), "the peer sees the relay, not the client");
+        let bound_addr = SocketAddr::new(running.local.ip(), relay_addr.port());
+        assert_eq!((&buf[..len], from), (&b"to the peer"[..], bound_addr), "the peer sees the relay, not the client");
         // Peer to client, through the relay.
-        peer.send_to(b"to the client", relay_addr).await.unwrap();
+        peer.send_to(b"to the client", bound_addr).await.unwrap();
         let (len, from) = within("the client receiving", relay.recv_from(&mut buf)).await.unwrap();
         assert_eq!((&buf[..len], from), (&b"to the client"[..], peer_addr));
 
@@ -405,9 +424,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_relays_can_exchange_data_until_an_allocation_closes() {
+        let mut running = start(&config(|c| {
+            c.public_ip = Some(c.listen.ip());
+            c.allow_private_peers = false;
+        })).await.unwrap();
+        let first = client(running.local, "lampodesk", PASSWORD).await;
+        let second = client(running.local, "lampodesk", PASSWORD).await;
+        let left = within("first allocation", first.allocate()).await.unwrap();
+        let right = within("second allocation", second.allocate()).await.unwrap();
+        let left_addr = left.local_addr().unwrap();
+        let right_addr = right.local_addr().unwrap();
+
+        // Sending also establishes TURN permission to receive from the other end.
+        within("establishing permission", right.send_to(b"ready", left_addr)).await.unwrap();
+        within("sending between relays", left.send_to(b"hello", right_addr)).await.unwrap();
+        let mut buf = [0; 16];
+        let (len, from) = within("receiving from the other relay", right.recv_from(&mut buf)).await.unwrap();
+        assert_eq!((&buf[..len], from), (&b"hello"[..], left_addr));
+
+        within("closing the second relay", right.close()).await.unwrap();
+        within("server-side closure", running.closed.recv()).await.unwrap();
+        let drops = running.stats.dropped_address.load(Ordering::Relaxed);
+        within("sending after closure", left.send_to(b"late", right_addr)).await.unwrap();
+        within("retired port being refused", async {
+            while running.stats.dropped_address.load(Ordering::Relaxed) == drops {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        running.close().await;
+    }
+
+    #[tokio::test]
     async fn a_relay_does_not_send_to_the_server_itself() {
         // Even where private addresses are peers, the port the server listens on is not one.
-        let mut running = start(&config(|_| {})).await.unwrap();
+        let mut running = start(&config(|c| c.public_ip = Some(IpAddr::from([127, 0, 0, 1])))).await.unwrap();
         let client = client(running.local, "lampodesk", PASSWORD).await;
         let relay = within("allocating", client.allocate()).await.unwrap();
         within("sending", relay.send_to(b"to the server itself", running.local)).await.unwrap();
@@ -426,7 +477,7 @@ mod tests {
         let mut running = start(&config(|c| c.max_kbps_per_allocation = 100)).await.unwrap();
         let client = client(running.local, "lampodesk", PASSWORD).await;
         let relay = within("allocating", client.allocate()).await.unwrap();
-        let relay_addr = relay.local_addr().unwrap();
+        let relay_addr = SocketAddr::new(running.local.ip(), relay.local_addr().unwrap().port());
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // The client names the peer, so that what the peer sends is wanted.
         within("sending", relay.send_to(b"hello", peer.local_addr().unwrap())).await.unwrap();

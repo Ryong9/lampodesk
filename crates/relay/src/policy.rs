@@ -6,8 +6,12 @@
 //! neighbours. Whoever holds an account could look around a network they are not in. So the
 //! addresses a relay deals with are those a stranger on the internet could reach anyway.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use webrtc_util::Conn;
 
 /// A range of addresses: an address and how many of its leading bits count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +52,15 @@ impl FromStr for Network {
             Some(prefix) => prefix.trim().parse::<u8>().ok().filter(|p| *p <= most).ok_or_else(wrong)?,
             None => most,
         };
-        Ok(Self { address: plain(address), prefix })
+        if let IpAddr::V6(v6) = address {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let prefix = prefix.checked_sub(96).ok_or_else(|| {
+                    "an IPv4-mapped IPv6 network needs a prefix between 96 and 128".to_owned()
+                })?;
+                return Ok(Self { address: IpAddr::V4(v4), prefix });
+            }
+        }
+        Ok(Self { address, prefix })
     }
 }
 
@@ -60,7 +72,14 @@ fn plain(ip: IpAddr) -> IpAddr {
     }
 }
 
-#[derive(Debug, Clone)]
+type Socket = Arc<dyn Conn + Send + Sync>;
+
+pub enum AllowedPeer {
+    Remote,
+    // Keep the destination bound until the send completes, even if its allocation closes.
+    Local { _socket: Socket },
+}
+
 pub struct PeerPolicy {
     /// Relay to private and loopback addresses as well. For a server that serves one private
     /// network, and for tests on one machine.
@@ -69,37 +88,41 @@ pub struct PeerPolicy {
     pub own: IpAddr,
     /// The port the server listens on for clients.
     pub listen_port: u16,
-    /// The ports relays are opened on, first and last.
-    pub relay_ports: (u16, u16),
+    pub open_ports: Mutex<HashMap<u16, Socket>>,
     /// Addresses no relay deals with, whatever else is allowed.
     pub denied: Vec<Network>,
 }
 
 impl PeerPolicy {
-    pub fn allows(&self, peer: SocketAddr) -> bool {
-        let ip = plain(peer.ip());
-        if peer.port() == 0 || self.denied.iter().any(|network| network.contains(ip)) {
-            return false;
-        }
-        if ip == plain(self.own) {
-            return self.allows_own(peer.port());
-        }
-        match ip {
-            IpAddr::V4(v4) => self.allows_v4(v4),
-            IpAddr::V6(v6) => self.allows_v6(v6),
+    pub fn register(&self, port: u16, socket: &Socket) {
+        self.open_ports.lock().unwrap().insert(port, socket.clone());
+    }
+
+    pub fn unregister(&self, port: u16, socket: &Socket) {
+        // Both close and drop reach here. A late drop must not retire a replacement.
+        let mut ports = self.open_ports.lock().unwrap();
+        if ports.get(&port).is_some_and(|current| Arc::ptr_eq(current, socket)) {
+            ports.remove(&port);
         }
     }
 
-    /// The server's own address is a peer where its relays are: when both ends of a session
-    /// use this server, each one's relay is the other's peer. Its other ports are whatever
-    /// else runs on this machine, reached from inside, where a firewall does not look. And the
-    /// port it listens on is never one: a relay sending there would be the server talking to
-    /// itself.
-    fn allows_own(&self, port: u16) -> bool {
-        if port == self.listen_port {
-            return false;
+    pub fn authorize(&self, peer: SocketAddr) -> Option<AllowedPeer> {
+        let ip = plain(peer.ip());
+        if peer.port() == 0 || self.denied.iter().any(|network| network.contains(ip)) {
+            return None;
         }
-        self.allow_private || (self.relay_ports.0..=self.relay_ports.1).contains(&port)
+        if ip == plain(self.own) {
+            if peer.port() == self.listen_port {
+                return None;
+            }
+            let socket = self.open_ports.lock().unwrap().get(&peer.port()).cloned()?;
+            return Some(AllowedPeer::Local { _socket: socket });
+        }
+        let allowed = match ip {
+            IpAddr::V4(v4) => self.allows_v4(v4),
+            IpAddr::V6(v6) => self.allows_v6(v6),
+        };
+        allowed.then_some(AllowedPeer::Remote)
     }
 
     fn allows_v4(&self, ip: Ipv4Addr) -> bool {
@@ -154,11 +177,11 @@ mod tests {
     use super::*;
 
     fn policy(allow_private: bool) -> PeerPolicy {
-        PeerPolicy { allow_private, own: "203.0.113.9".parse().unwrap(), listen_port: 3478, relay_ports: (49152, 65535), denied: Vec::new() }
+        PeerPolicy { allow_private, own: "203.0.113.9".parse().unwrap(), listen_port: 3478, open_ports: Mutex::default(), denied: Vec::new() }
     }
 
     fn allows(policy: &PeerPolicy, ip: &str) -> bool {
-        policy.allows(SocketAddr::new(ip.parse().unwrap(), 50000))
+        policy.authorize(SocketAddr::new(ip.parse().unwrap(), 50000)).is_some()
     }
 
     #[test]
@@ -203,7 +226,7 @@ mod tests {
         }
         assert!(allows(&public, "::ffff:203.0.113.7"));
         // No port is no peer.
-        assert!(!public.allows("203.0.113.7:0".parse().unwrap()));
+        assert!(public.authorize("203.0.113.7:0".parse().unwrap()).is_none());
     }
 
     #[test]
@@ -218,24 +241,30 @@ mod tests {
     }
 
     #[test]
-    fn the_servers_own_address_is_a_peer_only_where_its_relays_are() {
-        let public = policy(false);
-        let own = |port: u16| SocketAddr::new("203.0.113.9".parse().unwrap(), port);
-        // The other end's relay on this same server.
-        assert!(public.allows(own(49152)) && public.allows(own(60000)) && public.allows(own(65535)));
-        // Whatever else runs on this machine, and the server itself.
-        for port in [22, 53, 443, 8443, 49151, 3478] {
-            assert!(!public.allows(own(port)), "{port}");
+    fn unused_ports_on_the_announced_address_are_never_peers() {
+        for allow_private in [false, true] {
+            let policy = policy(allow_private);
+            for port in [22, 3478, 49152, 60000, 65535] {
+                for ip in ["203.0.113.9", "::ffff:203.0.113.9"] {
+                    assert!(policy.authorize(SocketAddr::new(ip.parse().unwrap(), port)).is_none());
+                }
+            }
+            assert!(policy.authorize("203.0.113.10:22".parse().unwrap()).is_some());
         }
-        // The same address in IPv6 clothes is the same address.
-        assert!(!public.allows(SocketAddr::new("::ffff:203.0.113.9".parse().unwrap(), 22)));
-        // The neighbour's address is not the server's.
-        assert!(public.allows(SocketAddr::new("203.0.113.10".parse().unwrap(), 22)));
-        // A server for one private network (and a test on one machine) reaches its own
-        // address too, and still never the port it listens on.
-        let private = policy(true);
-        assert!(private.allows(own(22)) && private.allows(own(50000)));
-        assert!(!private.allows(own(3478)));
+    }
+
+    #[test]
+    fn mapped_networks_keep_their_ipv4_prefix_length() {
+        let network = |s: &str| s.parse::<Network>().unwrap();
+        for (mapped, v4) in [
+            ("::ffff:192.0.2.7", "192.0.2.7/32"),
+            ("::ffff:192.0.2.7/128", "192.0.2.7/32"),
+            ("::ffff:192.0.2.0/120", "192.0.2.0/24"),
+            ("::ffff:0.0.0.0/96", "0.0.0.0/0"),
+        ] {
+            assert_eq!(network(mapped), network(v4));
+        }
+        assert!("::ffff:192.0.2.7/95".parse::<Network>().is_err());
     }
 
     #[test]
