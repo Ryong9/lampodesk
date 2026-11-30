@@ -70,11 +70,8 @@ impl HeldKeys {
             usb
         } else if repeat {
             let Some(&usb) = self.0.get(&physical) else { return };
-            // A language key is a switch, not a key that types: every press the host is told
-            // of turns the input source over. Held a little long (where right Alt is the
-            // Hangul key, Windows repeats it after half a second), it would turn it over and
-            // back again.
-            if is_language_key(usb) {
+            // A Mac host switches input sources on each language-key press.
+            if macos_host && is_language_key(usb) {
                 return;
             }
             usb
@@ -179,6 +176,43 @@ mod tests {
                 keys.update(physical.into(), &Key::Named(logical), down, repeat, macos, |k| sent.push((k.usb, k.down)));
             }
             assert_eq!(sent, expected, "{physical:?}, {logical:?}, macOS={macos}");
+        }
+    }
+
+    #[test]
+    fn held_language_keys_repeat_for_windows_hosts() {
+        for (physical, usb) in [(KeyCode::Lang1, USB_LANG1), (KeyCode::Lang2, USB_LANG2)] {
+            let physical = PhysicalKey::Code(physical);
+            let mut keys = HeldKeys::default();
+            // Start after key-down so this also exercises repeats on viewers whose
+            // native scan-code table has no entry for the physical language keys.
+            keys.0.insert(physical, usb);
+            let mut sent = Vec::new();
+            for (down, repeat) in [(true, true), (true, true), (false, false)] {
+                keys.update(physical, &Key::Named(NamedKey::Alt), down, repeat, false, |key| {
+                    sent.push((key.usb, key.down));
+                });
+            }
+            assert_eq!(sent, [(usb, true), (usb, true), (usb, false)]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_windows_language_keys_repeat_for_windows_hosts() {
+        for (scan, logical, usb) in [
+            (0x72, NamedKey::HangulMode, USB_LANG1),
+            (0x71, NamedKey::HanjaMode, USB_LANG2),
+        ] {
+            let physical = PhysicalKey::Unidentified(NativeKeyCode::Windows(scan));
+            let mut keys = HeldKeys::default();
+            let mut sent = Vec::new();
+            for (down, repeat) in [(true, false), (true, true), (true, true), (false, false)] {
+                keys.update(physical, &Key::Named(logical), down, repeat, false, |key| {
+                    sent.push((key.usb, key.down));
+                });
+            }
+            assert_eq!(sent, [(usb, true), (usb, true), (usb, true), (usb, false)]);
         }
     }
 
