@@ -7,6 +7,8 @@ pub mod input;
 pub mod permissions;
 pub mod video;
 
+#[cfg(target_os = "macos")]
+mod power;
 mod service;
 mod session;
 

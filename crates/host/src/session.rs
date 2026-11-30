@@ -554,6 +554,8 @@ pub(crate) async fn run(
     let mut asking = false;
 
     let outcome: Result<&'static str> = async {
+        #[cfg(target_os = "macos")]
+        let mut _session_power;
         loop {
             let kicked = takeover.clone().unwrap_or_else(|| idle.clone());
             tokio::select! {
@@ -751,6 +753,10 @@ pub(crate) async fn run(
                         }
                         auth = AuthState::Authenticated;
                         takeover = Some(shared.active.take_over());
+                        #[cfg(target_os = "macos")]
+                        {
+                            _session_power = crate::power::SessionPower::acquire();
+                        }
                         started = true;
                         shared.events.send(HostEvent::SessionStarted { session: session.clone(), address });
                         peer::send(&control, Body::AuthOk(proto::AuthOk {
