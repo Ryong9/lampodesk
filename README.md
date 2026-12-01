@@ -71,6 +71,16 @@ Windows에서 `Ctrl+Alt+Enter`, macOS에서 `Ctrl+Cmd+F`로도 바꾼다. 전체
 accept_files = true
 ```
 
+## Linux 서버 설치
+
+Ubuntu·Debian에서 `relay-server` 브랜치의 저장소를 열고 일반 사용자로 실행한다.
+
+```bash
+bash scripts/install-server.sh
+```
+
+집 서버 한 대에 두 서비스를 함께 두려면 첫 메뉴에서 Enter를 누른다. 설치기는 도메인, HTTPS 설정, 중계용 공인 IPv4 주소를 묻고 적용 전에 선택한 내용을 보여준다. [서버 배포와 포트포워딩](docs/server-deploy.md#대화형-설치)
+
 ## 설치 (Windows, 관리자 권한 불필요)
 
 ```

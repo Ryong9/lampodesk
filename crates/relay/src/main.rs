@@ -52,6 +52,11 @@ enum Command {
         #[arg(long, default_value_t = 3478)]
         port: u16,
     },
+    /// Print the secret line for the signaling server, including the selected fixed account.
+    ConnectionLine {
+        #[arg(long, default_value = "lampodesk")]
+        account: String,
+    },
     /// Read the configuration and say whether it can be used, without starting anything.
     Check,
 }
@@ -67,6 +72,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Run) {
         Command::Init { public_ip, port } => init(&cli.config, public_ip, port),
+        Command::ConnectionLine { account } => {
+            println!("{}", relay_line(&Config::load(&cli.config)?, &account)?);
+            Ok(())
+        }
         Command::Check => {
             let config = Config::load(&cli.config)?;
             describe(&config);
@@ -83,21 +92,50 @@ fn main() -> Result<()> {
     }
 }
 
+fn relay_line(config: &Config, name: &str) -> Result<String> {
+    let account = config.users.iter().find(|user| user.name == name)
+        .context("the selected fixed relay account does not exist")?;
+    let url = format!("turn:{}:{}?transport=udp", config.public_ip()?, config.listen.port());
+    let line = Relay { urls: vec![url], username: account.name.clone(), credential: account.password.clone() }.encode();
+    Relay::decode(&line).context("the relay account cannot be used in a connection code")?;
+    Ok(line)
+}
+
+#[cfg(test)]
+mod connection_line_tests {
+    use super::*;
+
+    #[test]
+    fn emits_the_selected_existing_account_and_configured_port() {
+        let account = User { name: "selected".into(), password: new_secret() };
+        let mut config = Config {
+            public_ip: Some(IpAddr::from([203, 0, 113, 10])),
+            users: vec![User { name: "first".into(), password: new_secret() }, account.clone()],
+            ..Config::default()
+        };
+        config.listen.set_port(3480);
+        let relay = Relay::decode(&relay_line(&config, &account.name).unwrap()).unwrap();
+        assert_eq!(relay.urls, ["turn:203.0.113.10:3480?transport=udp"]);
+        assert!(relay.username == account.name && relay.credential == account.password);
+        assert!(relay_line(&config, "missing").is_err());
+    }
+}
+
 fn init(path: &std::path::Path, public_ip: IpAddr, port: u16) -> Result<()> {
     let account = User { name: "lampodesk".into(), password: new_secret() };
-    let mut config = Config { public_ip: Some(public_ip), users: vec![account.clone()], ..Config::default() };
+    let mut config = Config { public_ip: Some(public_ip), users: vec![account], ..Config::default() };
     config.listen.set_port(port);
     config.validate()?;
+    let line = relay_line(&config, "lampodesk")?;
     config.create(path)?;
-    let relay = Relay { urls: vec![format!("turn:{public_ip}:{port}?transport=udp")], username: account.name, credential: account.password };
     println!("Configuration: {}", path.display());
     println!("Start the server with: lampodesk-relay --config {}", path.display());
     println!("Open in the firewall: UDP {port}, and UDP {}-{}.", config.relay_ports.0, config.relay_ports.1);
     println!();
     println!("To have apps use this relay, give this line to the signaling server (`lampodesk-signal relay set`):");
-    println!("{}", relay.encode());
+    println!("{line}");
     println!();
-    println!("Whoever has that line can use this server's bandwidth. It is not shown again; it can be made again from the configuration.");
+    println!("Whoever has that line can use this server's bandwidth. Use connection-line to read it again from the configuration.");
     Ok(())
 }
 
