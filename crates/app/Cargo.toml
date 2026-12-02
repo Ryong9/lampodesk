@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 lampodesk-guard.workspace = true
 lampodesk-control.workspace = true
+lampodesk-icon.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
@@ -23,6 +24,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `clipboard` is what connects copy and paste to the system clipboard; without it they only work
 # inside the window.
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+
+[build-dependencies]
+lampodesk-icon = { workspace = true, features = ["build"] }
 
 # The tray icon. Linux would pull in GTK for it, and nothing there is tested, so it is left out.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

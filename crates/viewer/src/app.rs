@@ -14,6 +14,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
+use lampodesk_icon::Link;
+
 use crate::decode::Frame;
 use crate::input;
 use crate::overlay::{Action, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
@@ -26,8 +28,8 @@ pub enum UiEvent {
     /// A new picture is waiting in [`Shared`].
     Frame,
     Cursor(proto::CursorShape),
-    /// Connection status for the title bar.
-    Status(String),
+    /// Connection status for the title bar, and how the connection is for the icon.
+    Status(String, Link),
     /// A short-lived message for the title bar (file transfer progress and results).
     Notice(String),
     /// News about a file being sent, for the file panel.
@@ -91,6 +93,8 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     status: String,
+    /// How the connection is, as the window's icon shows it.
+    link: Link,
     notice: String,
     /// Last pointer position over the picture, normalised to 0..1.
     pointer: Option<(f32, f32)>,
@@ -150,6 +154,7 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
         status: options.title.clone(),
+        link: Link::Connecting,
         notice: String::new(),
         options,
         shared,
@@ -480,7 +485,10 @@ impl ApplicationHandler<UiEvent> for App {
         }
         let attributes = Window::default_attributes()
             .with_title(format!("lampodesk — {}", self.status))
+            .with_window_icon(crate::icon::window_icon(self.link))
             .with_inner_size(PhysicalSize::new(1280u32, 800u32));
+        #[cfg(target_os = "macos")]
+        crate::icon::show_in_dock(self.link);
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -528,8 +536,16 @@ impl ApplicationHandler<UiEvent> for App {
                 self.present_latest(event_loop)
             }
             UiEvent::Cursor(shape) => self.set_cursor(event_loop, shape),
-            UiEvent::Status(status) => {
+            UiEvent::Status(status, link) => {
                 self.status = status;
+                if link != self.link {
+                    self.link = link;
+                    if let Some(window) = &self.window {
+                        window.set_window_icon(crate::icon::window_icon(link));
+                        #[cfg(target_os = "macos")]
+                        crate::icon::show_in_dock(link);
+                    }
+                }
                 self.update_title();
                 if let Some(window) = &self.window { window.request_redraw(); }
             }

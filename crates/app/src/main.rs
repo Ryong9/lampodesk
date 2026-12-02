@@ -36,6 +36,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("lampodesk")
+            // The window's and the taskbar's on Windows, the Dock's on macOS.
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: lampodesk_icon::rgba(&lampodesk_icon::Look::APP, 256),
+                width: 256,
+                height: 256,
+            }))
             .with_inner_size([980.0, 700.0])
             .with_min_inner_size([760.0, 540.0]),
         ..Default::default()

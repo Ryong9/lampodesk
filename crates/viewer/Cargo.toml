@@ -18,6 +18,7 @@ lampodesk-guard.workspace = true
 rpassword = "7"
 lampodesk-proto.workspace = true
 lampodesk-core.workspace = true
+lampodesk-icon.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
@@ -42,6 +43,9 @@ keycode = "1"
 arboard = { version = "3", default-features = false }
 openh264 = { version = "0.9", optional = true }
 
+[build-dependencies]
+lampodesk-icon = { workspace = true, features = ["build"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -56,3 +60,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 lampodesk-vt.workspace = true
+# The icon in the Dock: a bare executable has none of its own.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }

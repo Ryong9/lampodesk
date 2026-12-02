@@ -11,6 +11,7 @@ members = [
     "crates/agent",
     "crates/app",
     "crates/guard",
+    "crates/icon",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ lampodesk-vt = { path = "crates/vt" }
 lampodesk-control = { path = "crates/control" }
 lampodesk-host = { path = "crates/host" }
 lampodesk-guard = { path = "crates/guard" }
+lampodesk-icon = { path = "crates/icon" }
 
 anyhow = "1"
 async-trait = "0.1"

@@ -1,0 +1,17 @@
+[package]
+name = "lampodesk-icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "lampodesk's icons, drawn as pixels: the app's, the tray's and the viewer's"
+
+[dependencies]
+png = "0.18"
+
+[features]
+# For build scripts: gives a Windows executable this icon. See `build`.
+build = ["dep:winresource"]
+
+# The resource compiler is only there when building on Windows.
+[target.'cfg(windows)'.dependencies]
+winresource = { version = "0.1", optional = true }

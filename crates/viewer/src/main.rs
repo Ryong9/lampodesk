@@ -2,6 +2,7 @@
 
 mod app;
 mod decode;
+mod icon;
 mod input;
 mod overlay;
 mod pipeline;
@@ -317,8 +318,11 @@ fn play(
         }
     })?;
 
+    let title = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // A file plays as a session that is showing the other machine.
+    let _ = event_loop.create_proxy().send_event(app::UiEvent::Status(title.clone(), lampodesk_icon::Link::Connected));
     let options = app::Options {
-        title: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        title,
         input: None,
         view_only: true,
         test_pointer: None,

@@ -119,43 +119,9 @@ fn colour(mood: Mood) -> [u8; 3] {
     }
 }
 
-/// The icon as `size` × `size` RGBA pixels: a rounded square in the mood's colour with a white
-/// screen on a stand.
+/// The icon as `size` × `size` RGBA pixels: the app's icon on a tile of the mood's colour.
 pub fn icon_rgba(mood: Mood, size: u32) -> Vec<u8> {
-    const SAMPLES: u32 = 4;
-    let [r, g, b] = colour(mood);
-    // Everything below is in units of the icon's side, so it scales with `size`.
-    let inside_tile = |x: f32, y: f32| {
-        let radius = 0.22;
-        let (dx, dy) = ((x - 0.5).abs() - (0.5 - radius), (y - 0.5).abs() - (0.5 - radius));
-        dx.max(0.0).hypot(dy.max(0.0)) <= radius
-    };
-    let inside_glyph = |x: f32, y: f32| {
-        let within = |x0: f32, y0: f32, x1: f32, y1: f32| (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
-        let screen = within(0.20, 0.24, 0.80, 0.62) && !within(0.28, 0.32, 0.72, 0.54);
-        screen || within(0.46, 0.62, 0.54, 0.72) || within(0.34, 0.72, 0.66, 0.79)
-    };
-    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-    for py in 0..size {
-        for px in 0..size {
-            let (mut tile, mut glyph) = (0u32, 0u32);
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let x = (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / size as f32;
-                    let y = (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / size as f32;
-                    if inside_tile(x, y) {
-                        tile += 1;
-                        glyph += inside_glyph(x, y) as u32;
-                    }
-                }
-            }
-            let total = (SAMPLES * SAMPLES) as f32;
-            let white = if tile == 0 { 0.0 } else { glyph as f32 / tile as f32 };
-            let mix = |c: u8| (c as f32 + (255.0 - c as f32) * white).round() as u8;
-            pixels.extend_from_slice(&[mix(r), mix(g), mix(b), (tile as f32 / total * 255.0).round() as u8]);
-        }
-    }
-    pixels
+    lampodesk_icon::rgba(&lampodesk_icon::Look::tile(colour(mood)), size)
 }
 
 /// Makes the controller the active application, so that its window can come to the front.
@@ -480,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_is_a_coloured_tile_with_a_white_screen() {
+    fn the_icon_is_the_apps_on_a_tile_of_the_moods_colour() {
         let size = 32;
         let pixel = |pixels: &[u8], x: u32, y: u32| {
             let at = ((y * size + x) * 4) as usize;
@@ -490,8 +456,8 @@ mod tests {
         assert_eq!(waiting.len(), (size * size * 4) as usize);
         assert_eq!(pixel(&waiting, 0, 0)[3], 0, "the corners are cut off");
         assert_eq!(pixel(&waiting, 16, 3), [0x0B, 0x6B, 0x4F, 255], "the tile is the mood's colour");
-        assert_eq!(pixel(&waiting, 16, 9), [255, 255, 255, 255], "the top edge of the screen is white");
-        assert_eq!(pixel(&waiting, 16, 14), [0x0B, 0x6B, 0x4F, 255], "the screen is hollow");
+        assert_eq!(pixel(&waiting, 16, 6), [255, 255, 255, 255], "the top edge of the screen is white");
+        assert_eq!(pixel(&waiting, 20, 14), [0x0B, 0x6B, 0x4F, 255], "the screen is hollow");
 
         // Moods that mean different things do not look the same.
         let distinct = [Mood::NoAgent, Mood::Off, Mood::Waiting, Mood::InSession, Mood::Error, Mood::Asking];
