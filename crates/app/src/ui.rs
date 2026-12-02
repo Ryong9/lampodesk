@@ -19,6 +19,8 @@ use crate::tray::{self, Tray};
 const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
 const SURFACE: Color32 = Color32::WHITE;
 const LINE: Color32 = Color32::from_rgb(0xD9, 0xDC, 0xE3);
+/// The outline of a field that can be typed into: dark enough to be seen on white (3:1).
+const FIELD_LINE: Color32 = Color32::from_rgb(0x8B, 0x93, 0xA4);
 const INK: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
 const MUTED: Color32 = Color32::from_rgb(0x4B, 0x52, 0x61);
 const ACCENT: Color32 = Color32::from_rgb(0x33, 0x40, 0xB8);
@@ -78,7 +80,14 @@ pub fn apply_style(ctx: &egui::Context) {
         style.visuals.panel_fill = GROUND;
         style.visuals.override_text_color = Some(INK);
         style.visuals.selection.bg_fill = ACCENT_TINT;
-        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        // egui's light theme outlines a text field only while it has focus, on a white that is
+        // the cards' white too, so a field nobody had clicked could not be seen on a card. Every
+        // field is outlined now, darker under the pointer and in the accent while typed into.
+        // Checkboxes and radio buttons take the same outline. Buttons set their own.
+        style.visuals.text_edit_bg_color = Some(SURFACE);
+        style.visuals.selection.stroke = Stroke::new(2.0, ACCENT);
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_LINE);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
         for widget in [
             &mut style.visuals.widgets.inactive,
             &mut style.visuals.widgets.hovered,
@@ -388,6 +397,7 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) {
 fn primary(text: &str) -> Button<'_> {
     Button::new(RichText::new(text).color(Color32::WHITE).strong())
         .fill(ACCENT)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 40.0))
 }
@@ -448,6 +458,7 @@ impl Controller {
             let text = if selected { RichText::new(label).color(ACCENT_DEEP).strong() } else { RichText::new(label) };
             let button = Button::new(text)
                 .fill(if selected { ACCENT_TINT } else { SURFACE })
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(8))
                 .min_size(Vec2::new(ui.available_width(), 40.0));
             if ui.add(button).clicked() {
