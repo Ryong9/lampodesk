@@ -529,6 +529,52 @@ impl egui::TextBuffer for PeerIdBuffer<'_> {
     }
 }
 
+/// Keep the keyboard in direct-entry mode while a password has focus. Some Korean
+/// layouts still send Hangul text with a physical key event when composition is off.
+fn password_input(ui: &mut Ui, password: &mut String, name: &str) -> egui::Response {
+    let id = ui.make_persistent_id(name);
+    let mut originals = Vec::new();
+    if ui.memory(|memory| memory.has_focus(id)) {
+        ui.input_mut(|input| {
+            let mut letter = None;
+            for (index, event) in input.events.iter_mut().enumerate() {
+                match event {
+                    egui::Event::Key { physical_key: Some(key), pressed: true, modifiers, .. } => {
+                        let name = key.name().as_bytes();
+                        letter = match name {
+                            [c] if c.is_ascii_alphabetic() => Some(if modifiers.shift { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }),
+                            _ => None,
+                        };
+                    }
+                    egui::Event::Text(text) => {
+                        if let Some(key) = letter.take() {
+                            if text.chars().all(|c| matches!(c, 'ᄀ'..='ᇿ' | 'ㄱ'..='ㆎ' | '가'..='힣')) {
+                                originals.push((index, std::mem::replace(text, char::from(key).to_string())));
+                            }
+                        }
+                    }
+                    _ => letter = None,
+                }
+            }
+        });
+    }
+    let response = ui.add(TextEdit::singleline(password).id(id).password(true).desired_width(320.0));
+    if response.has_focus() {
+        ui.output_mut(|output| output.ime = None);
+    }
+    // The event stream is shared with the other widgets in this frame.
+    if !originals.is_empty() {
+        ui.input_mut(|input| {
+            for (index, original) in originals {
+                if let Some(egui::Event::Text(text)) = input.events.get_mut(index) {
+                    *text = original;
+                }
+            }
+        });
+    }
+    response
+}
+
 fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
     let mut buffer = PeerIdBuffer(id);
     let mut edit = TextEdit::singleline(&mut buffer)
@@ -696,7 +742,7 @@ impl Controller {
             ui.label(self.t("상대 PC의 ID", "The other machine's ID"));
             peer_id_input(ui, &mut self.peer_id);
             ui.label(self.t("접속 비밀번호", "Access password"));
-            ui.add(TextEdit::singleline(&mut self.peer_password).password(true).desired_width(320.0));
+            password_input(ui, &mut self.peer_password, "peer_password");
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
             let view_only_label = self.t("보기 전용 (마우스와 키보드를 보내지 않음)", "View only (no mouse or keyboard)");
             ui.checkbox(&mut self.view_only, view_only_label);
@@ -861,9 +907,9 @@ impl Controller {
             }
 
             ui.label(self.t("새 비밀번호 (8자 이상)", "New password (at least 8 characters)"));
-            ui.add(TextEdit::singleline(&mut self.new_password).password(true).desired_width(320.0));
+            password_input(ui, &mut self.new_password, "new_password");
             ui.label(self.t("한 번 더", "Once more"));
-            ui.add(TextEdit::singleline(&mut self.new_password_again).password(true).desired_width(320.0));
+            password_input(ui, &mut self.new_password_again, "new_password_again");
 
             let typed = !self.new_password.is_empty() || !self.new_password_again.is_empty();
             let problem = model::password_problem(&self.new_password, &self.new_password_again, self.lang);
@@ -1155,6 +1201,30 @@ mod tests {
     use lampodesk_control::{HelloReply, LogEntry, LogKind, LogReply};
 
     use super::*;
+
+    #[test]
+    fn password_field_uses_english_keys_and_preserves_paste() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut value = String::new();
+        let mut edit = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| password_input(ui, &mut value, "test").request_focus());
+            output.textures_delta.clear();
+            output.platform_output
+        };
+        let key = |physical_key, modifiers| Event::Key {
+            key: physical_key, physical_key: Some(physical_key), pressed: true, repeat: false, modifiers,
+        };
+        let _ = edit(vec![]);
+        let output = edit(vec![
+            key(Key::A, Modifiers::NONE), Event::Text("ㅁ".into()),
+            key(Key::R, Modifiers::SHIFT), Event::Text("ㄲ".into()),
+            Event::Text("1!".into()), Event::Paste("한글".into()),
+        ]);
+        assert!(output.ime.is_none());
+        assert_eq!(value, "aR1!한글");
+    }
 
     #[test]
     fn peer_id_field_groups_typing_and_paste() {
