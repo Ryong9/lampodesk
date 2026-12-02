@@ -1,16 +1,17 @@
 //! The connection log: who connected to this machine, who tried and failed, and for how long.
 //!
 //! It is kept in a file beside the configuration so that it survives the agent, and holds
-//! addresses and times only. Old entries are dropped after [`KEEP_FOR_SECS`]; when there are
-//! too many, failed attempts go first, so that someone hammering the password cannot push the
-//! record of real sessions out.
+//! addresses and times only. Old entries are dropped after [`KEEP_FOR_SECS`], whether or not
+//! anything new is recorded: the agent looks every hour and before showing the log. When there
+//! are too many, failed attempts go first, so that someone hammering the password cannot push
+//! the record of real sessions out.
 
 use std::path::{Path, PathBuf};
 
 use lampodesk_control::{LogEntry, LogKind, LogReply};
 
-/// How long an entry is kept: 90 days.
-pub const KEEP_FOR_SECS: u64 = 90 * 24 * 60 * 60;
+/// How long an entry is kept: 30 days.
+pub const KEEP_FOR_SECS: u64 = 30 * 24 * 60 * 60;
 /// Most entries kept.
 const MAX_ENTRIES: usize = 500;
 
@@ -56,7 +57,8 @@ impl History {
             Err(e) => log::warn!("could not read the connection log {}: {e}", path.display()),
         }
         let mut history = Self { path, records, write_failed: false };
-        history.prune(now);
+        // What was past its time while the agent was not running goes from the file too.
+        history.expire(now);
         history
     }
 
@@ -129,18 +131,27 @@ impl History {
         LogReply { entries, older }
     }
 
+    /// Drops what is past its time, and writes the file only if anything was.
+    pub fn expire(&mut self, now: u64) {
+        if self.prune(now) {
+            self.save();
+        }
+    }
+
     fn changed(&mut self, now: u64) {
         self.prune(now);
         self.save();
     }
 
-    fn prune(&mut self, now: u64) {
+    /// Whether anything was dropped.
+    fn prune(&mut self, now: u64) -> bool {
+        let before = self.records.len();
         let oldest_kept = now.saturating_sub(KEEP_FOR_SECS);
         // A session that is still connected stays however long it has been.
         self.records.retain(|r| r.session.is_some() || r.entry.at_unix >= oldest_kept);
         let mut excess = self.records.len().saturating_sub(MAX_ENTRIES);
         if excess == 0 {
-            return;
+            return self.records.len() != before;
         }
         self.records.retain(|r| {
             let drop = excess > 0 && r.entry.kind != LogKind::Session;
@@ -152,6 +163,7 @@ impl History {
             excess -= drop as usize;
             !drop
         });
+        self.records.len() != before
     }
 
     fn save(&mut self) {
@@ -277,17 +289,54 @@ mod tests {
     }
 
     #[test]
+    fn a_month_old_entry_goes_even_when_nothing_new_happens() {
+        let day = 24 * 60 * 60;
+        let path = path("expire");
+        let mut history = History::load(path.clone(), 0);
+        history.session_started("s1", "203.0.113.24", 0);
+        history.session_ended("s1", "viewer disconnected", 60);
+        history.auth_failed("198.51.100.7", 1, 2 * day);
+        assert_eq!(KEEP_FOR_SECS, 30 * day);
+
+        // 29 days on, both are kept, and the file is left as it is.
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        history.expire(29 * day);
+        assert_eq!(history.recent().entries.len(), 2);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written, "nothing to drop, nothing written");
+
+        // A month and a day on, the session has gone, from the file too.
+        history.expire(31 * day);
+        assert_eq!(history.recent().entries.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+
+        // An agent started after a long stop drops what went past its time meanwhile, from the
+        // file as well as from what it shows.
+        drop(history);
+        let mut history = History::load(path.clone(), 40 * day);
+        assert!(history.recent().entries.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 0);
+
+        // A session still connected stays, however long ago it began.
+        history.session_started("long", "203.0.113.25", 31 * day);
+        history.expire(90 * day);
+        let entries = history.recent().entries;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].ongoing);
+        cleanup(&path);
+    }
+
+    #[test]
     fn old_entries_are_dropped_and_failures_go_before_sessions() {
         let path = path("prune");
         let mut history = History::load(path.clone(), 0);
         history.session_started("old", "203.0.113.24", 0);
         history.session_ended("old", "viewer disconnected", 5);
         history.auth_failed("198.51.100.7", 1, KEEP_FOR_SECS);
-        assert_eq!(history.recent().entries.len(), 2, "exactly 90 days old is still kept");
+        assert_eq!(history.recent().entries.len(), 2, "exactly 30 days old is still kept");
         history.auth_failed("198.51.100.7", 2, KEEP_FOR_SECS + 1);
         let entries = history.recent().entries;
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.kind == LogKind::AuthFailed), "the session from 90 days ago is gone");
+        assert!(entries.iter().all(|e| e.kind == LogKind::AuthFailed), "the session from 30 days ago is gone");
 
         let now = KEEP_FOR_SECS + 10;
         history.session_started("kept", "203.0.113.24", now);

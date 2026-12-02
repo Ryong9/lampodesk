@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use lampodesk_control::{
@@ -42,6 +42,9 @@ struct Inner {
     generation: u64,
     history: History,
 }
+
+/// How often the connection log is looked through for entries past their time.
+const LOG_EXPIRY_CHECK: Duration = Duration::from_secs(60 * 60);
 
 /// The connection log lives beside the configuration.
 fn history_path(config_path: &Path) -> PathBuf {
@@ -95,7 +98,23 @@ impl Agent {
         if resume {
             agent.begin();
         }
+        Self::expire_log_hourly(Arc::downgrade(&agent));
         Ok(agent)
+    }
+
+    /// Drops connection log entries past their time while the agent runs, which may be for
+    /// weeks with nobody connecting and so nothing new recorded.
+    fn expire_log_hourly(me: Weak<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(async move {
+            let mut tick = tokio::time::interval(LOG_EXPIRY_CHECK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(agent) = me.upgrade() else { break };
+                agent.inner.lock().unwrap().history.expire(unix_now());
+            }
+        });
     }
 
     pub fn status(&self) -> Status {
@@ -409,7 +428,11 @@ impl Handler for Agent {
                 self.backend.disconnect(Some(&session));
                 Ok(json!({}))
             }
-            Request::RecentLog => reply(self.inner.lock().unwrap().history.recent()),
+            Request::RecentLog => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.history.expire(unix_now());
+                reply(inner.history.recent())
+            }
             Request::AnswerConsent { session, allow } => {
                 // The host says how it ended, which is what takes the request off the list.
                 if self.backend.answer_consent(&session, allow) {

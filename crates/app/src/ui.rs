@@ -1130,8 +1130,8 @@ impl Controller {
 
         ui.add_space(2.0);
         muted(ui, self.t(
-            "기록은 이 PC에만 저장되고 90일 뒤 지워집니다. 주소는 뷰어가 쓰는 공유기나 중계 서버의 주소일 수 있습니다.",
-            "The log is kept on this machine only and entries are removed after 90 days. An address may be that of the viewer's router or of a relay.",
+            "기록은 이 PC에만 저장되고 30일이 지나면 자동으로 지워집니다. 주소는 뷰어가 쓰는 공유기나 중계 서버의 주소일 수 있습니다.",
+            "The log is kept on this machine only and entries are removed automatically after 30 days. An address may be that of the viewer's router or of a relay.",
         ));
         if log.older > 0 {
             muted(ui, &match self.lang {
