@@ -1,14 +1,16 @@
 //! Client side of the signaling WebSocket.
 
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use lampodesk_enroll::{key_header_value, refusal, DEVICE_HEADER, KEY_HEADER, REFUSAL_HEADER};
 use lampodesk_proto::SignalMsg;
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Keep-alive interval. Comfortably inside the server's idle timeout and short enough to keep
@@ -65,6 +67,17 @@ fn refusal_text(reason: &str) -> Option<&'static str> {
     })
 }
 
+/// An installation can give one TLS server an alternate private IP on its home LAN.
+fn lan_route(uri: &Uri, setting: &str) -> Option<SocketAddrV4> {
+    let (authority, address) = setting.split_once('=')?;
+    let ip: Ipv4Addr = address.parse().ok()?;
+    if uri.scheme_str() == Some("wss") && uri.authority()?.as_str().eq_ignore_ascii_case(authority) && ip.is_private() {
+        Some(SocketAddrV4::new(ip, uri.port_u16().unwrap_or(443)))
+    } else {
+        None
+    }
+}
+
 pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
     // rustls needs a process-wide crypto provider before the first TLS handshake. Installing it
     // twice is an error we can ignore.
@@ -80,7 +93,23 @@ pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
         request.headers_mut().insert(KEY_HEADER, header(&key_header_value(&access.key))?);
         request.headers_mut().insert(DEVICE_HEADER, header(&access.device)?);
     }
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(request, Some(limits), false))
+    let route = std::env::var("LAMPODESK_SIGNAL_LAN_ROUTE").ok().and_then(|setting| lan_route(request.uri(), &setting));
+    let connect_to_server = async {
+        if let Some(route) = route {
+            // Only the TCP destination changes. The original request supplies the TLS name
+            // and Host header, and the ordinary verifier runs before sending device credentials.
+            let local = async {
+                let socket = TcpStream::connect(route).await?;
+                tokio_tungstenite::client_async_tls_with_config(request.clone(), socket, Some(limits), None).await
+            };
+            match tokio::time::timeout(Duration::from_secs(1), local).await {
+                Ok(result @ (Ok(_) | Err(tokio_tungstenite::tungstenite::Error::Http(_)))) => return result,
+                _ => {} // Away from home, use the ordinary DNS route.
+            }
+        }
+        tokio_tungstenite::connect_async_with_config(request, Some(limits), false).await
+    };
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_to_server)
         .await
         .with_context(|| format!("timed out connecting to {url}"))?;
     let (ws, _) = match connected {
@@ -151,4 +180,21 @@ pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
     });
 
     Ok(SignalConn { tx: out_tx, rx: in_rx })
+}
+
+#[cfg(test)]
+mod lan_route_tests {
+    use super::*;
+
+    #[test]
+    fn private_route_is_scoped_to_exact_tls_authority_and_keeps_port() {
+        let route = |url: &str, mapping| lan_route(&url.parse().unwrap(), mapping);
+        let mapping = "signal.example=192.168.1.5";
+        assert_eq!(route("wss://signal.example/path", mapping).unwrap().port(), 443);
+        assert_eq!(route("wss://signal.example:9443", "signal.example:9443=10.0.0.5").unwrap().port(), 9443);
+        for url in ["ws://signal.example", "wss://signal.example:9443", "wss://signal.example.other"] {
+            assert!(route(url, mapping).is_none());
+        }
+        assert!(route("wss://signal.example", "signal.example=203.0.113.5").is_none());
+    }
 }
