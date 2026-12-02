@@ -2,7 +2,7 @@
 //! tile with rounded corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
 //!
 //! It is drawn here rather than shipped as image files so that every program gets it at any
-//! size it asks for, in any colour: the tray shows what the agent is doing in the tile's colour,
+//! size it asks for, in any colour: the tray shows the remote connection with a white outline or filled screen,
 //! the viewer how its connection is in the screen's.
 
 /// The app's blue.
@@ -15,20 +15,23 @@ const SAMPLES: u32 = 4;
 /// The colours of one icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
-    pub tile: [u8; 3],
+    pub tile: Option<[u8; 3]>,
     /// What the monitor's screen is filled with. `None` leaves the tile showing through.
     pub screen: Option<[u8; 3]>,
     /// The L on the screen.
-    pub letter: [u8; 3],
+    pub letter: Option<[u8; 3]>,
 }
 
 impl Look {
     /// The app's own icon.
     pub const APP: Self = Self::tile(BLUE);
+    /// White monitor, letter and stand on a transparent background for the system tray.
+    pub const TRAY: Self = Self { tile: None, screen: None, letter: Some(WHITE) };
+    pub const TRAY_CONNECTED: Self = Self { tile: None, screen: Some(WHITE), letter: None };
 
     /// The app's icon on a tile of another colour, in white.
     pub const fn tile(tile: [u8; 3]) -> Self {
-        Self { tile, screen: None, letter: WHITE }
+        Self { tile: Some(tile), screen: None, letter: Some(WHITE) }
     }
 
     /// The viewer's icon: the app's, its screen lit in the colour of the connection.
@@ -39,7 +42,7 @@ impl Look {
             Link::Connected => (WHITE, BLUE),
             Link::Trouble => ([0xFF, 0xB5, 0x47], [0x5A, 0x2E, 0x00]),
         };
-        Self { tile: BLUE, screen: Some(screen), letter }
+        Self { tile: Some(BLUE), screen: Some(screen), letter: Some(letter) }
     }
 }
 
@@ -82,16 +85,15 @@ fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
     // The stand: a neck under the monitor and a foot with round ends.
     let stand = ((30.5..=35.5).contains(&x) && (46.0..=53.0).contains(&y)) || segment_distance(x, y, (25.0, 53.0), (41.0, 53.0)) <= 2.5;
 
-    let colour = if monitor.abs() <= 3.0 || stand {
-        WHITE
+    if monitor.abs() <= 3.0 || stand {
+        Some(WHITE)
     } else if letter <= 2.5 {
         look.letter
     } else if monitor < 0.0 {
-        look.screen.unwrap_or(look.tile)
+        look.screen.or(look.tile)
     } else {
         look.tile
-    };
-    Some(colour)
+    }
 }
 
 /// How much of the picture a macOS app icon takes up. Apple's icons are a rounded square of 824
@@ -258,7 +260,7 @@ mod tests {
             let pixels = rgba(look, size);
             assert_eq!(pixel(&pixels, size, 5, 32), opaque(BLUE), "the tile stays the app's");
             assert_eq!(pixel(&pixels, size, 40, 28), opaque(look.screen.unwrap()), "the screen is lit");
-            assert_eq!(pixel(&pixels, size, 21, 28), opaque(look.letter), "the L stands out on it");
+            assert_eq!(pixel(&pixels, size, 21, 28), opaque(look.letter.unwrap()), "the L stands out on it");
             assert_eq!(pixel(&pixels, size, 13, 28), opaque(WHITE), "the monitor is the app's");
         }
         // Each state looks different, and none like the app.

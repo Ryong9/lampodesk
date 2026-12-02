@@ -256,7 +256,7 @@ ScreenCaptureKit과 AppKit은 Objective-C API라 `objc2` 계열 크레이트를 
 | 2 조작 | 구현, Windows 뷰어에서 마우스와 한글 입력 확인. 나머지 조작은 확인 전 | 입력 주입(`crates/host/src/input/mac.rs`), 손쉬운 사용 권한 확인과 요청. 권한이 없으면 보기 전용 |
 | 3 포인터, 클립보드, 파일 | 구현, 맥 안에서 확인. Windows 뷰어에서는 확인 전 | 포인터 모양 읽기(`crates/host/src/video/mac/cursor.rs`). 클립보드와 파일 받기는 공용 코드 그대로 |
 | 4 견고함과 측정 | 미구현 | |
-| 5 앱 번들과 권한 안내 | 미구현 | |
+| 5 앱 번들과 권한 안내 | 로컬 컨트롤러 번들의 메뉴 막대 등록 확인 | `CFBundleExecutable`에 네이티브 `lampodesk` 지정. 별도 프로필의 에이전트 소켓은 `LSEnvironment.LAMPODESK_CONTROLLER_ENDPOINT`에 절대 경로로 지정. 배포용 서명과 권한 안내는 대기 |
 
 **확인한 것**
 

@@ -30,6 +30,12 @@ fn main() -> eframe::Result {
     // `--endpoint PATH` points the controller at an agent somewhere other than the default place.
     let mut args = std::env::args().skip(1);
     let mut endpoint = lampodesk_control::default_endpoint();
+    // Finder starts the controller directly. A bundle using a separate agent profile
+    // can supply its socket in Info.plist's LSEnvironment without a launcher script.
+    #[cfg(target_os = "macos")]
+    if let Some(path) = std::env::var_os("LAMPODESK_CONTROLLER_ENDPOINT").filter(|p| !p.is_empty()) {
+        endpoint = path.into();
+    }
     while let Some(arg) = args.next() {
         if arg == "--endpoint" {
             if let Some(path) = args.next() {
