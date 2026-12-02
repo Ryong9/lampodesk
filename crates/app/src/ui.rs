@@ -496,6 +496,22 @@ fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
         .desired_width(320.0)
         .show(ui);
     if edit.response.changed() {
+        // A whole ID pasted into a field that already had some of one in it takes its place,
+        // rather than running on into a number no machine has.
+        let pasted = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => model::pasted_numeric_id(text),
+                _ => None,
+            })
+        });
+        if let Some(pasted) = pasted.filter(|_| model::normalize_device_id(id).len() > 9) {
+            let end = egui::text::CCursor::new(pasted.chars().count());
+            edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            edit.state.store(ui.ctx(), edit.response.id);
+            *id = pasted;
+            ui.ctx().request_repaint();
+            return edit.response.response;
+        }
         let grouped = model::group_id_input(id);
         if grouped != *id {
             if let Some(mut range) = edit.cursor_range {
@@ -1102,6 +1118,28 @@ mod tests {
             edit(&ctx, &mut id, vec![]);
             edit(&ctx, &mut id, vec![Paste(pasted.into())]);
             assert_eq!(id, if pasted == "office-pc" { pasted } else { "123-456-789" });
+        }
+
+        // Typing the separator by hand does not double it.
+        let ctx = egui::Context::default();
+        let mut id = String::new();
+        edit(&ctx, &mut id, vec![]);
+        for key in ["1", "2", "3", "-", "4", "5", "6", "-", "-", "7", "8", "9"] {
+            edit(&ctx, &mut id, vec![Text(key.into())]);
+        }
+        assert_eq!(id, "123-456-789");
+
+        // A whole ID pasted over part of one, or after a whole one, replaces it.
+        for before in ["12", "123-4", "987-654-321"] {
+            let ctx = egui::Context::default();
+            let mut id = String::new();
+            edit(&ctx, &mut id, vec![]);
+            edit(&ctx, &mut id, vec![Text(before.into())]);
+            edit(&ctx, &mut id, vec![Paste("123–123–123".into())]);
+            assert_eq!(id, "123-123-123", "pasted after {before:?}");
+            // The cursor is at the end: what is typed next goes after the ID.
+            edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
+            assert_eq!(id, "123-123-12", "pasted after {before:?}");
         }
     }
 

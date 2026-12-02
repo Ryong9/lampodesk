@@ -24,7 +24,19 @@ impl Lang {
 
 /// Accepts `123456789`, `123-456-789` or `123 456 789`.
 pub fn normalize_device_id(input: &str) -> String {
-    input.chars().filter(|c| !c.is_whitespace() && *c != '-').collect()
+    input.chars().filter(|c| !c.is_whitespace() && !is_dash(*c)).collect()
+}
+
+/// Hyphens, and the dashes a document or a messenger may put in their place when an ID is
+/// copied out of it.
+fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{FE63}' | '\u{FF0D}')
+}
+
+/// The ID a pasted text is, when it is one whole numeric ID, grouped as it is shown.
+pub fn pasted_numeric_id(pasted: &str) -> Option<String> {
+    let digits = normalize_device_id(pasted);
+    (digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| group_digits(&digits))
 }
 
 /// Nine digits are shown grouped as `123-456-789`; anything else as it is.
@@ -571,6 +583,14 @@ mod tests {
     #[test]
     fn device_ids_are_normalised_and_grouped() {
         assert_eq!(normalize_device_id(" 123-456 789 "), "123456789");
+        // Dashes that come with an ID copied out of a document or a chat.
+        for copied in ["123–456–789", "123—456—789", "123－456－789", "123‐456‐789", "123−456−789", "123-456-789\r\n"] {
+            assert_eq!(normalize_device_id(copied), "123456789", "{copied:?}");
+            assert_eq!(group_id_input(copied), "123-456-789", "{copied:?}");
+        }
+        assert_eq!(pasted_numeric_id("123–123–123"), Some("123-123-123".into()));
+        assert_eq!(pasted_numeric_id("12345"), None);
+        assert_eq!(pasted_numeric_id("office-pc"), None);
         assert_eq!(format_device_id("123456789"), "123-456-789");
         assert_eq!(format_device_id("office-pc"), "office-pc");
         assert!(plausible_device_id("123-456-789"));
