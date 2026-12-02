@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="9. 화면 속 화면">
+<title>9. 화면 속 화면</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3340B8"/><rect x="9" y="12" width="46" height="32" rx="4" fill="none" stroke="#fff" stroke-width="5"/><rect x="30" y="26" width="19" height="13" rx="2" fill="#fff"/><path d="M26 52 H38" stroke="#fff" stroke-width="5" stroke-linecap="round"/><path d="M32 44 V52" stroke="#fff" stroke-width="5"/>
+</svg>
