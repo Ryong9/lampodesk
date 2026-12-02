@@ -489,6 +489,37 @@ impl Controller {
 
 // ───────────────────────────── home ─────────────────────────────
 
+fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
+    let mut edit = TextEdit::singleline(id)
+        .hint_text("123-456-789")
+        .font(TextStyle::Monospace)
+        .desired_width(320.0)
+        .show(ui);
+    if edit.response.changed() {
+        let grouped = model::group_id_input(id);
+        if grouped != *id {
+            if let Some(mut range) = edit.cursor_range {
+                // Keep each selection endpoint beside the same digit after regrouping.
+                // Forward Delete can step past a restored separator, as Backspace steps back.
+                let forward = ui.input(|i| i.key_pressed(egui::Key::Delete));
+                for cursor in [&mut range.primary, &mut range.secondary] {
+                    let digits = id.chars().take(cursor.index.0).filter(char::is_ascii_digit).count();
+                    let mut index = digits + digits.saturating_sub(1) / 3;
+                    if forward && grouped.as_bytes().get(index) == Some(&b'-') {
+                        index += 1;
+                    }
+                    cursor.index = index.into();
+                }
+                edit.state.cursor.set_char_range(Some(range));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            *id = grouped;
+            ui.ctx().request_repaint();
+        }
+    }
+    edit.response.response
+}
+
 impl Controller {
     fn home(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
         ui.heading(self.t("홈", "Home"));
@@ -605,7 +636,7 @@ impl Controller {
         card(ui, |ui| {
             ui.label(RichText::new(self.t("다른 PC로 접속", "Connect to another machine")).strong().size(17.0));
             ui.label(self.t("상대 PC의 ID", "The other machine's ID"));
-            ui.add(TextEdit::singleline(&mut self.peer_id).hint_text("123-456-789").font(TextStyle::Monospace).desired_width(320.0));
+            peer_id_input(ui, &mut self.peer_id);
             ui.label(self.t("접속 비밀번호", "Access password"));
             ui.add(TextEdit::singleline(&mut self.peer_password).password(true).desired_width(320.0));
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
@@ -1032,6 +1063,47 @@ mod tests {
     use lampodesk_control::{HelloReply, LogEntry, LogKind, LogReply};
 
     use super::*;
+
+    #[test]
+    fn peer_id_field_groups_typing_and_paste() {
+        use egui::Event::{Paste, Text};
+
+        fn edit(ctx: &egui::Context, id: &mut String, events: Vec<egui::Event>) {
+            let input = egui::RawInput { events, ..Default::default() };
+            ctx.run_ui(input, |ui| peer_id_input(ui, id).request_focus()).textures_delta.clear();
+        }
+
+        let ctx = egui::Context::default();
+        let mut id = String::new();
+        edit(&ctx, &mut id, vec![]);
+        for (key, expected) in [
+            ("1", "1"), ("2", "12"), ("3", "123"), ("4", "123-4"), ("5", "123-45"),
+            ("6", "123-456"), ("7", "123-456-7"), ("8", "123-456-78"), ("9", "123-456-789"),
+        ] {
+            edit(&ctx, &mut id, vec![Text(key.into())]);
+            assert_eq!(id, expected);
+        }
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        // Move just past the second separator and edit both sides of it.
+        edit(&ctx, &mut id, vec![key(egui::Key::ArrowLeft); 3]);
+        edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
+        edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
+        assert_eq!(id, "123-457-89");
+        edit(&ctx, &mut id, vec![Text("6".into())]);
+        assert_eq!(id, "123-456-789");
+        edit(&ctx, &mut id, vec![key(egui::Key::Delete)]);
+        edit(&ctx, &mut id, vec![key(egui::Key::Delete)]);
+        assert_eq!(id, "123-456-89");
+        for pasted in ["123-456-789", "123456789", "123 456 789", "office-pc"] {
+            let ctx = egui::Context::default();
+            let mut id = String::new();
+            edit(&ctx, &mut id, vec![]);
+            edit(&ctx, &mut id, vec![Paste(pasted.into())]);
+            assert_eq!(id, if pasted == "office-pc" { pasted } else { "123-456-789" });
+        }
+    }
 
     fn entry(kind: LogKind, seconds_ago: u64) -> LogEntry {
         let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();

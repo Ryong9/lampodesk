@@ -30,9 +30,30 @@ pub fn normalize_device_id(input: &str) -> String {
 /// Nine digits are shown grouped as `123-456-789`; anything else as it is.
 pub fn format_device_id(id: &str) -> String {
     if id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()) {
-        format!("{}-{}-{}", &id[0..3], &id[3..6], &id[6..9])
+        group_digits(id)
     } else {
         id.to_string()
+    }
+}
+
+fn group_digits(digits: &str) -> String {
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i == 3 || i == 6 {
+            grouped.push('-');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Format partial numeric IDs while typing. Other valid IDs can contain letters or be longer.
+pub fn group_id_input(input: &str) -> String {
+    let digits = normalize_device_id(input);
+    if digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        group_digits(&digits)
+    } else {
+        input.to_owned()
     }
 }
 
