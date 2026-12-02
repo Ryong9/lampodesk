@@ -8,6 +8,7 @@
 // A release build on Windows is a windowed program: no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod autostart;
 mod connection;
 mod launch;
 mod link;
@@ -28,6 +29,8 @@ fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     // `--endpoint PATH` points the controller at an agent somewhere other than the default place.
+    // `--agent-config PATH`, for tests, has the agent this window starts use that configuration
+    // and that endpoint; without it the agent beside this program is started as it is.
     let mut args = std::env::args().skip(1);
     let mut endpoint = lampodesk_control::default_endpoint();
     // Finder starts the controller directly. A bundle using a separate agent profile
@@ -36,12 +39,20 @@ fn main() -> eframe::Result {
     if let Some(path) = std::env::var_os("LAMPODESK_CONTROLLER_ENDPOINT").filter(|p| !p.is_empty()) {
         endpoint = path.into();
     }
+    let mut agent_config = None;
     while let Some(arg) = args.next() {
-        if arg == "--endpoint" {
-            if let Some(path) = args.next() {
-                endpoint = path.into();
+        match arg.as_str() {
+            "--endpoint" => {
+                if let Some(path) = args.next() {
+                    endpoint = path.into();
+                }
             }
+            "--agent-config" => agent_config = args.next(),
+            _ => {}
         }
+    }
+    if let Some(config) = agent_config {
+        launch::set_agent_args(vec!["--config".into(), config.into(), "--endpoint".into(), endpoint.clone().into_os_string()]);
     }
     // The controller is a window and an icon; it stays up for weeks.
     lampodesk_guard::watch("lampodesk", 1536);

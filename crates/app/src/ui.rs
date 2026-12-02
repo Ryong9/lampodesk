@@ -11,6 +11,7 @@ use eframe::egui::{
 use lampodesk_control::{AgentState, ConsentInfo, Mode, Settings, Status};
 
 use crate::connection::{Connection, Remote, Server};
+use crate::autostart;
 use crate::launch::{self, ViewerEvent};
 use lampodesk_control::viewer_progress::server_authority;
 use crate::link::{Command, Done, Link, Outcome, Snapshot};
@@ -170,6 +171,13 @@ pub struct Controller {
     copied: Option<(Copied, std::time::Instant)>,
     /// A short message that something worked, shown over the window for a moment.
     toast: Option<(String, std::time::Instant)>,
+    /// Whether the agent was looked for and started once, when this window opened.
+    agent_started_once: bool,
+    /// The agent was asked to end so that it could be started again.
+    restart_agent: bool,
+    agent_note: Option<Note>,
+    /// Whether the agent starts at login, as last read or set.
+    autostart: bool,
 }
 
 /// How long a toast stays, and how much of that it takes to fade out.
@@ -217,6 +225,10 @@ impl Controller {
             quitting: false,
             copied: None,
             toast: None,
+            agent_started_once: false,
+            restart_agent: false,
+            agent_note: None,
+            autostart: autostart::enabled(),
         }
     }
 
@@ -371,6 +383,98 @@ impl Controller {
         }
     }
 
+    /// Starts the agent when the window opens and finds none, and again after it was asked to
+    /// end for a restart. An agent ended on purpose is left ended.
+    fn keep_agent(&mut self, snapshot: &Snapshot) {
+        if snapshot.agent.is_some() {
+            self.agent_started_once = true;
+            return;
+        }
+        // Not known yet: the first attempt to reach it has not come back.
+        if snapshot.problem.is_none() {
+            return;
+        }
+        if !self.agent_started_once || self.restart_agent {
+            self.agent_started_once = true;
+            self.restart_agent = false;
+            if let Err(e) = launch::start_agent() {
+                self.agent_note = Some(Note::bad(format!("{e:#}")));
+            }
+        }
+    }
+
+    /// Starting, ending and restarting the agent, and whether it starts at login. Shown with or
+    /// without an agent: this is where one is started.
+    fn agent_card(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("에이전트", "Agent")).strong().size(17.0));
+            muted(ui, self.t(
+                "에이전트는 이 PC의 화면을 공유하고 설정을 보관하는 백그라운드 프로그램입니다. 이 창을 닫아도 계속 실행됩니다.",
+                "The agent shares this machine's screen and keeps the settings, in the background. It keeps running when this window closes.",
+            ));
+            match &snapshot.agent {
+                Some(agent) if agent.mode == Mode::Service => {
+                    ui.label(RichText::new(self.t("서비스로 실행 중", "Running as a service")).color(GOOD).strong());
+                    muted(ui, self.t("서비스는 이 창에서 끄거나 다시 시작하지 않습니다.", "A service is not ended or restarted from this window."));
+                }
+                Some(agent) => {
+                    ui.label(RichText::new(format!("{} · {}", self.t("실행 중", "Running"), agent.agent_version)).color(GOOD).strong());
+                    let busy = self.restart_agent;
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, quiet(self.t("다시 시작", "Restart"))).clicked() {
+                            self.agent_note = None;
+                            self.restart_agent = true;
+                            self.link.send(Command::StopAgent);
+                        }
+                        if ui.add_enabled(!busy, quiet(self.t("끄기", "End"))).clicked() {
+                            self.agent_note = None;
+                            self.link.send(Command::StopAgent);
+                        }
+                    });
+                    muted(ui, self.t(
+                        "끄면 원격 접속을 받지 않고 설정을 바꿀 수 없습니다. 접속 중인 뷰어는 끊깁니다.",
+                        "Ended, it takes no connections and settings cannot be changed. A connected viewer is disconnected.",
+                    ));
+                }
+                None if self.restart_agent => {
+                    ui.label(RichText::new(self.t("다시 시작하는 중…", "Restarting…")).color(MUTED));
+                }
+                None => {
+                    ui.label(RichText::new(self.t("꺼짐", "Not running")).color(MUTED).strong());
+                    if ui.add(primary(self.t("에이전트 시작", "Start the agent"))).clicked() {
+                        self.agent_note = match launch::start_agent() {
+                            Ok(()) => None,
+                            Err(e) => Some(Note::bad(format!("{e:#}"))),
+                        };
+                    }
+                }
+            }
+            if autostart::supported() {
+                ui.add_space(6.0);
+                let mut on = self.autostart;
+                if ui.checkbox(&mut on, self.t("로그인할 때 에이전트 자동 시작", "Start the agent at login")).changed() {
+                    match autostart::set(on) {
+                        Ok(()) => {
+                            self.autostart = on;
+                            self.agent_note = None;
+                            self.toast(if on {
+                                self.t("다음 로그인부터 에이전트가 자동으로 시작됩니다.", "The agent will start at the next login.")
+                            } else {
+                                self.t("로그인할 때 에이전트를 시작하지 않습니다.", "The agent will not start at login.")
+                            });
+                        }
+                        Err(e) => self.agent_note = Some(Note::bad(format!("{e:#}"))),
+                    }
+                }
+                muted(ui, self.t(
+                    "켜 두면 재부팅한 뒤 이 창을 열지 않아도 원격 접속을 받습니다.",
+                    "With this on, the machine takes connections after a restart without this window being opened.",
+                ));
+            }
+            show_note(ui, &self.agent_note);
+        });
+    }
+
     /// Files the result of the latest command under the form it belongs to.
     fn take_outcome(&mut self) {
         let Some(outcome) = self.link.take_outcome() else { return };
@@ -417,6 +521,18 @@ impl Controller {
                 self.generated = Some(password);
                 self.password_note = None;
             }
+            Outcome::Done(Done::AgentStopped) => {
+                self.agent_note = None;
+                if self.restart_agent {
+                    self.toast(self.t("에이전트를 다시 시작합니다.", "Restarting the agent."));
+                } else {
+                    self.toast(self.t("에이전트를 껐습니다. 원격 접속을 받지 않습니다.", "The agent was ended. This machine takes no connections."));
+                }
+            }
+            Outcome::Failed(message) if self.restart_agent => {
+                self.restart_agent = false;
+                self.agent_note = Some(Note::bad(message));
+            }
             Outcome::Failed(message) => {
                 let note = Some(Note::bad(message));
                 match self.page {
@@ -459,6 +575,7 @@ impl eframe::App for Controller {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
         let snapshot = self.link.snapshot();
+        self.keep_agent(&snapshot);
         self.announce_sessions(&snapshot);
         self.attend_to_consent(ctx, &snapshot);
         self.tend_tray(ctx, &snapshot);
@@ -954,6 +1071,8 @@ impl Controller {
             card(ui, |ui| {
                 ui.label(self.t("설정은 에이전트가 관리합니다. 에이전트를 먼저 시작하세요.", "The agent keeps the settings. Start it first."));
             });
+            ui.add_space(6.0);
+            self.agent_card(ui, snapshot);
             return;
         };
         let in_session = snapshot.status.as_ref().is_some_and(|s| !s.sessions.is_empty());
@@ -1044,6 +1163,8 @@ impl Controller {
 
         ui.add_space(6.0);
         self.password(ui, in_session, service);
+        ui.add_space(6.0);
+        self.agent_card(ui, snapshot);
     }
 
     fn password(&mut self, ui: &mut Ui, in_session: bool, service: bool) {
