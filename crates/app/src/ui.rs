@@ -87,6 +87,9 @@ pub fn apply_style(ctx: &egui::Context) {
         // field is outlined now, darker under the pointer and in the accent while typed into.
         // Checkboxes and radio buttons take the same outline. Buttons set their own.
         style.visuals.text_edit_bg_color = Some(SURFACE);
+        // A hand over what can be clicked, as on a web page: buttons, switches, checkboxes and
+        // the menu. Text fields keep their I-beam.
+        style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         style.visuals.selection.stroke = Stroke::new(2.0, ACCENT);
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_LINE);
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
@@ -166,7 +169,19 @@ pub struct Controller {
     tray: Option<Tray>,
     /// Set once the user has chosen to quit, so that the window may really close.
     quitting: bool,
+    /// What was last copied with a button, and when: the button says so for a moment.
+    copied: Option<(Copied, std::time::Instant)>,
 }
+
+/// Things a button copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Id,
+    Password,
+}
+
+/// How long a copy button says it copied.
+const COPIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Controller {
     pub fn new(link: Link, lang: Lang) -> Self {
@@ -197,6 +212,7 @@ impl Controller {
             known_sessions: None,
             tray: None,
             quitting: false,
+            copied: None,
         }
     }
 
@@ -267,6 +283,13 @@ impl Controller {
                 tray::Action::CopyId => {
                     if let Some(id) = &model.device_id {
                         ctx.copy_text(id.clone());
+                        self.copied = Some((Copied::Id, std::time::Instant::now()));
+                        // The menu has closed and the window may be hidden: say so out loud.
+                        let body = match self.lang {
+                            Lang::Ko => format!("이 PC의 ID {id}를 복사했습니다."),
+                            Lang::En => format!("Copied this machine's ID, {id}."),
+                        };
+                        notify::show("lampodesk", &body);
                     }
                 }
                 tray::Action::Quit => {
@@ -285,6 +308,29 @@ impl Controller {
 
     fn t(&self, ko: &'static str, en: &'static str) -> &'static str {
         self.lang.pick(ko, en)
+    }
+
+    /// A button that copies `text`, and says for a moment that it did, in place of its label.
+    fn copy_button(&mut self, ui: &mut Ui, what: Copied, label: &str, text: &str) {
+        let left = match self.copied {
+            Some((copied, at)) if copied == what => COPIED_FOR.saturating_sub(at.elapsed()),
+            _ => std::time::Duration::ZERO,
+        };
+        let button = if left.is_zero() {
+            quiet(label)
+        } else {
+            // Drawn again when the moment is over, to put the label back.
+            ui.ctx().request_repaint_after(left);
+            Button::new(RichText::new(self.t("✔ 복사됨", "✔ Copied")).color(GOOD).strong())
+                .fill(GOOD_TINT)
+                .stroke(Stroke::new(1.0, GOOD))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(0.0, 40.0))
+        };
+        if ui.add(button).clicked() {
+            ui.ctx().copy_text(text.to_owned());
+            self.copied = Some((what, std::time::Instant::now()));
+        }
     }
 
     /// Files the result of the latest command under the form it belongs to.
@@ -765,9 +811,7 @@ impl Controller {
                     ui.label(RichText::new(&id).monospace().size(34.0));
                     ui.horizontal(|ui| {
                         pill(ui, label, fill, ink);
-                        if ui.add(quiet(self.t("ID 복사", "Copy ID"))).clicked() {
-                            ui.ctx().copy_text(id.clone());
-                        }
+                        self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), &id);
                     });
                     ui.label(RichText::new(detail).color(MUTED));
                 });
@@ -986,9 +1030,7 @@ impl Controller {
                     ui.label(self.t("새 비밀번호입니다. 지금만 볼 수 있습니다.", "The new password. This is the only time it is shown."));
                     ui.label(RichText::new(&generated).monospace().size(22.0));
                     ui.horizontal(|ui| {
-                        if ui.add(quiet(self.t("복사", "Copy"))).clicked() {
-                            ui.ctx().copy_text(generated.clone());
-                        }
+                        self.copy_button(ui, Copied::Password, self.t("복사", "Copy"), &generated);
                         if ui.add(quiet(self.t("확인했습니다", "I have it"))).clicked() {
                             self.generated = None;
                         }
