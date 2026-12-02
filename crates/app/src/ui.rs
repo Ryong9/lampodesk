@@ -91,6 +91,9 @@ pub fn apply_style(ctx: &egui::Context) {
         // A hand over what can be clicked, as on a web page: buttons, switches, checkboxes and
         // the menu. Text fields keep their I-beam.
         style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+        // egui counts a pointer within 5 points of a widget as on it, for touch screens. With
+        // a mouse that made the gap between two buttons a button too, hand and all.
+        style.interaction.interact_radius = 0.0;
         style.visuals.selection.stroke = Stroke::new(2.0, ACCENT);
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_LINE);
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
