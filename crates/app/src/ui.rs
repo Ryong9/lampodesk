@@ -274,6 +274,7 @@ impl Controller {
         let model = tray::model_of(snapshot, &chrono::Local::now(), self.lang);
         // Before the menu is made current: what was clicked is read off the menu as it was.
         let actions = tray.actions();
+        tray.show_remote(self.connection.remote);
         tray.show(&model);
         for action in actions {
             match action {
@@ -452,6 +453,11 @@ impl Controller {
 impl eframe::App for Controller {
     /// Runs before every frame, and also while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.watch_viewer();
+        if self.viewer.is_some() {
+            // The viewer's exit arrives on a plain channel that cannot wake the window.
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
         let snapshot = self.link.snapshot();
         self.announce_sessions(&snapshot);
         self.attend_to_consent(ctx, &snapshot);
@@ -460,11 +466,6 @@ impl eframe::App for Controller {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.take_outcome();
-        self.watch_viewer();
-        if self.viewer.is_some() {
-            // The viewer's exit arrives on a plain channel that cannot wake the window.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-        }
         let snapshot = self.link.snapshot();
 
         Panel::left("nav")

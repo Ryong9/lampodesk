@@ -10,7 +10,7 @@ use lampodesk_control::AgentState;
 use crate::link::Snapshot;
 use crate::model::{self, Lang};
 
-/// What the icon's colour says.
+/// The local host state described in the tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mood {
     NoAgent,
@@ -108,20 +108,14 @@ pub enum Action {
     Quit,
 }
 
-fn colour(mood: Mood) -> [u8; 3] {
-    match mood {
-        Mood::NoAgent => [0xA0, 0xA6, 0xB2],
-        Mood::Off | Mood::Connecting => [0x6B, 0x72, 0x83],
-        Mood::Waiting => [0x0B, 0x6B, 0x4F],
-        Mood::InSession => [0x33, 0x40, 0xB8],
-        Mood::Error => [0xB3, 0x26, 0x1E],
-        Mood::Asking => [0xB2, 0x6A, 0x00],
+#[cfg(any(windows, target_os = "macos", test))]
+fn tray_look(remote: crate::connection::Remote) -> lampodesk_icon::Look {
+    use crate::connection::Remote;
+    if matches!(remote, Remote::Active | Remote::ViewOnly) {
+        lampodesk_icon::Look::TRAY_CONNECTED
+    } else {
+        lampodesk_icon::Look::TRAY
     }
-}
-
-/// The icon as `size` × `size` RGBA pixels: the app's icon on a tile of the mood's colour.
-pub fn icon_rgba(mood: Mood, size: u32) -> Vec<u8> {
-    lampodesk_icon::rgba(&lampodesk_icon::Look::tile(colour(mood)), size)
 }
 
 /// Makes the controller the active application, so that its window can come to the front.
@@ -156,13 +150,14 @@ mod native {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{icon_rgba, Action, Mood, TrayModel};
+    use super::{Action, TrayModel};
     use crate::model::Lang;
 
     const ICON_SIZE: u32 = 32;
 
     pub struct Tray {
         icon: TrayIcon,
+        look: lampodesk_icon::Look,
         lang: Lang,
         headline: MenuItem,
         detail: MenuItem,
@@ -219,8 +214,8 @@ mod native {
         }
     }
 
-    fn image(mood: Mood) -> Option<Icon> {
-        Icon::from_rgba(icon_rgba(mood, ICON_SIZE), ICON_SIZE, ICON_SIZE).ok()
+    fn tray_image(look: &lampodesk_icon::Look) -> Result<Icon, String> {
+        Icon::from_rgba(lampodesk_icon::rgba(look, ICON_SIZE), ICON_SIZE, ICON_SIZE).map_err(|e| e.to_string())
     }
 
     impl Tray {
@@ -282,26 +277,31 @@ mod native {
                 }
             }));
 
-            let mut builder = TrayIconBuilder::new()
+            let look = lampodesk_icon::Look::TRAY;
+            let icon = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip("lampodesk")
-                .with_menu_on_left_click(cfg!(target_os = "macos"));
-            if let Some(icon) = image(Mood::NoAgent) {
-                builder = builder.with_icon(icon);
+                .with_menu_on_left_click(cfg!(target_os = "macos"))
+                .with_icon(tray_image(&look)?)
+                .build()
+                .map_err(|e| format!("creating the tray icon: {e}"))?;
+            Ok(Self { icon, look, lang, headline, detail, id_line, open, disconnect, sharing, copy_id, quit, chosen, shown: None })
+        }
+
+        pub fn show_remote(&mut self, remote: crate::connection::Remote) {
+            let look = super::tray_look(remote);
+            if self.look != look {
+                match tray_image(&look).and_then(|icon| self.icon.set_icon(Some(icon)).map_err(|e| e.to_string())) {
+                    Ok(()) => self.look = look,
+                    Err(e) => log::warn!("could not change the tray icon: {e}"),
+                }
             }
-            let icon = builder.build().map_err(|e| format!("creating the tray icon: {e}"))?;
-            Ok(Self { icon, lang, headline, detail, id_line, open, disconnect, sharing, copy_id, quit, chosen, shown: None })
         }
 
         /// Makes the icon and the menu say `model`.
         pub fn show(&mut self, model: &TrayModel) {
             if self.shown.as_ref() == Some(model) {
                 return;
-            }
-            if self.shown.as_ref().map(|shown| shown.mood) != Some(model.mood) {
-                if let Err(e) = self.icon.set_icon(image(model.mood)) {
-                    log::warn!("could not change the tray icon: {e}");
-                }
             }
             let _ = self.icon.set_tooltip(Some(format!("lampodesk — {}", model.headline)));
             self.headline.set_text(&model.headline);
@@ -357,6 +357,8 @@ impl Tray {
     pub fn new(_lang: Lang, _wake: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         Err("no tray icon on this platform".into())
     }
+
+    pub fn show_remote(&mut self, _remote: crate::connection::Remote) {}
 
     pub fn show(&mut self, _model: &TrayModel) {}
 
@@ -446,25 +448,23 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_is_the_apps_on_a_tile_of_the_moods_colour() {
-        let size = 32;
-        let pixel = |pixels: &[u8], x: u32, y: u32| {
-            let at = ((y * size + x) * 4) as usize;
-            [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
-        };
-        let waiting = icon_rgba(Mood::Waiting, size);
-        assert_eq!(waiting.len(), (size * size * 4) as usize);
-        assert_eq!(pixel(&waiting, 0, 0)[3], 0, "the corners are cut off");
-        assert_eq!(pixel(&waiting, 16, 3), [0x0B, 0x6B, 0x4F, 255], "the tile is the mood's colour");
-        assert_eq!(pixel(&waiting, 16, 6), [255, 255, 255, 255], "the top edge of the screen is white");
-        assert_eq!(pixel(&waiting, 20, 14), [0x0B, 0x6B, 0x4F, 255], "the screen is hollow");
-
-        // Moods that mean different things do not look the same.
-        let distinct = [Mood::NoAgent, Mood::Off, Mood::Waiting, Mood::InSession, Mood::Error, Mood::Asking];
-        for (i, a) in distinct.iter().enumerate() {
-            for b in &distinct[i + 1..] {
-                assert_ne!(icon_rgba(*a, size), icon_rgba(*b, size), "{a:?} and {b:?}");
-            }
+    fn the_tray_lights_the_white_monitor_only_for_a_live_picture() {
+        use crate::connection::Remote;
+        use lampodesk_icon::{rgba, Look};
+        let pixels = rgba(&tray_look(Remote::Idle), 32);
+        let pixel = |x: usize, y: usize| &pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+        assert_eq!(pixel(16, 3)[3], 0);
+        assert_eq!(pixel(20, 14)[3], 0);
+        assert_eq!(pixel(16, 6), [255; 4]);
+        assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == [255; 3]));
+        for remote in [Remote::Connecting, Remote::Consent, Remote::Interrupted, Remote::Failed, Remote::AuthFailed] {
+            assert_eq!(tray_look(remote), Look::TRAY);
+        }
+        for remote in [Remote::Active, Remote::ViewOnly] {
+            let lit = rgba(&tray_look(remote), 32);
+            assert_eq!(lit[(14 * 32 + 20) * 4..(14 * 32 + 20) * 4 + 4], [255; 4]);
+            assert_eq!(lit[(14 * 32 + 11) * 4 + 3], 0, "the L is cut out");
+            assert_eq!(lit[(3 * 32 + 16) * 4 + 3], 0, "the background stays clear");
         }
     }
 }
