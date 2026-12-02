@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="1차 B. 책상 램프">
+<title>1차 B. 책상 램프</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3340B8"/><path d="M14 49h21" stroke="#fff" stroke-width="5" stroke-linecap="round"/><path d="M22 49 L22 34 L36 22" stroke="#fff" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M33 13 l14 -2 l3 14 z" fill="#fff" transform="rotate(8 40 18)"/><path d="M45 28 L54 46 L36 46 Z" fill="#FFD66B" opacity="0.9"/>
+</svg>

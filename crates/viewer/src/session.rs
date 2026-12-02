@@ -29,6 +29,8 @@ use webrtc::peer_connection::{
 };
 use winit::event_loop::EventLoopProxy;
 
+use lampodesk_icon::Link;
+
 use crate::app::{Outgoing, UiEvent};
 use crate::overlay::TransferUpdate;
 use crate::pipeline::{AccessUnit, Shared};
@@ -241,12 +243,12 @@ pub async fn run(
     units: StdSender<AccessUnit>,
     mut input: mpsc::UnboundedReceiver<Outgoing>,
 ) -> Result<String> {
-    let status = |text: String| {
-        let _ = ui.send_event(UiEvent::Status(text));
+    let status = |text: String, link: Link| {
+        let _ = ui.send_event(UiEvent::Status(text, link));
     };
     let pretty_id = lampodesk_core::config::format_device_id(&params.device_id);
 
-    status(format!("{pretty_id}: contacting server…"));
+    status(format!("{pretty_id}: contacting server…"), Link::Connecting);
     let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url).await?;
     let _ = signal.send(SignalMsg::Connect { device_id: params.device_id.clone() });
     let session = match tokio::time::timeout(SETUP_TIMEOUT, from_host.recv()).await {
@@ -256,7 +258,7 @@ pub async fn run(
         Ok(Some(SignalMsg::Error { reason })) => bail!("{}", shown(&reason)),
         Ok(Some(other)) => bail!("unexpected reply from the signaling server: {other:?}"),
     };
-    status(format!("{pretty_id}: connecting…"));
+    status(format!("{pretty_id}: connecting…"), Link::Connecting);
 
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
     let room = peer::message_room();
@@ -373,10 +375,10 @@ pub async fn run(
                             // The picture on screen is stale from here on; say so instead of
                             // leaving a frozen desktop that looks live.
                             RTCPeerConnectionState::Disconnected if matches!(auth, AuthState::Authenticated) => {
-                                status(format!("{host_name}: connection interrupted, waiting…"));
+                                status(format!("{host_name}: connection interrupted, waiting…"), Link::Trouble);
                             }
                             RTCPeerConnectionState::Connected if matches!(auth, AuthState::Authenticated) => {
-                                status(host_name.clone());
+                                status(host_name.clone(), Link::Connected);
                             }
                             _ => {}
                         }
@@ -399,7 +401,7 @@ pub async fn run(
                     Event::Opened(label) => {
                         if label == channel::CONTROL && matches!(auth, AuthState::Idle) {
                             let control = channels.control.as_ref().ok_or_else(|| anyhow!("control channel missing"))?;
-                            status(format!("{pretty_id}: authenticating…"));
+                            status(format!("{pretty_id}: authenticating…"), Link::Connecting);
                             let (state, spake) = ViewerAuth::start(&params.password);
                             peer::send(control, Body::AuthHello(proto::AuthHello { protocol: proto::PROTOCOL_VERSION, spake })).await?;
                             auth = AuthState::AwaitChallenge(state);
@@ -461,7 +463,7 @@ pub async fn run(
                             Body::AuthPending(pending) if matches!(auth, AuthState::AwaitResult) => {
                                 let wait = Duration::from_secs(u64::from(pending.timeout_secs)).min(MAX_CONSENT_WAIT);
                                 log::info!("the host is asking its user; waiting up to {} s", wait.as_secs());
-                                status(format!("{pretty_id}: waiting for the host to accept…"));
+                                status(format!("{pretty_id}: waiting for the host to accept…"), Link::Connecting);
                                 deadline.as_mut().reset(tokio::time::Instant::now() + wait + CONSENT_GRACE);
                             }
                             Body::AuthOk(ok) if matches!(auth, AuthState::AwaitResult) => {
@@ -474,7 +476,7 @@ pub async fn run(
                                     host_name = format!("{named} ({pretty_id})");
                                 }
                                 log::info!("authenticated with {host_name} [{}]", shown(&ok.os));
-                                status(host_name.clone());
+                                status(host_name.clone(), Link::Connected);
                                 let to_session = clipboard_tx.clone();
                                 match ClipboardSync::start(move |text| {
                                     let _ = to_session.send(text);

@@ -21,6 +21,9 @@ serde_json.workspace = true
 tokio.workspace = true
 rpassword = "7"
 
+[build-dependencies]
+lampodesk-icon = { workspace = true, features = ["build"] }
+
 # The host exists for Windows and macOS. Elsewhere the agent answers controllers without it.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 lampodesk-host.workspace = true
