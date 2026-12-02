@@ -36,12 +36,14 @@ fn is_dash(c: char) -> bool {
 /// The ID a pasted text is, when it is one whole numeric ID, grouped as it is shown.
 pub fn pasted_numeric_id(pasted: &str) -> Option<String> {
     let digits = normalize_device_id(pasted);
-    (digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| group_digits(&digits))
+    (digits.len() == DEVICE_ID_DIGITS && digits.bytes().all(|b| b.is_ascii_digit())).then(|| group_digits(&digits))
 }
+
+pub const DEVICE_ID_DIGITS: usize = 9;
 
 /// Nine digits are shown grouped as `123-456-789`; anything else as it is.
 pub fn format_device_id(id: &str) -> String {
-    if id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()) {
+    if id.len() == DEVICE_ID_DIGITS && id.bytes().all(|b| b.is_ascii_digit()) {
         group_digits(id)
     } else {
         id.to_string()
@@ -59,20 +61,15 @@ fn group_digits(digits: &str) -> String {
     grouped
 }
 
-/// Format partial numeric IDs while typing. Other valid IDs can contain letters or be longer.
+/// Regroup the digits after editing the connection field.
 pub fn group_id_input(input: &str) -> String {
-    let digits = normalize_device_id(input);
-    if digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()) {
-        group_digits(&digits)
-    } else {
-        input.to_owned()
-    }
+    group_digits(&normalize_device_id(input))
 }
 
-/// Whether `input` could be a host ID at all. The signaling server has the last word.
+/// Whether the controller's connection field contains a complete device ID.
 pub fn plausible_device_id(input: &str) -> bool {
     let id = normalize_device_id(input);
-    (6..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    id.len() == DEVICE_ID_DIGITS && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// How a state reads on the home screen: a short label and a line of explanation.
@@ -594,6 +591,9 @@ mod tests {
         assert_eq!(format_device_id("123456789"), "123-456-789");
         assert_eq!(format_device_id("office-pc"), "office-pc");
         assert!(plausible_device_id("123-456-789"));
+        assert!(!plausible_device_id("123-456-78"));
+        assert!(!plausible_device_id("1234567890"));
+        assert!(!plausible_device_id("office-pc"));
         assert!(!plausible_device_id("12-34"));
         assert!(!plausible_device_id("123 456 78!"));
         assert!(!plausible_device_id(""));
