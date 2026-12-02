@@ -182,7 +182,7 @@ TCP 포트는 쓰지 않는다. 같은 PC의 다른 사용자나 웹 페이지�
 - 시각, 주소, 성공·실패, 지속 시간
 - 결과로 걸러 보기: 전체, 성공, 실패·거부
 - 짧은 시간에 실패가 몰릴 때의 경고와 원격 접속 끄기 버튼
-- 기록 위치와 보관 기간 안내: 이 PC에만 저장, 90일 뒤 삭제
+- 기록 위치와 보관 기간 안내: 이 PC에만 저장, 30일 뒤 자동 삭제
 
 **트레이 아이콘**
 
@@ -340,7 +340,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 요청 `answer_consent` | 구현. 기다리는 뷰어가 없으면 `invalid` 응답 | `crates/agent/src/agent.rs` |
 | 접속 수락 | 비밀번호 확인 뒤 호스트가 뷰어에 `AuthPending`(원격 프로토콜 6번, 버전 1 유지)을 보내고 30초 대기. 대기 요청은 `status`의 `consent_requests`에 표시. Windows 뷰어로 허용 후 화면 표시, 거부·무응답 시 `AuthFail` 사유 전달, 대기 중 창 닫기, 두 번째 요청 대기 중 기존 세션 유지를 확인 | `crates/host/src/session.rs` |
 | 수락 결과 기록 | 구현. 거부와 무응답을 접속 기록에 남김 | `crates/agent/src/history.rs` |
-| 접속 기록 보관 | 구현. 설정 파일 옆 `connections.jsonl`, 소유자만 읽기. 90일 보관, 최대 500건, 초과 시 실패 기록부터 삭제. 에이전트 종료로 끝을 모르는 세션은 지속 시간 미상으로 표시 | `crates/agent/src/history.rs` |
+| 접속 기록 보관 | 구현. 설정 파일 옆 `connections.jsonl`, 소유자만 읽기. 30일 보관(2026-12-02에 90일에서 변경), 최대 500건, 초과 시 실패 기록부터 삭제. 오래된 기록은 새 기록이 생길 때, 에이전트가 1시간마다, 컨트롤러가 기록을 열 때 정리. 에이전트 종료로 끝을 모르는 세션은 지속 시간 미상으로 표시 | `crates/agent/src/history.rs` |
 | 설정 항목 | 시그널링 주소, 허용 항목 셋, 수락 방식(`require_consent`, 기본값 꺼짐). ICE 서버는 이후 추가 | |
 | 명령줄 | `lampodesk-agent ctl status·on·off·settings·log·require-consent·allow·deny·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
 | 컨트롤러 창 | 홈, 설정, 접속 기록 화면 구현. macOS와 Windows에서 빌드와 실행 확인 | `crates/app` |

@@ -94,17 +94,31 @@ fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
     Some(colour)
 }
 
-/// The icon as `size` × `size` RGBA pixels.
+/// How much of the picture a macOS app icon takes up. Apple's icons are a rounded square of 824
+/// in a picture of 1024, with room around it that the Dock and the app switcher rely on: an icon
+/// that fills its picture is drawn larger than every other, and the switcher's highlight behind
+/// it is hidden. The tile here is 60 of the drawing's 64.
+pub const MACOS_SHARE: f32 = 824.0 / 1024.0 * 64.0 / 60.0;
+
+/// The icon as `size` × `size` RGBA pixels, filling them.
 pub fn rgba(look: &Look, size: u32) -> Vec<u8> {
+    rgba_in(look, size, 1.0)
+}
+
+/// The icon as `size` × `size` RGBA pixels, drawn `share` of their width across and centred:
+/// [`MACOS_SHARE`] for macOS's Dock and app switcher.
+pub fn rgba_in(look: &Look, size: u32, share: f32) -> Vec<u8> {
     let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-    let scale = 64.0 / size as f32;
+    let share = share.clamp(0.1, 1.0);
+    let margin = (1.0 - share) / 2.0;
+    let to_drawing = |pixel: f32| (pixel / size as f32 - margin) / share * 64.0;
     for py in 0..size {
         for px in 0..size {
             let (mut sum, mut covered) = ([0u32; 3], 0u32);
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
-                    let x = (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * scale;
-                    let y = (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * scale;
+                    let x = to_drawing(px as f32 + (sx as f32 + 0.5) / SAMPLES as f32);
+                    let y = to_drawing(py as f32 + (sy as f32 + 0.5) / SAMPLES as f32);
                     if let Some(colour) = sample(look, x, y) {
                         covered += 1;
                         for (total, c) in sum.iter_mut().zip(colour) {
@@ -121,13 +135,18 @@ pub fn rgba(look: &Look, size: u32) -> Vec<u8> {
     pixels
 }
 
-/// The icon as a PNG file.
+/// The icon as a PNG file, filling it.
 pub fn png(look: &Look, size: u32) -> Result<Vec<u8>, png::EncodingError> {
+    png_in(look, size, 1.0)
+}
+
+/// The icon as a PNG file, drawn `share` of its width across: see [`rgba_in`].
+pub fn png_in(look: &Look, size: u32, share: f32) -> Result<Vec<u8>, png::EncodingError> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, size, size);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&rgba(look, size))?;
+    encoder.write_header()?.write_image_data(&rgba_in(look, size, share))?;
     Ok(bytes)
 }
 
@@ -249,6 +268,21 @@ mod tests {
                 assert_ne!(rgba(a, 16), rgba(b, 16));
             }
         }
+    }
+
+    #[test]
+    fn a_macos_icon_leaves_the_room_around_it_that_apples_do() {
+        let size = 1024;
+        let mac = rgba_in(&Look::APP, size, MACOS_SHARE);
+        // The tile spans 824 of 1024 across the middle, as Apple's icons do: 100 clear each side.
+        let row = 512;
+        let opaque: Vec<u32> = (0..size).filter(|x| pixel(&mac, size, *x, row)[3] == 255).collect();
+        let (first, last) = (*opaque.first().unwrap(), *opaque.last().unwrap());
+        assert!((99..=101).contains(&first) && (922..=924).contains(&last), "the tile spans {first}..={last}");
+        assert_eq!(pixel(&mac, size, 60, 512)[3], 0, "the room around it is clear");
+        // Filling the picture, as for Windows, the tile nearly reaches the edges.
+        let full = rgba(&Look::APP, size);
+        assert_eq!(pixel(&full, size, 40, 512)[3], 255);
     }
 
     #[test]

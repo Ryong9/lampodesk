@@ -18,6 +18,12 @@ mod ui;
 
 use eframe::egui;
 
+/// The app's icon, with the room around it that macOS gives every app's and Windows gives none.
+fn app_icon(size: u32) -> Vec<u8> {
+    let share = if cfg!(target_os = "macos") { lampodesk_icon::MACOS_SHARE } else { 1.0 };
+    lampodesk_icon::rgba_in(&lampodesk_icon::Look::APP, size, share)
+}
+
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
@@ -38,11 +44,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("lampodesk")
             // The window's and the taskbar's on Windows, the Dock's on macOS.
-            .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: lampodesk_icon::rgba(&lampodesk_icon::Look::APP, 256),
-                width: 256,
-                height: 256,
-            }))
+            .with_icon(std::sync::Arc::new(egui::IconData { rgba: app_icon(256), width: 256, height: 256 }))
             .with_inner_size([980.0, 700.0])
             .with_min_inner_size([760.0, 540.0]),
         ..Default::default()
