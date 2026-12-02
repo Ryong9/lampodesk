@@ -608,6 +608,12 @@ fn password_input(ui: &mut Ui, password: &mut String, name: &str) -> egui::Respo
     response
 }
 
+/// Whether a one-line field was just left with Enter. Such a field gives up its focus on Enter,
+/// which is how the key is told apart from leaving it with Tab or a click.
+fn submitted(ui: &Ui, field: &egui::Response) -> bool {
+    field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
     let mut buffer = PeerIdBuffer(id);
     let mut edit = TextEdit::singleline(&mut buffer)
@@ -816,11 +822,13 @@ impl Controller {
     fn connect(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.label(RichText::new(self.t("다른 PC로 접속", "Connect to another machine")).strong().size(17.0));
-            ui.columns(2, |cols| {
+            let entered = ui.columns(2, |cols| {
                 cols[0].label(self.t("상대 PC의 ID", "The other machine's ID"));
                 peer_id_input(&mut cols[0], &mut self.peer_id);
                 cols[1].label(self.t("접속 비밀번호", "Access password"));
-                password_input(&mut cols[1], &mut self.peer_password, "peer_password");
+                let password = password_input(&mut cols[1], &mut self.peer_password, "peer_password");
+                // Enter in the password field connects, as the button would.
+                submitted(&cols[1], &password)
             });
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
             let view_only_label = self.t("보기 전용 (마우스와 키보드를 보내지 않음)", "View only (no mouse or keyboard)");
@@ -829,7 +837,8 @@ impl Controller {
             let busy = self.viewer.is_some();
             let ready = !busy && model::plausible_device_id(&self.peer_id) && !self.peer_password.is_empty();
             let caption = if busy { self.t("접속 중…", "In progress…") } else { self.t("접속", "Connect") };
-            if ui.add_enabled(ready, primary(caption)).clicked() {
+            let clicked = ui.add_enabled(ready, primary(caption)).clicked();
+            if clicked || (entered && ready) {
                 let id = model::normalize_device_id(&self.peer_id);
                 self.connection = Connection::begin(model::format_device_id(&id));
                 match launch::start_viewer(&id, &self.peer_password, self.view_only) {
@@ -1306,6 +1315,43 @@ mod tests {
         ]);
         assert!(output.ime.is_none());
         assert_eq!(value, "aR1!한글");
+    }
+
+    #[test]
+    fn enter_in_a_field_submits_and_tab_does_not() {
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        // A plain field, and the password field that types English letters.
+        for (leave_with, expected, english) in [
+            (egui::Key::Enter, true, false),
+            (egui::Key::Tab, false, false),
+            (egui::Key::Enter, true, true),
+            (egui::Key::Tab, false, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut seen = false;
+                let input = egui::RawInput { events, ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    let field = if english {
+                        password_input(ui, &mut text, "test")
+                    } else {
+                        ui.add(TextEdit::singleline(&mut text).password(true))
+                    };
+                    if text.is_empty() {
+                        field.request_focus();
+                    }
+                    seen = submitted(ui, &field);
+                })
+                .textures_delta
+                .clear();
+                seen
+            };
+            frame(vec![]);
+            assert!(!frame(vec![egui::Event::Text("secret".into())]), "typing is not submitting");
+            assert_eq!(frame(vec![key(leave_with)]), expected, "{leave_with:?}");
+            assert_eq!(text, "secret", "{leave_with:?} adds nothing to a one-line field");
+        }
     }
 
     #[test]

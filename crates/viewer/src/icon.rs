@@ -15,7 +15,8 @@ pub fn window_icon(link: Link) -> Option<winit::window::Icon> {
 pub fn show_in_dock(link: Link) {
     use objc2::AllocAnyThread;
     let Some(main_thread) = objc2::MainThreadMarker::new() else { return };
-    let bytes = match lampodesk_icon::png(&Look::viewer(link), 512) {
+    // With the room around it that every macOS app's icon has.
+    let bytes = match lampodesk_icon::png_in(&Look::viewer(link), 512, lampodesk_icon::MACOS_SHARE) {
         Ok(bytes) => bytes,
         Err(e) => {
             log::warn!("drawing the icon: {e}");
