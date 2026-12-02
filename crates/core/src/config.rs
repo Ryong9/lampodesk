@@ -321,11 +321,11 @@ pub fn random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Twelve characters from an alphabet without look-alikes (no 0/O, 1/l/I): about 69 bits.
+/// Eight characters from an alphabet without look-alikes (no 0/O, 1/l/I).
 pub fn random_password() -> String {
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
     let mut rng = rand::rng();
-    (0..12).map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char).collect()
+    (0..8).map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char).collect()
 }
 
 /// Accepts `123456789`, `123-456-789` or `123 456 789`.
@@ -416,7 +416,7 @@ mod tests {
         assert!(c.ensure_host_identity());
         let (id, pw) = (c.host.device_id.clone(), c.host.password.clone());
         assert_eq!(id.len(), 9);
-        assert_eq!(pw.len(), 12);
+        assert_eq!(pw.len(), 8);
         assert!(!c.ensure_host_identity());
         assert_eq!(c.host.device_id, id);
     }

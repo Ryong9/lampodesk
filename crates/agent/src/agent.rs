@@ -732,7 +732,7 @@ mod tests {
 
         let reply = agent.handle(Request::SetPassword { password: None }).await.unwrap();
         let generated = reply["generated"].as_str().expect("a generated password is shown once").to_string();
-        assert!(generated.chars().count() >= MIN_PASSWORD_LEN);
+        assert_eq!(generated.chars().count(), 8);
         assert_eq!(Config::load(&path).unwrap().host.password, generated);
 
         // Nothing else a controller can ask for contains it.
