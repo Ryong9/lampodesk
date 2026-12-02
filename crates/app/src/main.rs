@@ -8,6 +8,7 @@
 // A release build on Windows is a windowed program: no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod connection;
 mod launch;
 mod link;
 mod model;

@@ -138,7 +138,7 @@ impl Agent {
                 }
                 Err(e) => {
                     inner.state = AgentState::Error;
-                    inner.detail = Some(format!("{e:#}"));
+                    inner.detail = Some(format!("{}{e:#}", lampodesk_control::HOST_START_ERROR));
                 }
             }
             self.emit_state(&inner);
@@ -190,6 +190,7 @@ impl Agent {
             // A session is peer to peer and outlives the signaling connection.
             BackendEvent::Reconnecting => {
                 inner.registered = false;
+                inner.detail = Some("signaling connection unavailable; retrying".into());
                 if inner.sessions.is_empty() {
                     inner.state = AgentState::Connecting;
                 }
@@ -545,6 +546,7 @@ mod tests {
         fake.send(BackendEvent::Reconnecting);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(agent.status().state, AgentState::InSession);
+        assert!(agent.status().detail.is_some());
         // When that session ends the machine is not waiting for viewers, though: none can
         // reach it until the server knows it again.
         fake.send(BackendEvent::SessionEnded { session: "s1".into(), reason: "viewer disconnected".into() });

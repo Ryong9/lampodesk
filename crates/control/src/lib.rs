@@ -23,8 +23,12 @@ mod client;
 mod local;
 mod server;
 mod wire;
+pub mod viewer_progress;
 
 pub use client::Client;
 pub use local::{connect, default_endpoint, serve};
 pub use server::{serve_connection, Handler};
 pub use wire::*;
+
+/// Prefix of the agent's diagnostic when its backend failed before it could use signaling.
+pub const HOST_START_ERROR: &str = "could not start the local host: ";

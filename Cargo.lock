@@ -2680,6 +2680,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "keycode",
+ "lampodesk-control",
  "lampodesk-core",
  "lampodesk-guard",
  "lampodesk-icon",

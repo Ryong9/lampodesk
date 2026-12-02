@@ -15,6 +15,7 @@ software-decoder = ["dep:openh264"]
 
 [dependencies]
 lampodesk-guard.workspace = true
+lampodesk-control.workspace = true
 rpassword = "7"
 lampodesk-proto.workspace = true
 lampodesk-core.workspace = true

@@ -327,6 +327,9 @@ impl App {
                 // Let go of everything before the switch, or it would stay held on the host.
                 self.release_all();
                 self.options.view_only = !self.options.view_only;
+                if self.presented > 0 {
+                    lampodesk_control::viewer_progress::ViewerProgress::Picture { view_only: self.options.view_only }.report();
+                }
             }
             Action::PickFiles => {
                 for path in rfd::FileDialog::new().pick_files().unwrap_or_default() {
@@ -368,6 +371,9 @@ impl App {
         // Several wake-ups can be queued for one picture; the extra ones find nothing to show.
         let Some(decoded) = renderer.render_latest(|| shared.take_frame(), overlay) else { return };
         self.presented += 1;
+        if self.presented == 1 {
+            lampodesk_control::viewer_progress::ViewerProgress::Picture { view_only: self.options.view_only }.report();
+        }
 
         if first {
             self.fit_window_to(decoded.frame.width, decoded.frame.height);
