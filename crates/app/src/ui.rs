@@ -325,7 +325,7 @@ impl Controller {
         } else {
             // Drawn again when the moment is over, to put the label back.
             ui.ctx().request_repaint_after(left);
-            Button::new(RichText::new(self.t("✔ 복사됨", "✔ Copied")).color(GOOD).strong())
+            Button::new(RichText::new(self.t("복사됨", "Copied")).color(GOOD).strong())
                 .fill(GOOD_TINT)
                 .stroke(Stroke::new(1.0, GOOD))
                 .corner_radius(CornerRadius::same(8))
