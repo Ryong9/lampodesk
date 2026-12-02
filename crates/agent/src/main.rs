@@ -71,6 +71,8 @@ enum Ctl {
     SetPassword,
     /// Replace the access password with a generated one, shown once.
     NewPassword,
+    /// End the agent. Viewers are disconnected and nobody can connect until it starts again.
+    Stop,
 }
 
 fn main() -> Result<()> {
@@ -112,9 +114,14 @@ async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
     if !status.host_supported {
         log::warn!("this build cannot share this machine's screen; the agent only answers controllers");
     }
+    let ended = agent.clone();
     let handler: Arc<dyn Handler> = agent;
     tokio::select! {
         result = lampodesk_control::serve(&endpoint, handler) => result,
+        _ = ended.ended() => {
+            log::info!("stopping at a controller's request");
+            Ok(())
+        }
         // Returning drops the agent and the host inside it, which lets go of what a viewer was
         // holding down on this machine.
         _ = lampodesk_core::shutdown::requested() => {
@@ -251,6 +258,10 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
         Ctl::Off => {
             client.set_sharing(false).await?;
             print_status(&client.status().await?);
+        }
+        Ctl::Stop => {
+            client.shutdown().await?;
+            println!("The agent is ending.");
         }
         Ctl::Settings => {
             let settings = client.settings().await?;

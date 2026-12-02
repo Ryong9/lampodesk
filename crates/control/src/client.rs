@@ -159,6 +159,11 @@ impl Client {
         self.call(Request::RecentLog).await
     }
 
+    /// Ends the agent. It answers before it goes; the connection closes afterwards.
+    pub async fn shutdown(&self) -> Result<(), ControlError> {
+        self.request(Request::Shutdown).await.map(|_| ())
+    }
+
     /// Starts the event stream. Only the first call gets the receiver.
     pub async fn subscribe(&self) -> Result<Option<mpsc::UnboundedReceiver<Event>>, ControlError> {
         self.request(Request::Subscribe).await?;

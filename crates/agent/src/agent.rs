@@ -26,6 +26,8 @@ pub struct Agent {
     backend: Box<dyn HostBackend>,
     events: broadcast::Sender<Event>,
     inner: Mutex<Inner>,
+    /// Told when a controller has asked the agent to end.
+    shutdown: tokio::sync::Notify,
 }
 
 struct Inner {
@@ -42,6 +44,9 @@ struct Inner {
     generation: u64,
     history: History,
 }
+
+/// How long the agent waits after answering a request to end, for the answer to get out.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 /// How often the connection log is looked through for entries past their time.
 const LOG_EXPIRY_CHECK: Duration = Duration::from_secs(60 * 60);
@@ -84,6 +89,7 @@ impl Agent {
             config_path: config_path.to_path_buf(),
             backend,
             events: broadcast::channel(64).0,
+            shutdown: tokio::sync::Notify::new(),
             inner: Mutex::new(Inner {
                 config,
                 state: AgentState::Off,
@@ -100,6 +106,11 @@ impl Agent {
         }
         Self::expire_log_hourly(Arc::downgrade(&agent));
         Ok(agent)
+    }
+
+    /// Resolves once a controller has asked the agent to end.
+    pub async fn ended(&self) {
+        self.shutdown.notified().await;
     }
 
     /// Drops connection log entries past their time while the agent runs, which may be for
@@ -429,6 +440,23 @@ impl Handler for Agent {
                 inner.history.expire(unix_now());
                 reply(inner.history.recent())
             }
+            Request::Shutdown => {
+                log::info!("a controller asked the agent to end");
+                // Sessions end here, while their ending can still be written down. The setting
+                // that says whether to share is left alone: the next start goes on with it.
+                if self.inner.lock().unwrap().state != AgentState::Off {
+                    self.halt();
+                }
+                // The answer goes out first; the process ends a moment after.
+                let me = self.me.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(SHUTDOWN_GRACE).await;
+                    if let Some(agent) = me.upgrade() {
+                        agent.shutdown.notify_one();
+                    }
+                });
+                Ok(json!({}))
+            }
             Request::AnswerConsent { session, allow } => {
                 // The host says how it ended, which is what takes the request off the list.
                 if self.backend.answer_consent(&session, allow) {
@@ -733,6 +761,36 @@ mod tests {
         let second = ConnectionCode { signal_url: "wss://company.example".into(), key: new_secret(), relay: None }.encode();
         agent.handle(Request::Enroll { code: second }).await.unwrap();
         assert_eq!(Config::load(&path).unwrap().device_secret, saved.device_secret);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_controller_can_end_the_agent_and_sharing_resumes_with_the_next() {
+        let path = seeded("shutdown", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        fake.send(BackendEvent::Registered);
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while agent.status().sessions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session is seen");
+
+        // Answered, and only then ended.
+        assert_eq!(agent.handle(Request::Shutdown).await.unwrap(), json!({}));
+        assert_eq!(fake.0.lock().unwrap().stops, 1, "the host is stopped");
+        let log = History::load(history_path(&path), unix_now()).recent();
+        assert!(!log.entries[0].ongoing, "the session's end is written down");
+        tokio::time::timeout(Duration::from_secs(5), agent.ended()).await.expect("the agent is told to end");
+
+        // Sharing was not switched off: an agent started again shares again.
+        assert!(Config::load(&path).unwrap().host.sharing);
+        let fake = Fake::default();
+        let _again = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 1);
         cleanup(&path);
     }
 
