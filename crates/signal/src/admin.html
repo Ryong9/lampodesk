@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lampodesk keys</title>
+<style>
+:root { --ink:#1c1c1a; --muted:#6b6a65; --line:#dcdad2; --page:#f7f6f2; --card:#fff; --accent:#2f6fde; --bad:#b3261e; --good:#1e7a46; --tint:#eef3fd; }
+@media (prefers-color-scheme: dark) { :root { --ink:#ecebe6; --muted:#a3a29b; --line:#3a3a36; --page:#1b1b19; --card:#252523; --accent:#7aa7ff; --bad:#ff8a80; --good:#7ddba0; --tint:#22304a; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--page); color:var(--ink); font:15px/1.5 system-ui, -apple-system, "Segoe UI", "Malgun Gothic", sans-serif; }
+main { max-width:860px; margin:0 auto; padding:24px 16px 48px; }
+h1 { font-size:20px; margin:0 0 2px; font-weight:600; }
+h2 { font-size:16px; margin:0 0 10px; font-weight:600; }
+.muted { color:var(--muted); font-size:13px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-top:16px; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+input[type=text] { flex:1 1 220px; min-width:0; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--page); color:var(--ink); font:inherit; }
+button { padding:7px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); font:inherit; cursor:pointer; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.danger { color:var(--bad); }
+button:disabled { opacity:.5; cursor:default; }
+.keys { width:100%; border-collapse:collapse; }
+.keys th, .keys td { text-align:left; padding:8px 6px; border-top:1px solid var(--line); vertical-align:top; }
+.keys th { border-top:0; font-weight:500; color:var(--muted); font-size:13px; }
+.scroll { overflow-x:auto; }
+.id { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; color:var(--muted); }
+.revoked td { color:var(--muted); text-decoration:line-through; }
+.revoked td.actions { text-decoration:none; }
+.code { background:var(--tint); border-radius:8px; padding:12px; margin-top:12px; }
+.code code { display:block; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:13px; word-break:break-all; margin:8px 0; user-select:all; }
+.note { margin-top:12px; padding:8px 12px; border-radius:8px; font-size:14px; }
+.note.bad { color:var(--bad); border:1px solid var(--bad); }
+.note.good { color:var(--good); border:1px solid var(--good); }
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title"></h1>
+<div class="muted" id="server"></div>
+<div class="note bad" id="locked" hidden></div>
+
+<section class="card" id="issue" hidden>
+<h2 id="issue-title"></h2>
+<div class="row">
+<input type="text" id="name" maxlength="64" autocomplete="off">
+<label class="muted"><input type="checkbox" id="shared"> <span id="shared-label"></span></label>
+<button class="primary" id="add"></button>
+</div>
+<div class="muted" id="issue-hint" style="margin-top:8px"></div>
+<div class="code" id="code" hidden>
+<div id="code-title"></div>
+<code id="code-text"></code>
+<div class="row"><button id="copy"></button><button id="hide"></button><span class="muted" id="code-hint"></span></div>
+</div>
+<div class="note" id="note" hidden></div>
+</section>
+
+<section class="card" id="list" hidden>
+<div class="row" style="justify-content:space-between"><h2 id="list-title" style="margin:0"></h2><span class="row"><button id="refresh"></button><button id="prune"></button></span></div>
+<div class="scroll"><table class="keys"><thead><tr><th id="h-name"></th><th id="h-kind"></th><th id="h-used"></th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="muted" id="empty" hidden></div>
+</section>
+</main>
+<script>
+"use strict";
+const ko = (navigator.language || "").toLowerCase().startsWith("ko");
+const T = ko ? {
+  title: "lampodesk 서버 키 관리", server: "시그널링 서버 주소", relay: "중계 서버", noRelay: "없음", issue: "새 키 발급", name: "기기 이름 (예: 홍길동 노트북)",
+  shared: "여러 기기용 공용 키", add: "발급", hint: "기기 전용 키는 처음 등록한 기기에서만 쓸 수 있습니다. 다른 PC에는 새 키를 발급하세요.",
+  codeFor: n => `"${n}"의 연결 코드`, once: "이 코드는 지금 한 번만 보여 줍니다. 앱의 설정에서 연결 코드에 붙여 넣으세요.",
+  again: "공용 키의 코드는 다시 볼 수 있습니다.", copy: "복사", copied: "복사했습니다", hide: "닫기",
+  list: "발급된 키 목록", refresh: "새로 고침", prune: "폐기 기록 삭제", hName: "이름", hKind: "종류", hUsed: "마지막 사용",
+  kShared: "공용", kTaken: "기기 전용 · 등록됨", kFree: "기기 전용 · 미등록", revoked: "폐기됨", never: "사용 이력 없음",
+  revoke: "폐기", unbind: "기기 등록 해제", show: "코드 보기", empty: "키가 없습니다. 키를 발급하기 전에는 아무도 이 서버를 쓸 수 없습니다.",
+  askRevoke: n => `"${n}" 키를 폐기할까요? 이 키로 접속한 기기는 바로 끊기고 다시 쓸 수 없습니다.`,
+  askUnbind: n => `"${n}" 키의 기기 등록을 해제할까요? 다음에 이 코드를 등록하는 기기가 이 키를 사용합니다. 코드가 다른 사람에게 노출됐을 수 있다면 키를 폐기하세요.`,
+  askPrune: "폐기한 키의 기록을 목록에서 지울까요?",
+  locked: "이 화면은 서버에서 `lampodesk-signal admin-url`이 알려 주는 주소로 열어야 합니다.",
+  ago: (n, u) => `${n}${{m:"분", h:"시간", d:"일"}[u]} 전`, now: "방금", from: a => ` · ${a}`, failed: "요청하지 못했습니다."
+} : {
+  title: "lampodesk server keys", server: "Apps reach this server at", relay: "relay", noRelay: "none", issue: "Issue a key", name: "Device name (e.g. Kim's laptop)",
+  shared: "A shared key for many devices", add: "Issue", hint: "A device key works on the first device that enters it. Issue another key for another PC.",
+  codeFor: n => `Connection code for "${n}"`, once: "This code is shown this once. Paste it into the app's settings as the connection code.",
+  again: "A shared key's code can be shown again.", copy: "Copy", copied: "Copied", hide: "Close",
+  list: "Issued keys", refresh: "Refresh", prune: "Remove revoked records", hName: "Name", hKind: "Kind", hUsed: "Last used",
+  kShared: "shared", kTaken: "device · taken", kFree: "device · not used yet", revoked: "revoked", never: "never used",
+  revoke: "Revoke", unbind: "Untie", show: "Show code", empty: "No keys. Nobody can use this server until one is issued.",
+  askRevoke: n => `Revoke the key "${n}"? Devices connected with it are dropped at once and it cannot be used again.`,
+  askUnbind: n => `Untie the key "${n}" from its device? The next device to enter its code becomes its owner. If the code may have been seen by someone else, revoke it instead.`,
+  askPrune: "Remove the records of revoked keys from the list?",
+  locked: "Open this page from the address `lampodesk-signal admin-url` prints on the server.",
+  ago: (n, u) => `${n}${u} ago`, now: "just now", from: a => ` · ${a}`, failed: "The request did not go through."
+};
+const $ = id => document.getElementById(id);
+const text = (id, value) => { $(id).textContent = value; };
+document.documentElement.lang = ko ? "ko" : "en";
+document.title = T.title;
+text("title", T.title); text("issue-title", T.issue); text("shared-label", T.shared); text("add", T.add); text("issue-hint", T.hint);
+text("copy", T.copy); text("hide", T.hide); text("list-title", T.list); text("refresh", T.refresh); text("prune", T.prune);
+text("h-name", T.hName); text("h-kind", T.hKind); text("h-used", T.hUsed); text("empty", T.empty);
+$("name").placeholder = T.name;
+
+// The token arrives in the part of the address that is never sent to a server or kept in its
+// log. It is taken out of the address bar at once and kept for this tab only.
+let token = "";
+function takeToken() {
+  try {
+    if (location.hash.length > 1) {
+      sessionStorage.setItem("lampodesk-admin", location.hash.slice(1));
+      history.replaceState(null, "", location.pathname);
+    }
+    token = sessionStorage.getItem("lampodesk-admin") || "";
+  } catch (e) { token = location.hash.slice(1); }
+}
+takeToken();
+// A new address pasted into this tab, after the server was started again, is taken as well.
+window.addEventListener("hashchange", () => {
+  if (location.hash.length <= 1) return;
+  takeToken(); $("locked").hidden = true;
+  load().catch(e => { lock(); text("locked", e.message); });
+});
+
+function note(message, good) {
+  const box = $("note");
+  box.hidden = !message; box.textContent = message || ""; box.className = "note " + (good ? "good" : "bad");
+}
+function ago(then, now) {
+  const s = Math.max(0, now - then);
+  if (s < 60) return T.now;
+  if (s < 3600) return T.ago(Math.floor(s / 60), "m");
+  if (s < 86400) return T.ago(Math.floor(s / 3600), "h");
+  return T.ago(Math.floor(s / 86400), "d");
+}
+async function call(method, path, body) {
+  let response;
+  try {
+    response = await fetch("/api/" + path, {
+      method, cache: "no-store", headers: { "x-lampodesk-admin": token, "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined
+    });
+  } catch (e) { throw new Error(T.failed); }
+  let data = {};
+  try { data = await response.json(); } catch (e) {}
+  if (response.status === 401) { lock(); throw new Error(T.locked); }
+  if (!response.ok) throw new Error(data.error || T.failed);
+  return data;
+}
+function lock() {
+  $("issue").hidden = true; $("list").hidden = true;
+  $("locked").hidden = false; text("locked", T.locked);
+}
+function showCode(name, code, once) {
+  text("code-title", T.codeFor(name)); text("code-text", code); text("code-hint", once ? T.once : T.again);
+  text("copy", T.copy); $("code").hidden = false;
+}
+function button(label, kind, action) {
+  const b = document.createElement("button");
+  b.textContent = label; if (kind) b.className = kind;
+  b.addEventListener("click", async () => { b.disabled = true; try { await action(); } catch (e) { note(e.message); } b.disabled = false; });
+  return b;
+}
+function draw(listing) {
+  text("server", `${T.server}: ${listing.public_url} · ${T.relay}: ${listing.relay || T.noRelay}`);
+  const rows = $("rows"); rows.replaceChildren();
+  for (const key of listing.keys) {
+    const tr = document.createElement("tr"); if (key.revoked) tr.className = "revoked";
+    const cell = value => { const td = document.createElement("td"); td.textContent = value; tr.appendChild(td); return td; };
+    const name = cell(key.name);
+    const id = document.createElement("div"); id.className = "id"; id.textContent = key.id; name.appendChild(id);
+    cell(key.revoked ? T.revoked : key.shared ? T.kShared : key.taken ? T.kTaken : T.kFree);
+    cell(key.last_used ? ago(key.last_used, listing.now) + (key.last_addr ? T.from(key.last_addr) : "") : T.never);
+    const actions = cell(""); actions.className = "actions row";
+    if (!key.revoked) {
+      if (key.shared) actions.appendChild(button(T.show, "", async () => { const r = await call("GET", `keys/${key.id}/code`); showCode(key.name, r.code, false); }));
+      if (!key.shared && key.taken) actions.appendChild(button(T.unbind, "", async () => { if (confirm(T.askUnbind(key.name))) { await call("POST", `keys/${key.id}/unbind`); await load(); } }));
+      actions.appendChild(button(T.revoke, "danger", async () => { if (confirm(T.askRevoke(key.name))) { await call("POST", `keys/${key.id}/revoke`); await load(); } }));
+    }
+    rows.appendChild(tr);
+  }
+  $("empty").hidden = listing.keys.length > 0;
+  $("prune").hidden = !listing.keys.some(k => k.revoked);
+  $("issue").hidden = false; $("list").hidden = false;
+}
+async function load() { draw(await call("GET", "keys")); }
+
+$("add").addEventListener("click", async () => {
+  const name = $("name").value.trim();
+  if (!name) { $("name").focus(); return; }
+  $("add").disabled = true; note("");
+  try {
+    const issued = await call("POST", "keys", { name, shared: $("shared").checked });
+    showCode(issued.name, issued.code, !$("shared").checked);
+    $("name").value = ""; await load();
+  } catch (e) { note(e.message); }
+  $("add").disabled = false;
+});
+$("name").addEventListener("keydown", e => { if (e.key === "Enter") $("add").click(); });
+$("copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("code-text").textContent); text("copy", T.copied); } catch (e) {}
+});
+$("hide").addEventListener("click", () => { $("code").hidden = true; text("code-text", ""); });
+$("refresh").addEventListener("click", () => load().catch(e => note(e.message)));
+$("prune").addEventListener("click", async () => {
+  if (!confirm(T.askPrune)) return;
+  try { draw(await call("POST", "prune")); } catch (e) { note(e.message); }
+});
+
+if (token) load().catch(e => { if ($("locked").hidden) { lock(); text("locked", e.message); } }); else lock();
+</script>
+</body>
+</html>

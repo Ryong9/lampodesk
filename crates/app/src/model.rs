@@ -354,6 +354,14 @@ pub fn recent_failures(entries: &[LogEntry], now_unix: u64) -> Option<(usize, us
     (count >= FAILURES_WORTH_A_WARNING).then_some((count, addresses.len()))
 }
 
+/// Whether what was typed can be a connection code, so that the button is not offered for a
+/// stray word. Whether it is one is for the agent to say.
+pub fn looks_like_connection_code(text: &str) -> bool {
+    // Spaces and line ends are not part of a code; a mail program may have put some in.
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    text.len() > 40 && text.starts_with("LD1.")
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
@@ -519,6 +527,16 @@ mod tests {
         assert!(session_notice(&session, Lang::En).1.starts_with("Another machine"));
     }
 
+    #[test]
+    fn the_button_for_a_connection_code_waits_for_something_like_one() {
+        assert!(!looks_like_connection_code(""));
+        assert!(!looks_like_connection_code("LD1."));
+        assert!(!looks_like_connection_code("wss://signal.example.com"));
+        assert!(looks_like_connection_code(&format!("LD1.{}\n {}", "a".repeat(30), "b".repeat(30))), "wrapped by a mail program");
+        assert!(!looks_like_connection_code(&format!("LD2.{}", "a".repeat(60))));
+        assert!(looks_like_connection_code(&format!("  LD1.{}\n", "a".repeat(60))));
+    }
+
     fn saved() -> Settings {
         Settings {
             signal_url: "wss://signal.example.com".into(),
@@ -526,6 +544,7 @@ mod tests {
             allow_clipboard: true,
             allow_file_transfer: false,
             require_consent: false,
+            enrolled: false,
         }
     }
 

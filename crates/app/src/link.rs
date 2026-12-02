@@ -21,6 +21,8 @@ pub enum Command {
     SetPassword(Option<String>),
     /// Let a waiting viewer in, or turn it away.
     AnswerConsent { session: String, allow: bool },
+    /// Enter a connection code handed over by a signaling server's administrator.
+    Enroll(String),
 }
 
 /// What happened to the last thing the user asked for.
@@ -37,6 +39,8 @@ pub enum Done {
     SettingsSaved,
     ConsentAnswered,
     PasswordChanged,
+    /// A connection code was taken; the agent now uses the server it names.
+    Enrolled,
     /// The agent generated this password; it can be shown once.
     PasswordGenerated(String),
 }
@@ -189,6 +193,13 @@ async fn carry_out(client: &Client, command: Command) -> Result<Done, ControlErr
             .request(lampodesk_control::Request::AnswerConsent { session, allow })
             .await
             .map(|_| Done::ConsentAnswered),
+        Command::Enroll(code) => client.enroll(code).await.map(|_| Done::Enrolled).map_err(|mut e| {
+            // An agent from before connection codes says only that it does not know the request.
+            if e.code == ControlError::UNKNOWN_REQUEST {
+                e.message = "the agent that is running is older than this window and knows no connection codes; restart it".into();
+            }
+            e
+        }),
         Command::SetPassword(password) => client.set_password(password).await.map(|reply| match reply.generated {
             Some(generated) => Done::PasswordGenerated(generated),
             None => Done::PasswordChanged,

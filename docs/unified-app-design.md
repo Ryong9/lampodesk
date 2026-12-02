@@ -325,7 +325,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 
 ## 구현 현황
 
-2026-11-26 기준이다.
+기본 구현은 2026-11-26 기준이며, 이후 검증한 항목은 해당 행에 날짜를 기재한다.
 
 | 항목 | 상태 | 위치 |
 |---|---|---|
@@ -344,6 +344,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 설정 항목 | 시그널링 주소, 허용 항목 셋, 수락 방식(`require_consent`, 기본값 꺼짐). ICE 서버는 이후 추가 | |
 | 명령줄 | `lampodesk-agent ctl status·on·off·settings·log·require-consent·allow·deny·set-signal-url·set-password·new-password` | `crates/agent/src/main.rs` |
 | 컨트롤러 창 | 홈, 설정, 접속 기록 화면 구현. macOS와 Windows에서 빌드와 실행 확인 | `crates/app` |
+| 컨트롤러 연결 상태 표시줄 | 2026-12-02. 모든 화면 상단에 서버 상태 점(초록·회색·빨강)과 상대 PC 접속 상태를 표시. 로컬 뷰어의 표준 출력으로 첫 영상 표시 및 보기 전용 전환을 전달. macOS 로컬 접속에서 서버 실패·상대 PC 인증 실패·첫 영상 확인. Windows 컨트롤러 교차 검사 통과, 실제 Windows 창 확인 대기 | `crates/app/src/connection.rs`, `crates/control/src/viewer_progress.rs` |
 | 컨트롤러의 홈 | ID와 상태, 공유 스위치, 접속 중인 뷰어와 끊기, 다른 PC로 접속(뷰어 실행), 에이전트 시작 | `crates/app/src/ui.rs` |
 | 컨트롤러의 설정 | 시그널링 주소, 수락 방식, 허용 항목 셋, 비밀번호 변경과 무작위 생성(한 번 표시) | `crates/app/src/ui.rs` |
 | 컨트롤러의 접속 기록 | 시각, 주소, 결과(접속, 비밀번호 실패, 수락 거부, 수락 응답 없음), 지속 시간 표. 성공·실패 걸러 보기. 최근 10분 실패 3회 이상 경고와 원격 접속 끄기. Windows에서 실제 접속·거부·무응답 기록 표시 확인. 주소 잠금 표시는 미구현 | `crates/app/src/ui.rs` |

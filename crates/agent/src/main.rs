@@ -63,6 +63,10 @@ enum Ctl {
     Deny { session: Option<String> },
     /// Point the agent at a signaling server.
     SetSignalUrl { url: String },
+    /// Enter a connection code handed over by a signaling server's administrator. The code is
+    /// typed at a prompt, or read from standard input, and is never an argument: arguments are
+    /// there for every user of the machine to see.
+    Enroll,
     /// Replace the access password with one typed at a prompt.
     SetPassword,
     /// Replace the access password with a generated one, shown once.
@@ -81,7 +85,10 @@ fn main() -> Result<()> {
             let config_path = cli.config.unwrap_or_else(Config::default_path);
             runtime.block_on(run(config_path, endpoint))
         }
-        Command::Ctl { action } => runtime.block_on(ctl(endpoint, action)),
+        Command::Ctl { action } => {
+            let config_path = cli.config.unwrap_or_else(Config::default_path);
+            runtime.block_on(ctl(endpoint, config_path, action))
+        }
     }
 }
 
@@ -145,6 +152,19 @@ fn print_status(status: &Status) {
     }
 }
 
+/// Reads a connection code without leaving it on the screen or in the shell's history.
+fn read_connection_code() -> Result<String> {
+    use std::io::IsTerminal;
+    let code = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Connection code: ").context("reading the connection code")?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).context("reading the connection code")?;
+        line
+    };
+    Ok(code.trim().to_string())
+}
+
 /// Reads a new password without echoing it, or from piped input.
 fn read_new_password() -> Result<String> {
     use std::io::IsTerminal;
@@ -176,7 +196,51 @@ async fn answer(client: &Client, session: Option<String>, allow: bool) -> Result
     Ok(())
 }
 
-async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
+/// Enters a connection code: through the agent when one is running, so that it takes the new
+/// server at once, and straight into the configuration when none is.
+async fn enroll(endpoint: &std::path::Path, config_path: &std::path::Path) -> Result<()> {
+    let code = read_connection_code()?;
+    let server = match lampodesk_control::connect(endpoint).await {
+        Ok(client) => {
+            let client: Client = client;
+            let settings = client.enroll(code).await.map_err(|e| {
+                if e.code == lampodesk_control::ControlError::UNKNOWN_REQUEST {
+                    anyhow::anyhow!("the agent that is running is older than this program and knows no connection codes; restart it")
+                } else {
+                    e.into()
+                }
+            })?;
+            println!("If a viewer was connected, it was disconnected.");
+            settings.signal_url
+        }
+        // Nothing is listening there: no agent runs, and the configuration is the place.
+        Err(e) if nobody_listening(&e) => {
+            let mut config = Config::load(config_path)?;
+            config.enroll(&code)?;
+            config.save(config_path)?;
+            config.signal_url
+        }
+        // Something is there and did not answer. Writing the file behind a running agent's back
+        // would be undone by the agent's next save, with the code seeming to have been taken.
+        Err(e) => return Err(e).context("an agent seems to be running and did not answer; nothing was changed"),
+    };
+    println!("This app now uses {server}.");
+    Ok(())
+}
+
+/// Whether connecting failed because there is no agent to connect to, and not for anything else.
+fn nobody_listening(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
+}
+
+async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()> {
+    if matches!(action, Ctl::Enroll) {
+        return enroll(&endpoint, &config_path).await;
+    }
     let client: Client = lampodesk_control::connect(&endpoint).await.context("is the agent running?")?;
     match action {
         Ctl::Status => print_status(&client.status().await?),
@@ -190,7 +254,8 @@ async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
         }
         Ctl::Settings => {
             let settings = client.settings().await?;
-            println!("Server:          {}", settings.signal_url);
+            let how = if settings.enrolled { " (from a connection code)" } else { "" };
+            println!("Server:          {}{how}", settings.signal_url);
             println!("Input:           {}", if settings.allow_input { "allowed" } else { "not allowed" });
             println!("Clipboard:       {}", if settings.allow_clipboard { "allowed" } else { "not allowed" });
             println!("Receiving files: {}", if settings.allow_file_transfer { "allowed" } else { "not allowed" });
@@ -234,6 +299,7 @@ async fn ctl(endpoint: PathBuf, action: Ctl) -> Result<()> {
             let settings = client.set_settings(SettingsPatch { signal_url: Some(url), ..Default::default() }).await?;
             println!("Server:   {}", settings.signal_url);
         }
+        Ctl::Enroll => unreachable!("handled before the agent is asked"),
         Ctl::SetPassword => {
             client.set_password(Some(read_new_password()?)).await?;
             println!("The access password was changed. Connected viewers were disconnected.");

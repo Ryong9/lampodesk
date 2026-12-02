@@ -1,11 +1,16 @@
 //! Client side of the signaling WebSocket.
 
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use lampodesk_enroll::{key_header_value, refusal, DEVICE_HEADER, KEY_HEADER, REFUSAL_HEADER};
 use lampodesk_proto::SignalMsg;
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Keep-alive interval. Comfortably inside the server's idle timeout and short enough to keep
@@ -28,7 +33,52 @@ pub struct SignalConn {
     pub rx: mpsc::UnboundedReceiver<SignalMsg>,
 }
 
-pub async fn connect(url: &str) -> Result<SignalConn> {
+/// What an app shows a signaling server that keeps keys.
+#[derive(Clone)]
+pub struct Access {
+    pub key: String,
+    /// This device's own secret, which is what a key that belongs to one device is tied to.
+    pub device: String,
+}
+
+/// The server answered, and will not serve this app. Trying again changes nothing: the reason
+/// is for a person.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What to tell a person about a refusal, from the reason the server gave. `None` when the
+/// answer is not one of this server's refusals: a proxy in front of it, or something else
+/// altogether, saying no in its own words. That may pass, and is tried again like any failure.
+fn refusal_text(reason: &str) -> Option<&'static str> {
+    Some(match reason.trim() {
+        refusal::KEY_REQUIRED => "this server only serves apps that have its connection code. Ask its administrator for one and enter it",
+        refusal::KEY_INVALID => "this server does not accept this app's key: it was revoked, or the connection code is for another server. Ask the administrator for a new code",
+        refusal::OTHER_DEVICE => "this app's key belongs to another device. Each device needs a connection code of its own: ask the administrator for one",
+        refusal::ORIGIN => "the server refuses connections made from web pages",
+        _ => return None,
+    })
+}
+
+/// An installation can give one TLS server an alternate private IP on its home LAN.
+fn lan_route(uri: &Uri, setting: &str) -> Option<SocketAddrV4> {
+    let (authority, address) = setting.split_once('=')?;
+    let ip: Ipv4Addr = address.parse().ok()?;
+    if uri.scheme_str() == Some("wss") && uri.authority()?.as_str().eq_ignore_ascii_case(authority) && ip.is_private() {
+        Some(SocketAddrV4::new(ip, uri.port_u16().unwrap_or(443)))
+    } else {
+        None
+    }
+}
+
+pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
     // rustls needs a process-wide crypto provider before the first TLS handshake. Installing it
     // twice is an error we can ignore.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -36,10 +86,46 @@ pub async fn connect(url: &str) -> Result<SignalConn> {
     let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(limits), false))
+    let mut request = url.into_client_request().with_context(|| format!("{url} is not a signaling server's address"))?;
+    if let Some(access) = access {
+        // In the request's headers and not in its address: an address is what proxies log.
+        let header = |value: &str| HeaderValue::from_str(value).ok().context("this app's key cannot be sent as it is; enter the connection code again");
+        request.headers_mut().insert(KEY_HEADER, header(&key_header_value(&access.key))?);
+        request.headers_mut().insert(DEVICE_HEADER, header(&access.device)?);
+    }
+    let route = std::env::var("LAMPODESK_SIGNAL_LAN_ROUTE").ok().and_then(|setting| lan_route(request.uri(), &setting));
+    let connect_to_server = async {
+        if let Some(route) = route {
+            // Only the TCP destination changes. The original request supplies the TLS name
+            // and Host header, and the ordinary verifier runs before sending device credentials.
+            let local = async {
+                let socket = TcpStream::connect(route).await?;
+                tokio_tungstenite::client_async_tls_with_config(request.clone(), socket, Some(limits), None).await
+            };
+            match tokio::time::timeout(Duration::from_secs(1), local).await {
+                Ok(result @ (Ok(_) | Err(tokio_tungstenite::tungstenite::Error::Http(_)))) => return result,
+                _ => {} // Away from home, use the ordinary DNS route.
+            }
+        }
+        tokio_tungstenite::connect_async_with_config(request, Some(limits), false).await
+    };
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_to_server)
         .await
-        .with_context(|| format!("timed out connecting to {url}"))?
-        .with_context(|| format!("connecting to {url}"))?;
+        .with_context(|| format!("timed out connecting to {url}"))?;
+    let (ws, _) = match connected {
+        Ok(connected) => connected,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            let status = response.status().as_u16();
+            // The header first: behind a proxy the body may not have come with the status.
+            let from_header = response.headers().get(REFUSAL_HEADER).and_then(|value| value.to_str().ok());
+            let from_body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+            match refusal_text(from_header.unwrap_or(&from_body)) {
+                Some(text) => return Err(Refused(text.to_string()).into()),
+                None => anyhow::bail!("connecting to {url}: the server answered {status}"),
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("connecting to {url}")),
+    };
     let (mut sink, mut source) = ws.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SignalMsg>();
@@ -94,4 +180,21 @@ pub async fn connect(url: &str) -> Result<SignalConn> {
     });
 
     Ok(SignalConn { tx: out_tx, rx: in_rx })
+}
+
+#[cfg(test)]
+mod lan_route_tests {
+    use super::*;
+
+    #[test]
+    fn private_route_is_scoped_to_exact_tls_authority_and_keeps_port() {
+        let route = |url: &str, mapping| lan_route(&url.parse().unwrap(), mapping);
+        let mapping = "signal.example=192.168.1.5";
+        assert_eq!(route("wss://signal.example/path", mapping).unwrap().port(), 443);
+        assert_eq!(route("wss://signal.example:9443", "signal.example:9443=10.0.0.5").unwrap().port(), 9443);
+        for url in ["ws://signal.example", "wss://signal.example:9443", "wss://signal.example.other"] {
+            assert!(route(url, mapping).is_none());
+        }
+        assert!(route("wss://signal.example", "signal.example=203.0.113.5").is_none());
+    }
 }

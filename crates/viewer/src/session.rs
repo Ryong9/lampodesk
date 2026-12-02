@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+use lampodesk_control::viewer_progress::{server_authority, ViewerProgress};
 use lampodesk_core::auth::{Transcript, ViewerAuth};
 use lampodesk_core::clipboard::ClipboardSync;
 use lampodesk_core::clock::now_us;
@@ -249,11 +250,20 @@ pub async fn run(
     let pretty_id = lampodesk_core::config::format_device_id(&params.device_id);
 
     status(format!("{pretty_id}: contacting server…"), Link::Connecting);
-    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url).await?;
+    ViewerProgress::Contacting(server_authority(&params.config.signal_url).to_owned()).report();
+    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url, params.config.signal_access().as_ref())
+        .await.inspect_err(|_| ViewerProgress::ServerFailed.report())?;
+    ViewerProgress::ServerConnected.report();
     let _ = signal.send(SignalMsg::Connect { device_id: params.device_id.clone() });
     let session = match tokio::time::timeout(SETUP_TIMEOUT, from_host.recv()).await {
-        Err(_) => bail!("the signaling server did not answer"),
-        Ok(None) => bail!("the signaling server closed the connection"),
+        Err(_) => {
+            ViewerProgress::ServerFailed.report();
+            bail!("the signaling server did not answer")
+        }
+        Ok(None) => {
+            ViewerProgress::ServerLost.report();
+            bail!("the signaling server closed the connection")
+        }
         Ok(Some(SignalMsg::Accepted { session })) => session,
         Ok(Some(SignalMsg::Error { reason })) => bail!("{}", shown(&reason)),
         Ok(Some(other)) => bail!("unexpected reply from the signaling server: {other:?}"),
@@ -263,8 +273,13 @@ pub async fn run(
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
     let room = peer::message_room();
     let Peer { pc, .. } =
-        peer::build_peer(&params.config.ice_servers, Arc::new(Handler { events: events_tx.clone() }), Bitrates::default())
-            .await?;
+        peer::build_peer(
+            &params.config.ice_servers,
+            params.config.ice_relay_only,
+            Arc::new(Handler { events: events_tx.clone() }),
+            Bitrates::default(),
+        )
+        .await?;
     pc.add_transceiver_from_kind(
         RtpCodecKind::Video,
         Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, ..Default::default() }),
@@ -312,7 +327,10 @@ pub async fn run(
                     bail!("could not reach the host (the connection timed out)");
                 }
                 msg = from_host.recv(), if signaling_open => match msg {
-                    None => signaling_open = false,
+                    None => {
+                        signaling_open = false;
+                        ViewerProgress::ServerLost.report();
+                    }
                     Some(SignalMsg::Sdp { kind: SdpKind::Offer, sdp, .. }) => {
                         // One offer. A second one would replace the SDP the password proof is
                         // made over, after the connection was made with the first.
@@ -375,9 +393,11 @@ pub async fn run(
                             // The picture on screen is stale from here on; say so instead of
                             // leaving a frozen desktop that looks live.
                             RTCPeerConnectionState::Disconnected if matches!(auth, AuthState::Authenticated) => {
+                                ViewerProgress::Interrupted.report();
                                 status(format!("{host_name}: connection interrupted, waiting…"), Link::Trouble);
                             }
                             RTCPeerConnectionState::Connected if matches!(auth, AuthState::Authenticated) => {
+                                ViewerProgress::Restored.report();
                                 status(host_name.clone(), Link::Connected);
                             }
                             _ => {}
@@ -452,15 +472,22 @@ pub async fn run(
                                 let (offer, answer) = offer_sdp.as_deref().zip(answer_sdp.as_deref())
                                     .ok_or_else(|| anyhow!("authentication before the connection was negotiated"))?;
                                 let transcript = Transcript::from_sdp(offer, answer)?;
-                                let confirm = state.finish(&challenge.spake, &challenge.confirm, &transcript)?;
+                                let confirm = state.finish(&challenge.spake, &challenge.confirm, &transcript)
+                                    .inspect_err(|_| ViewerProgress::AuthFailed.report())?;
                                 peer::send(&control, Body::AuthFinish(proto::AuthFinish { confirm })).await?;
                             }
-                            Body::AuthFail(fail) => bail!("the host refused the connection: {}", shown(&fail.reason)),
+                            Body::AuthFail(fail) => {
+                                if fail.reason == "wrong password" {
+                                    ViewerProgress::AuthFailed.report();
+                                }
+                                bail!("the host refused the connection: {}", shown(&fail.reason));
+                            }
                             // The password was right and the person at the host is being asked.
                             // Only a host that has proven the password itself is believed, and
                             // only up to a limit, so that it cannot keep this viewer waiting
                             // for ever.
                             Body::AuthPending(pending) if matches!(auth, AuthState::AwaitResult) => {
+                                ViewerProgress::WaitingForConsent.report();
                                 let wait = Duration::from_secs(u64::from(pending.timeout_secs)).min(MAX_CONSENT_WAIT);
                                 log::info!("the host is asking its user; waiting up to {} s", wait.as_secs());
                                 status(format!("{pretty_id}: waiting for the host to accept…"), Link::Connecting);
@@ -476,6 +503,14 @@ pub async fn run(
                                     host_name = format!("{named} ({pretty_id})");
                                 }
                                 log::info!("authenticated with {host_name} [{}]", shown(&ok.os));
+                                if let Some(path) = peer::path(&pc).await {
+                                    log::info!("the connection is {path}");
+                                    // Said in the title for as long as the session lasts: a
+                                    // relayed session is slower, and that is why.
+                                    if path.relayed() {
+                                        host_name.push_str(" · relayed");
+                                    }
+                                }
                                 status(host_name.clone(), Link::Connected);
                                 let to_session = clipboard_tx.clone();
                                 match ClipboardSync::start(move |text| {

@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
 use anyhow::{Context, Result};
+use lampodesk_control::viewer_progress::{ViewerProgress, REPORT_ENV};
 
 /// A program installed next to this one.
 pub fn sibling(name: &str) -> PathBuf {
@@ -27,19 +28,23 @@ pub fn viewer_args(device_id: &str, view_only: bool) -> Vec<String> {
     args
 }
 
-/// How a viewer ended: `None` if it simply closed, otherwise what it said went wrong.
-pub type ViewerEnd = Option<String>;
+/// Child progress, followed by the exit result after all progress has been delivered.
+pub enum ViewerEvent {
+    Progress(ViewerProgress),
+    Ended(Option<String>),
+}
 
 /// Starts the viewer for one connection and hands it the password on its standard input.
-/// The returned channel yields once, when the viewer has exited.
-pub fn start_viewer(device_id: &str, password: &str, view_only: bool) -> Result<mpsc::Receiver<ViewerEnd>> {
+/// The channel reports progress and ends after both output pipes have drained.
+pub fn start_viewer(device_id: &str, password: &str, view_only: bool) -> Result<mpsc::Receiver<ViewerEvent>> {
     let program = sibling("lampodesk-viewer");
     let mut child = Command::new(&program)
         .args(viewer_args(device_id, view_only))
         // The viewer prefers this variable over its input; it must not pick up a stale one.
         .env_remove("LAMPODESK_PASSWORD")
+        .env(REPORT_ENV, "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?;
@@ -50,6 +55,15 @@ pub fn start_viewer(device_id: &str, password: &str, view_only: bool) -> Result<
     }
     let stderr = child.stderr.take();
     let (done, ended) = mpsc::channel();
+    let stdout = child.stdout.take().expect("piped viewer stdout");
+    let progress = done.clone();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(event) = ViewerProgress::parse(&line) {
+                let _ = progress.send(ViewerEvent::Progress(event));
+            }
+        }
+    });
     std::thread::Builder::new()
         .name("viewer-watch".into())
         .spawn(move || {
@@ -62,11 +76,12 @@ pub fn start_viewer(device_id: &str, password: &str, view_only: bool) -> Result<
                 }
             }
             let failed = child.wait().map(|status| !status.success()).unwrap_or(true);
-            let _ = done.send(if failed || problem.is_some() {
+            let _ = reader.join();
+            let _ = done.send(ViewerEvent::Ended(if failed || problem.is_some() {
                 Some(problem.unwrap_or_else(|| "the viewer stopped unexpectedly".to_string()))
             } else {
                 None
-            });
+            }));
         })
         .context("watching the viewer")?;
     Ok(ended)

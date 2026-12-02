@@ -1,0 +1,37 @@
+[package]
+name = "lampodesk-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A relay (TURN) server for two machines that cannot reach each other directly"
+
+[[bin]]
+name = "lampodesk-relay"
+path = "src/main.rs"
+
+[dependencies]
+lampodesk-enroll.workspace = true
+lampodesk-guard.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+# The relay protocol's server: allocations, permissions, channels, lifetimes. What a server on
+# the internet needs around it (limits, where it may relay to) is in this crate.
+# One exact version: how a relay is tied to its client (see `guard.rs`) leans on how this server
+# works inside, and a newer one is to be read before it is taken.
+turn = { version = "=0.17.3", features = ["metrics"] }
+webrtc-util = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

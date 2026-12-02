@@ -10,7 +10,9 @@ use eframe::egui::{
 };
 use lampodesk_control::{AgentState, ConsentInfo, Mode, Settings, Status};
 
-use crate::launch::{self, ViewerEnd};
+use crate::connection::{Connection, Remote, Server};
+use crate::launch::{self, ViewerEvent};
+use lampodesk_control::viewer_progress::server_authority;
 use crate::link::{Command, Done, Link, Outcome, Snapshot};
 use crate::model::{self, Lang, LogFilter, SettingsDraft, Tone};
 use crate::notify;
@@ -130,13 +132,17 @@ pub struct Controller {
     peer_id: String,
     peer_password: String,
     view_only: bool,
-    viewer: Option<Receiver<ViewerEnd>>,
+    viewer: Option<Receiver<ViewerEvent>>,
+    connection: Connection,
     connect_note: Option<Note>,
     // Settings.
     draft: Option<SettingsDraft>,
     settings_note: Option<Note>,
     new_password: String,
     new_password_again: String,
+    /// A connection code being entered. Kept out of sight like a password: whoever reads it
+    /// off the screen can use the server.
+    connection_code: String,
     /// A password the agent generated, on show until dismissed.
     generated: Option<String>,
     password_note: Option<Note>,
@@ -172,11 +178,13 @@ impl Controller {
             peer_password: String::new(),
             view_only: false,
             viewer: None,
+            connection: Connection::default(),
             connect_note: None,
             draft: None,
             settings_note: None,
             new_password: String::new(),
             new_password_again: String::new(),
+            connection_code: String::new(),
             generated: None,
             password_note: None,
             home_note: None,
@@ -282,6 +290,10 @@ impl Controller {
     /// Files the result of the latest command under the form it belongs to.
     fn take_outcome(&mut self) {
         let Some(outcome) = self.link.take_outcome() else { return };
+        if self.viewer.is_none() && matches!(outcome, Outcome::Done(Done::Enrolled | Done::SettingsSaved | Done::Sharing)) {
+            self.connection = Connection::default();
+            self.connect_note = None;
+        }
         match outcome {
             Outcome::Done(Done::Sharing | Done::Disconnected) => {
                 self.home_note = None;
@@ -296,6 +308,15 @@ impl Controller {
             Outcome::Done(Done::SettingsSaved) => {
                 self.draft = None;
                 self.settings_note = Some(Note::good(self.t("저장했습니다.", "Saved.")));
+            }
+            Outcome::Done(Done::Enrolled) => {
+                self.connection_code.clear();
+                // The server's address changed with it; the form starts again from what is saved.
+                self.draft = None;
+                self.settings_note = Some(Note::good(self.t(
+                    "연결 코드를 등록했습니다. 이제 이 서버를 씁니다.",
+                    "The connection code was taken. This app now uses that server.",
+                )));
             }
             Outcome::Done(Done::PasswordChanged) => {
                 self.new_password.clear();
@@ -322,14 +343,23 @@ impl Controller {
 
     fn watch_viewer(&mut self) {
         let Some(viewer) = &self.viewer else { return };
-        match viewer.try_recv() {
-            Ok(end) => {
-                self.viewer = None;
-                self.connect_note = end.map(Note::bad);
+        loop {
+            match viewer.try_recv() {
+                Ok(ViewerEvent::Progress(event)) => self.connection.progress(event),
+                Ok(ViewerEvent::Ended(end)) => {
+                    self.connection.ended(end.is_some());
+                    self.connect_note = end.map(Note::bad);
+                    break;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.connection.ended(true);
+                    self.connect_note = Some(Note::bad(self.t("뷰어가 종료되었습니다.", "The viewer stopped unexpectedly.")));
+                    break;
+                }
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.viewer = None,
         }
+        self.viewer = None;
     }
 }
 
@@ -352,11 +382,16 @@ impl eframe::App for Controller {
         let snapshot = self.link.snapshot();
 
         Panel::left("nav")
-            .exact_size(220.0)
+            .exact_size(168.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(SURFACE).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| self.nav(ui, &snapshot));
+
+        Panel::top("connection-status")
+            .resizable(false)
+            .frame(Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(18, 8)).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| self.connection_header(ui, &snapshot));
 
         CentralPanel::default().frame(Frame::new().fill(GROUND).inner_margin(Margin::same(28))).show(ui, |ui| {
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -374,6 +409,18 @@ impl eframe::App for Controller {
 }
 
 // ───────────────────────────── pieces ─────────────────────────────
+
+fn status_column(ui: &mut Ui, title: &str, color: Color32, value: &str, detail: &str) {
+    ui.spacing_mut().interact_size.y = 22.0;
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(title).strong());
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, color);
+        ui.label(value);
+    });
+    ui.add(egui::Label::new(RichText::new(detail).small().color(MUTED)).truncate()).on_hover_text(detail);
+}
 
 fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
@@ -516,12 +563,58 @@ impl egui::TextBuffer for PeerIdBuffer<'_> {
     }
 }
 
+/// Keep the keyboard in direct-entry mode while a password has focus. Some Korean
+/// layouts still send Hangul text with a physical key event when composition is off.
+fn password_input(ui: &mut Ui, password: &mut String, name: &str) -> egui::Response {
+    let id = ui.make_persistent_id(name);
+    let mut originals = Vec::new();
+    if ui.memory(|memory| memory.has_focus(id)) {
+        ui.input_mut(|input| {
+            let mut letter = None;
+            for (index, event) in input.events.iter_mut().enumerate() {
+                match event {
+                    egui::Event::Key { physical_key: Some(key), pressed: true, modifiers, .. } => {
+                        let name = key.name().as_bytes();
+                        letter = match name {
+                            [c] if c.is_ascii_alphabetic() => Some(if modifiers.shift { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }),
+                            _ => None,
+                        };
+                    }
+                    egui::Event::Text(text) => {
+                        if let Some(key) = letter.take() {
+                            if text.chars().all(|c| matches!(c, 'ᄀ'..='ᇿ' | 'ㄱ'..='ㆎ' | '가'..='힣')) {
+                                originals.push((index, std::mem::replace(text, char::from(key).to_string())));
+                            }
+                        }
+                    }
+                    _ => letter = None,
+                }
+            }
+        });
+    }
+    let response = ui.add(TextEdit::singleline(password).id(id).password(true).desired_width(ui.available_width().min(320.0)));
+    if response.has_focus() {
+        ui.output_mut(|output| output.ime = None);
+    }
+    // The event stream is shared with the other widgets in this frame.
+    if !originals.is_empty() {
+        ui.input_mut(|input| {
+            for (index, original) in originals {
+                if let Some(egui::Event::Text(text)) = input.events.get_mut(index) {
+                    *text = original;
+                }
+            }
+        });
+    }
+    response
+}
+
 fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
     let mut buffer = PeerIdBuffer(id);
     let mut edit = TextEdit::singleline(&mut buffer)
         .hint_text("123-456-789")
         .font(TextStyle::Monospace)
-        .desired_width(320.0)
+        .desired_width(ui.available_width().min(320.0))
         .show(ui);
     if edit.response.has_focus() {
         // A complete pasted ID replaces the field even if the buffer was already full.
@@ -566,10 +659,61 @@ fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
 }
 
 impl Controller {
+    fn connection_header(&self, ui: &mut Ui, snapshot: &Snapshot) {
+        let host = snapshot.status.as_ref();
+        let agent_authority = host.map(|s| s.signal_url.as_str())
+            .or_else(|| snapshot.settings.as_ref().map(|s| s.signal_url.as_str())).map(server_authority);
+        let outgoing = &self.connection;
+        let same_server = agent_authority.is_none_or(|a| a == outgoing.authority);
+        let use_viewer = self.viewer.is_some() || (outgoing.server == Some(Server::Failed) && same_server);
+        let server = outgoing.server.filter(|_| use_viewer).unwrap_or_else(|| Server::from_host(host));
+        let address = if use_viewer && !outgoing.authority.is_empty() { &outgoing.authority } else { agent_authority.unwrap_or("—") };
+        let (server_text, server_color) = match server {
+            Server::Online => (self.t("연결됨", "Connected"), GOOD),
+            Server::Offline => (self.t("미연결", "Offline"), MUTED),
+            Server::Connecting => (self.t("연결 중", "Connecting"), MUTED),
+            Server::Failed => (self.t("연결 실패", "Failed"), BAD),
+        };
+        let (remote_text, remote_color) = match outgoing.remote {
+            Remote::Idle => (self.t("접속 대기", "Idle"), MUTED),
+            Remote::Connecting => (self.t("연결 중", "Connecting"), ACCENT),
+            Remote::Consent => (self.t("승인 대기", "Awaiting consent"), ACCENT),
+            Remote::Active => (self.t("원격 제어 중", "Connected"), GOOD),
+            Remote::ViewOnly => (self.t("보기 전용", "Viewing"), GOOD),
+            Remote::Interrupted => (self.t("연결 끊김", "Interrupted"), BAD),
+            Remote::AuthFailed => (self.t("인증 실패", "Authentication failed"), BAD),
+            Remote::Failed => (self.t("접속 실패", "Failed"), BAD),
+        };
+        ui.columns(2, |cols| {
+            status_column(&mut cols[0], self.t("시그널링 서버", "Signaling server"), server_color, server_text, address);
+            let target = if outgoing.target.is_empty() { self.t("상대 PC 연결 전", "No remote PC") } else { &outgoing.target };
+            status_column(&mut cols[1], self.t("다른 PC로 접속", "Remote connection"), remote_color, remote_text, target);
+        });
+        let message = self.connect_note.as_ref().filter(|_| same_server || outgoing.authority.is_empty() || self.viewer.is_some())
+            .map(|note| note.text.as_str());
+        let reason = match (server, outgoing.remote, message) {
+            (_, Remote::AuthFailed, _) => Some(self.t("상대 PC의 비밀번호를 확인해 주세요.", "Check the remote PC’s password.")),
+            (Server::Failed, _, Some(text)) if text.starts_with("timed out connecting to ") =>
+                Some(self.t("서버 응답 시간이 초과되었습니다. 네트워크와 서버 주소를 확인해 주세요.", "The server timed out. Check the network and server address.")),
+            (_, _, Some(text)) => Some(text),
+            (Server::Failed, _, None) => Some(self.t("시그널링 서버 연결을 확인해 주세요.", "Check the signaling server connection.")),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            ui.add_space(4.0);
+            Frame::new().fill(BAD_TINT).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(reason).color(BAD)).truncate()).on_hover_text(reason);
+            });
+        }
+    }
+
     fn home(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
         ui.heading(self.t("홈", "Home"));
         ui.add_space(6.0);
 
+        self.connect(ui);
+        ui.add_space(6.0);
         match &snapshot.status {
             Some(status) => {
                 self.this_machine(ui, status);
@@ -578,8 +722,6 @@ impl Controller {
             }
             None => self.no_agent(ui, snapshot),
         }
-        ui.add_space(6.0);
-        self.connect(ui);
     }
 
     fn no_agent(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
@@ -644,18 +786,13 @@ impl Controller {
                     });
                 });
             });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                muted(ui, self.t("시그널링 서버", "Signaling server"));
-                ui.label(RichText::new(&status.signal_url).monospace());
-            });
             show_note(ui, &self.home_note);
         });
     }
 
     fn viewers(&mut self, ui: &mut Ui, status: &Status) {
         card(ui, |ui| {
-            ui.label(RichText::new(self.t("접속 중인 뷰어", "Connected viewers")).strong().size(17.0));
+            ui.label(RichText::new(self.t("이 PC에 접속한 뷰어", "Viewers of this machine")).strong().size(17.0));
             if status.sessions.is_empty() {
                 ui.label(RichText::new(self.t("접속 중인 뷰어가 없습니다.", "Nobody is connected.")).color(MUTED));
             }
@@ -680,30 +817,35 @@ impl Controller {
     fn connect(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.label(RichText::new(self.t("다른 PC로 접속", "Connect to another machine")).strong().size(17.0));
-            ui.label(self.t("상대 PC의 ID", "The other machine's ID"));
-            peer_id_input(ui, &mut self.peer_id);
-            ui.label(self.t("접속 비밀번호", "Access password"));
-            ui.add(TextEdit::singleline(&mut self.peer_password).password(true).desired_width(320.0));
+            ui.columns(2, |cols| {
+                cols[0].label(self.t("상대 PC의 ID", "The other machine's ID"));
+                peer_id_input(&mut cols[0], &mut self.peer_id);
+                cols[1].label(self.t("접속 비밀번호", "Access password"));
+                password_input(&mut cols[1], &mut self.peer_password, "peer_password");
+            });
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
             let view_only_label = self.t("보기 전용 (마우스와 키보드를 보내지 않음)", "View only (no mouse or keyboard)");
             ui.checkbox(&mut self.view_only, view_only_label);
 
             let busy = self.viewer.is_some();
             let ready = !busy && model::plausible_device_id(&self.peer_id) && !self.peer_password.is_empty();
-            let caption = if busy { self.t("접속 중…", "Connected…") } else { self.t("접속", "Connect") };
+            let caption = if busy { self.t("접속 중…", "In progress…") } else { self.t("접속", "Connect") };
             if ui.add_enabled(ready, primary(caption)).clicked() {
                 let id = model::normalize_device_id(&self.peer_id);
+                self.connection = Connection::begin(model::format_device_id(&id));
                 match launch::start_viewer(&id, &self.peer_password, self.view_only) {
                     Ok(viewer) => {
                         self.viewer = Some(viewer);
                         self.connect_note = None;
                     }
-                    Err(e) => self.connect_note = Some(Note::bad(format!("{e:#}"))),
+                    Err(e) => {
+                        self.connection.ended(true);
+                        self.connect_note = Some(Note::bad(format!("{e:#}")));
+                    }
                 }
                 // The password has done its job; do not keep it in the window.
                 self.peer_password.clear();
             }
-            show_note(ui, &self.connect_note);
         });
     }
 }
@@ -724,14 +866,48 @@ impl Controller {
         let service = snapshot.agent.as_ref().is_some_and(|a| a.mode == Mode::Service);
 
         let mut draft = self.draft.take().unwrap_or_else(|| SettingsDraft::from_settings(saved));
+        if saved.enrolled {
+            // Not editable here, so never different from what is saved: an address typed before
+            // the code was entered would otherwise have every later save refused.
+            draft.signal_url = saved.signal_url.clone();
+        }
         card(ui, |ui| {
             ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
             ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
-            ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
+            if saved.enrolled {
+                // The address came with a key. Changed on its own, the key would be sent
+                // wherever the new address pointed, so it is shown and not edited.
+                ui.label(RichText::new(&saved.signal_url).monospace());
+                muted(ui, self.t(
+                    "연결 코드로 정해진 서버입니다. 다른 서버를 쓰려면 그 서버의 연결 코드를 등록하세요.",
+                    "This server was set by a connection code. To use another server, enter that server's code.",
+                ));
+            } else {
+                ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
+                muted(ui, self.t(
+                    "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
+                    "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
+                ));
+            }
+            ui.add_space(8.0);
+            ui.label(self.t("연결 코드", "Connection code"));
+            ui.add(TextEdit::singleline(&mut self.connection_code).password(true).char_limit(4096).desired_width(f32::INFINITY));
             muted(ui, self.t(
-                "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
-                "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
+                "서버 관리자에게 받은 코드를 붙여 넣으세요. 서버 주소가 코드에 들어 있습니다.",
+                "Paste the code the server's administrator gave you. It carries the server's address.",
             ));
+            ui.horizontal(|ui| {
+                let ready = model::looks_like_connection_code(&self.connection_code);
+                if ui.add_enabled(ready, primary(self.t("코드 등록", "Enter code"))).clicked() {
+                    self.settings_note = None;
+                    // Taken out of the field as it is sent: it is not left behind in a window
+                    // that may sit hidden for days, and the button cannot send it twice.
+                    self.link.send(Command::Enroll(std::mem::take(&mut self.connection_code)));
+                }
+                if in_session {
+                    muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));
+                }
+            });
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -814,9 +990,9 @@ impl Controller {
             }
 
             ui.label(self.t("새 비밀번호 (8자 이상)", "New password (at least 8 characters)"));
-            ui.add(TextEdit::singleline(&mut self.new_password).password(true).desired_width(320.0));
+            password_input(ui, &mut self.new_password, "new_password");
             ui.label(self.t("한 번 더", "Once more"));
-            ui.add(TextEdit::singleline(&mut self.new_password_again).password(true).desired_width(320.0));
+            password_input(ui, &mut self.new_password_again, "new_password_again");
 
             let typed = !self.new_password.is_empty() || !self.new_password_again.is_empty();
             let problem = model::password_problem(&self.new_password, &self.new_password_again, self.lang);
@@ -1110,6 +1286,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn password_field_uses_english_keys_and_preserves_paste() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut value = String::new();
+        let mut edit = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| password_input(ui, &mut value, "test").request_focus());
+            output.textures_delta.clear();
+            output.platform_output
+        };
+        let key = |physical_key, modifiers| Event::Key {
+            key: physical_key, physical_key: Some(physical_key), pressed: true, repeat: false, modifiers,
+        };
+        let _ = edit(vec![]);
+        let output = edit(vec![
+            key(Key::A, Modifiers::NONE), Event::Text("ㅁ".into()),
+            key(Key::R, Modifiers::SHIFT), Event::Text("ㄲ".into()),
+            Event::Text("1!".into()), Event::Paste("한글".into()),
+        ]);
+        assert!(output.ime.is_none());
+        assert_eq!(value, "aR1!한글");
+    }
+
+    #[test]
     fn peer_id_field_groups_typing_and_paste() {
         use egui::Event::{Paste, Text};
 
@@ -1233,6 +1433,36 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_page_draws_with_a_connection_code_and_without_one() {
+        let nowhere = std::env::temp_dir().join(format!("ldk-ui-settings-{}", std::process::id()));
+        for lang in [Lang::Ko, Lang::En] {
+            for enrolled in [false, true] {
+                let mut snapshot = snapshot(None);
+                snapshot.settings = Some(Settings {
+                    signal_url: "wss://signal.example.com".into(),
+                    allow_input: true,
+                    allow_clipboard: true,
+                    allow_file_transfer: true,
+                    require_consent: false,
+                    enrolled,
+                });
+                let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+                // Half typed, and typed whole: the button is drawn disabled and enabled.
+                for code in ["", "LD1.abc", &format!("LD1.{}", "a".repeat(80))] {
+                    controller.connection_code = code.to_string();
+                    let ctx = egui::Context::default();
+                    for _ in 0..3 {
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| controller.settings(ui, &snapshot));
+                        output.textures_delta.clear();
+                    }
+                }
+                // Drawing sends nothing and keeps what was typed.
+                assert_eq!(controller.connection_code.len(), 84);
+            }
+        }
+    }
+
+    #[test]
     fn a_waiting_viewer_is_asked_about_until_the_agent_drops_it() {
         let nowhere = std::env::temp_dir().join(format!("ldk-ui-consent-{}", std::process::id()));
         let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();
@@ -1250,6 +1480,7 @@ mod tests {
                 allow_clipboard: true,
                 allow_file_transfer: true,
                 require_consent: true,
+                enrolled: false,
             });
             snapshot
         };

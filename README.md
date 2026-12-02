@@ -7,10 +7,12 @@ NAT 뒤의 PC를 원격으로 보고 조작하는 원격 데스크톱. Rust, Web
 | `crates/host` | `lampodesk-host` | 화면 캡처 → 하드웨어 인코딩 → 송출, 입력 주입 |
 | `crates/viewer` | `lampodesk-viewer` | 수신 → 디코딩 → 표시, 입력·클립보드·파일 송신 |
 | `crates/signal` | `lampodesk-signal` | 호스트와 뷰어를 소개해 주는 시그널링 서버 |
+| `crates/relay` | `lampodesk-relay` | 직접 연결이 안 되는 두 PC 사이에서 영상과 입력을 전달하는 중계 서버 |
 | `crates/agent` | `lampodesk-agent` | 백그라운드에서 설정과 호스트를 관리하는 에이전트 |
 | `crates/app` | `lampodesk` | 에이전트를 조작하고 다른 PC로 접속하는 컨트롤러 창 |
 | `crates/control` | – | 에이전트와 컨트롤러 사이의 로컬 제어 통로 |
 | `crates/core`, `crates/proto` | – | 공용 코드와 통신 규격 |
+| `crates/enroll` | – | 서버의 접근 키를 앱에 전하는 연결 코드와 그 전송 규약 |
 | `crates/vt` | – | macOS VideoToolbox 디코더와 인코더 |
 
 ## 빌드
@@ -27,12 +29,17 @@ cargo test --workspace
 ## 실행
 
 ```
-lampodesk-signal --listen 0.0.0.0:8443          # 공인 IP가 있는 서버에서
+lampodesk-signal                                 # 시그널링 서버. 기본은 이 PC 안(127.0.0.1:8443)에서만 받음
 lampodesk-host info                              # 이 PC의 ID와 비밀번호
 lampodesk-host set-password                      # 비밀번호 교체 (값을 주면 그 값, 8자 이상)
 lampodesk-host                                   # 이 PC 공유 시작 (ID만 출력)
 lampodesk-viewer connect 123-456-789             # 다른 PC에서 접속 (비밀번호 입력)
 ```
+
+시그널링 서버는 아무 옵션 없이 띄우면 누구나 받는다. 시험용이다. 인터넷에 둘 서버는 TLS 프록시 뒤에 두고 접근
+키를 쓴다. `lampodesk-signal init`으로 키 파일을 만들고 `--keys`로 띄우면, 관리자가 발급한 연결 코드를 등록한
+앱만 그 서버를 쓴다. 앱에서는 설정의 "연결 코드"에 넣거나 `lampodesk-agent ctl enroll`로 등록한다. 설치 순서와
+키 운영은 `docs/server-deploy.md`에 있다.
 
 비밀번호는 `info`와 `set-password`에서만 출력된다. 뷰어는 화면에 표시되지 않는 입력란으로 받으며,
 스크립트에서는 `LAMPODESK_PASSWORD` 환경 변수로 넘긴다. 명령줄 옵션은 없다.
@@ -63,6 +70,16 @@ Windows에서 `Ctrl+Alt+Enter`, macOS에서 `Ctrl+Cmd+F`로도 바꾼다. 전체
 [viewer]
 accept_files = true
 ```
+
+## Linux 서버 설치
+
+Ubuntu·Debian에서 `relay-server` 브랜치의 저장소를 열고 일반 사용자로 실행한다.
+
+```bash
+bash scripts/install-server.sh
+```
+
+집 서버 한 대에 두 서비스를 함께 두려면 첫 메뉴에서 Enter를 누른다. 설치기는 도메인, HTTPS 설정, 중계용 공인 IPv4 주소를 묻고 적용 전에 선택한 내용을 보여준다. [서버 배포와 포트포워딩](docs/server-deploy.md#대화형-설치)
 
 ## 설치 (Windows, 관리자 권한 불필요)
 

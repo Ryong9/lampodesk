@@ -15,6 +15,11 @@ use crate::session::{self, Shared};
 use crate::HostEvent;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long a host that the server will not serve waits before it asks again. Asking sooner
+/// would not change the answer: what changes it is somebody acting (a new connection code
+/// entered, or the server's administrator untying or restoring a key), and the second of those
+/// happens at the server without this machine being told. So the host does ask again, seldom.
+const DENIED_RETRY: Duration = Duration::from_secs(300);
 /// How long the signaling server has to answer a registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -36,6 +41,18 @@ pub(crate) async fn run(shared: Arc<Shared>) -> Result<()> {
                 shared.events.send(HostEvent::Refused(reason.clone()));
                 bail!("the signaling server refused this host: {reason}");
             }
+            Ok(Disconnect::Denied(reason)) => {
+                // Reported each time, so that whoever looks sees why this machine is not shared,
+                // and not followed by "reconnecting": it is not.
+                shared.events.send(HostEvent::Refused(reason.clone()));
+                log::error!("the signaling server does not serve this app: {reason}");
+                let wait = DENIED_RETRY + Duration::from_secs(rand::random::<u64>() % 60);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = session::stopped(&mut stopping) => return Ok(()),
+                }
+                continue;
+            }
             Err(e) => log::warn!("signaling: {e:#}"),
         }
         shared.events.send(HostEvent::Reconnecting);
@@ -53,11 +70,22 @@ enum Disconnect {
     Lost,
     /// The server rejected the registration.
     Refused(String),
+    /// The server would not take the connection at all: this app has no key for it, or the key
+    /// is not good any more.
+    Denied(String),
 }
 
 async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
     let config = &shared.config;
-    let SignalConn { tx, mut rx } = signal::connect(&config.signal_url).await?;
+    let SignalConn { tx, mut rx } = match signal::connect(&config.signal_url, config.signal_access().as_ref()).await {
+        Ok(conn) => conn,
+        // The server will not serve this app, and says why. Asking again every few seconds
+        // would not change its answer; the reason is shown, and a person acts on it.
+        Err(e) => match e.downcast::<signal::Refused>() {
+            Ok(refused) => return Ok(Disconnect::Denied(refused.0)),
+            Err(e) => return Err(e),
+        },
+    };
     let _ = tx.send(SignalMsg::Register {
         device_id: config.host.device_id.clone(),
         token: config.host.token.clone(),
