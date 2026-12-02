@@ -489,22 +489,49 @@ impl Controller {
 
 // ───────────────────────────── home ─────────────────────────────
 
+struct PeerIdBuffer<'a>(&'a mut String);
+
+impl egui::TextBuffer for PeerIdBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.0
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<PeerIdBuffer<'static>>()
+    }
+
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        let used = self.0.bytes().filter(u8::is_ascii_digit).count();
+        let available = model::DEVICE_ID_DIGITS.saturating_sub(used);
+        let digits: String = text.chars().filter(char::is_ascii_digit).take(available).collect();
+        self.0.insert_text(&digits, at)
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        self.0.delete_char_range(range);
+    }
+}
+
 fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
-    let mut edit = TextEdit::singleline(id)
+    let mut buffer = PeerIdBuffer(id);
+    let mut edit = TextEdit::singleline(&mut buffer)
         .hint_text("123-456-789")
         .font(TextStyle::Monospace)
         .desired_width(320.0)
         .show(ui);
-    if edit.response.changed() {
-        // A whole ID pasted into a field that already had some of one in it takes its place,
-        // rather than running on into a number no machine has.
+    if edit.response.has_focus() {
+        // A complete pasted ID replaces the field even if the buffer was already full.
         let pasted = ui.input(|i| {
             i.events.iter().find_map(|event| match event {
                 egui::Event::Paste(text) => model::pasted_numeric_id(text),
                 _ => None,
             })
         });
-        if let Some(pasted) = pasted.filter(|_| model::normalize_device_id(id).len() > 9) {
+        if let Some(pasted) = pasted {
             let end = egui::text::CCursor::new(pasted.chars().count());
             edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
             edit.state.store(ui.ctx(), edit.response.id);
@@ -512,6 +539,8 @@ fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
             ui.ctx().request_repaint();
             return edit.response.response;
         }
+    }
+    if edit.response.changed() {
         let grouped = model::group_id_input(id);
         if grouped != *id {
             if let Some(mut range) = edit.cursor_range {
@@ -1095,6 +1124,7 @@ mod tests {
         for (key, expected) in [
             ("1", "1"), ("2", "12"), ("3", "123"), ("4", "123-4"), ("5", "123-45"),
             ("6", "123-456"), ("7", "123-456-7"), ("8", "123-456-78"), ("9", "123-456-789"),
+            ("0", "123-456-789"),
         ] {
             edit(&ctx, &mut id, vec![Text(key.into())]);
             assert_eq!(id, expected);
@@ -1104,6 +1134,8 @@ mod tests {
         };
         // Move just past the second separator and edit both sides of it.
         edit(&ctx, &mut id, vec![key(egui::Key::ArrowLeft); 3]);
+        edit(&ctx, &mut id, vec![Paste("00".into())]);
+        assert_eq!(id, "123-456-789", "inserting into a full ID must also keep its suffix");
         edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
         edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
         assert_eq!(id, "123-457-89");
@@ -1112,12 +1144,24 @@ mod tests {
         edit(&ctx, &mut id, vec![key(egui::Key::Delete)]);
         edit(&ctx, &mut id, vec![key(egui::Key::Delete)]);
         assert_eq!(id, "123-456-89");
-        for pasted in ["123-456-789", "123456789", "123 456 789", "office-pc"] {
+        // Select the first three digits; the extra pasted digits must not displace the suffix.
+        edit(&ctx, &mut id, vec![key(egui::Key::Home)]);
+        let select_right = egui::Event::Key {
+            key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT,
+        };
+        edit(&ctx, &mut id, vec![select_right; 3]);
+        edit(&ctx, &mut id, vec![Paste("987654".into())]);
+        assert_eq!(id, "987-645-689");
+        for (pasted, expected) in [
+            ("123-456-789", "123-456-789"), ("123456789", "123-456-789"),
+            ("123 456 789", "123-456-789"), ("  123 456 789 000  ", "123-456-789"),
+            ("한1a2-3 4", "123-4"), ("office-pc", ""),
+        ] {
             let ctx = egui::Context::default();
             let mut id = String::new();
             edit(&ctx, &mut id, vec![]);
             edit(&ctx, &mut id, vec![Paste(pasted.into())]);
-            assert_eq!(id, if pasted == "office-pc" { pasted } else { "123-456-789" });
+            assert_eq!(id, expected);
         }
 
         // Typing the separator by hand does not double it.
