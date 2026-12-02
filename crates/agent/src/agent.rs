@@ -357,12 +357,8 @@ impl Agent {
         let before = self.settings();
         self.try_update_config(|config| {
             if let Some(url) = patch.signal_url {
-                // The server came with a key in a connection code, and the two belong together.
-                if config.enrolled() && url != config.signal_url {
-                    return Err(invalid(
-                        "this app was set up with a connection code; to use another server, enter that server's code",
-                    ));
-                }
+                // A key from a connection code stays tied to the address it came with: at another
+                // address it is kept and not sent, and back at that address it is used again.
                 config.signal_url = url;
             }
             if let Some(allow) = patch.allow_input {
@@ -717,14 +713,21 @@ mod tests {
             assert!(!text.contains(&key) && !text.contains(&saved.device_secret), "{text}");
         }
 
-        // The address alone is not changed any more: the key would go wherever it pointed.
+        // Another address may be set by hand. The key is kept, and not sent there.
         let elsewhere = SettingsPatch { signal_url: Some("wss://elsewhere.example".into()), ..Default::default() };
-        let error = agent.handle(Request::SetSettings { settings: elsewhere }).await.unwrap_err();
-        assert_eq!(error.code, ControlError::INVALID);
-        assert_eq!(Config::load(&path).unwrap().signal_url, "wss://company.example");
-        // Other settings are, and saving the same address is not a change of it.
-        let other = SettingsPatch { signal_url: Some("wss://company.example".into()), allow_clipboard: Some(false), ..Default::default() };
-        agent.handle(Request::SetSettings { settings: other }).await.unwrap();
+        let reply = agent.handle(Request::SetSettings { settings: elsewhere }).await.unwrap();
+        assert_eq!((reply["signal_url"].as_str(), reply["enrolled"].as_bool()), (Some("wss://elsewhere.example"), Some(false)));
+        let moved = Config::load(&path).unwrap();
+        assert_eq!((moved.signal_url.as_str(), moved.signal_key.as_str()), ("wss://elsewhere.example", key.as_str()));
+        assert!(moved.signal_access().is_none(), "the key is not shown to another server");
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 3, "sharing goes on with the server it was pointed at");
+        // Back at the address the code named, the key is used again, with the same device.
+        let back = SettingsPatch { signal_url: Some("wss://company.example".into()), allow_clipboard: Some(false), ..Default::default() };
+        let reply = agent.handle(Request::SetSettings { settings: back }).await.unwrap();
+        assert_eq!(reply["enrolled"], true);
+        let restored = Config::load(&path).unwrap();
+        assert!(restored.signal_access().is_some());
+        assert_eq!(restored.device_secret, saved.device_secret);
 
         // A new code for the same server keeps the device what it was.
         let second = ConnectionCode { signal_url: "wss://company.example".into(), key: new_secret(), relay: None }.encode();

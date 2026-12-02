@@ -87,6 +87,9 @@ pub fn apply_style(ctx: &egui::Context) {
         // field is outlined now, darker under the pointer and in the accent while typed into.
         // Checkboxes and radio buttons take the same outline. Buttons set their own.
         style.visuals.text_edit_bg_color = Some(SURFACE);
+        // A hand over what can be clicked, as on a web page: buttons, switches, checkboxes and
+        // the menu. Text fields keep their I-beam.
+        style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         style.visuals.selection.stroke = Stroke::new(2.0, ACCENT);
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_LINE);
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
@@ -108,7 +111,7 @@ enum Page {
     Log,
 }
 
-/// A line of feedback under a form: what was done, or why it was not.
+/// A line of feedback under a form: why something was not done. That it was is a toast.
 #[derive(Clone)]
 struct Note {
     good: bool,
@@ -116,9 +119,6 @@ struct Note {
 }
 
 impl Note {
-    fn good(text: impl Into<String>) -> Self {
-        Self { good: true, text: text.into() }
-    }
     fn bad(text: impl Into<String>) -> Self {
         Self { good: false, text: text.into() }
     }
@@ -166,7 +166,25 @@ pub struct Controller {
     tray: Option<Tray>,
     /// Set once the user has chosen to quit, so that the window may really close.
     quitting: bool,
+    /// What was last copied with a button, and when: the button says so for a moment.
+    copied: Option<(Copied, std::time::Instant)>,
+    /// A short message that something worked, shown over the window for a moment.
+    toast: Option<(String, std::time::Instant)>,
 }
+
+/// How long a toast stays, and how much of that it takes to fade out.
+const TOAST_FOR: std::time::Duration = std::time::Duration::from_millis(3000);
+const TOAST_FADE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Things a button copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Id,
+    Password,
+}
+
+/// How long a copy button says it copied.
+const COPIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Controller {
     pub fn new(link: Link, lang: Lang) -> Self {
@@ -197,6 +215,8 @@ impl Controller {
             known_sessions: None,
             tray: None,
             quitting: false,
+            copied: None,
+            toast: None,
         }
     }
 
@@ -267,6 +287,13 @@ impl Controller {
                 tray::Action::CopyId => {
                     if let Some(id) = &model.device_id {
                         ctx.copy_text(id.clone());
+                        self.copied = Some((Copied::Id, std::time::Instant::now()));
+                        // The menu has closed and the window may be hidden: say so out loud.
+                        let body = match self.lang {
+                            Lang::Ko => format!("이 PC의 ID {id}를 복사했습니다."),
+                            Lang::En => format!("Copied this machine's ID, {id}."),
+                        };
+                        notify::show("lampodesk", &body);
                     }
                 }
                 tray::Action::Quit => {
@@ -285,6 +312,62 @@ impl Controller {
 
     fn t(&self, ko: &'static str, en: &'static str) -> &'static str {
         self.lang.pick(ko, en)
+    }
+
+    /// A button that copies `text`, and says for a moment that it did, in place of its label.
+    fn copy_button(&mut self, ui: &mut Ui, what: Copied, label: &str, text: &str) {
+        let left = match self.copied {
+            Some((copied, at)) if copied == what => COPIED_FOR.saturating_sub(at.elapsed()),
+            _ => std::time::Duration::ZERO,
+        };
+        let button = if left.is_zero() {
+            quiet(label)
+        } else {
+            // Drawn again when the moment is over, to put the label back.
+            ui.ctx().request_repaint_after(left);
+            Button::new(RichText::new(self.t("복사됨", "Copied")).color(GOOD).strong())
+                .fill(GOOD_TINT)
+                .stroke(Stroke::new(1.0, GOOD))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(0.0, 40.0))
+        };
+        if ui.add(button).clicked() {
+            ui.ctx().copy_text(text.to_owned());
+            self.copied = Some((what, std::time::Instant::now()));
+        }
+    }
+
+    /// Says that something worked, over the window for a moment. What went wrong stays under
+    /// its form instead, until it is dealt with.
+    fn toast(&mut self, text: &str) {
+        self.toast = Some((text.to_owned(), std::time::Instant::now()));
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((text, at)) = &self.toast else { return };
+        let shown = at.elapsed();
+        if shown >= TOAST_FOR {
+            self.toast = None;
+            return;
+        }
+        let left = TOAST_FOR - shown;
+        let opacity = (left.as_secs_f32() / TOAST_FADE.as_secs_f32()).min(1.0);
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                Frame::new().fill(INK).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+                    ui.label(RichText::new(format!("✔  {text}")).color(Color32::WHITE));
+                });
+            });
+        // Drawn again to fade it, and to take it away.
+        if left <= TOAST_FADE {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(left - TOAST_FADE);
+        }
     }
 
     /// Files the result of the latest command under the form it belongs to.
@@ -307,24 +390,27 @@ impl Controller {
             }
             Outcome::Done(Done::SettingsSaved) => {
                 self.draft = None;
-                self.settings_note = Some(Note::good(self.t("저장했습니다.", "Saved.")));
+                self.settings_note = None;
+                self.toast(self.t("저장했습니다.", "Saved."));
             }
             Outcome::Done(Done::Enrolled) => {
                 self.connection_code.clear();
                 // The server's address changed with it; the form starts again from what is saved.
                 self.draft = None;
-                self.settings_note = Some(Note::good(self.t(
+                self.settings_note = None;
+                self.toast(self.t(
                     "연결 코드를 등록했습니다. 이제 이 서버를 씁니다.",
                     "The connection code was taken. This app now uses that server.",
-                )));
+                ));
             }
             Outcome::Done(Done::PasswordChanged) => {
                 self.new_password.clear();
                 self.new_password_again.clear();
-                self.password_note = Some(Note::good(self.t(
+                self.password_note = None;
+                self.toast(self.t(
                     "비밀번호를 바꿨습니다. 접속 중이던 뷰어는 끊겼습니다.",
                     "The password was changed. Connected viewers were disconnected.",
-                )));
+                ));
             }
             Outcome::Done(Done::PasswordGenerated(password)) => {
                 self.generated = Some(password);
@@ -405,6 +491,7 @@ impl eframe::App for Controller {
         });
 
         self.consent(ui.ctx(), &snapshot);
+        self.show_toast(ui.ctx());
     }
 }
 
@@ -765,9 +852,7 @@ impl Controller {
                     ui.label(RichText::new(&id).monospace().size(34.0));
                     ui.horizontal(|ui| {
                         pill(ui, label, fill, ink);
-                        if ui.add(quiet(self.t("ID 복사", "Copy ID"))).clicked() {
-                            ui.ctx().copy_text(id.clone());
-                        }
+                        self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), &id);
                     });
                     ui.label(RichText::new(detail).color(MUTED));
                 });
@@ -874,24 +959,16 @@ impl Controller {
         let service = snapshot.agent.as_ref().is_some_and(|a| a.mode == Mode::Service);
 
         let mut draft = self.draft.take().unwrap_or_else(|| SettingsDraft::from_settings(saved));
-        if saved.enrolled {
-            // Not editable here, so never different from what is saved: an address typed before
-            // the code was entered would otherwise have every later save refused.
-            draft.signal_url = saved.signal_url.clone();
-        }
         card(ui, |ui| {
             ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
             ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
+            ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
             if saved.enrolled {
-                // The address came with a key. Changed on its own, the key would be sent
-                // wherever the new address pointed, so it is shown and not edited.
-                ui.label(RichText::new(&saved.signal_url).monospace());
                 muted(ui, self.t(
-                    "연결 코드로 정해진 서버입니다. 다른 서버를 쓰려면 그 서버의 연결 코드를 등록하세요.",
-                    "This server was set by a connection code. To use another server, enter that server's code.",
+                    "연결 코드로 등록한 서버입니다. 주소를 바꾸면 등록한 키는 새 주소로 보내지 않고, 원래 주소로 되돌리면 다시 씁니다.",
+                    "This server was set by a connection code. At another address its key is not sent; back at this one it is used again.",
                 ));
             } else {
-                ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
                 muted(ui, self.t(
                     "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
                     "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
@@ -986,9 +1063,7 @@ impl Controller {
                     ui.label(self.t("새 비밀번호입니다. 지금만 볼 수 있습니다.", "The new password. This is the only time it is shown."));
                     ui.label(RichText::new(&generated).monospace().size(22.0));
                     ui.horizontal(|ui| {
-                        if ui.add(quiet(self.t("복사", "Copy"))).clicked() {
-                            ui.ctx().copy_text(generated.clone());
-                        }
+                        self.copy_button(ui, Copied::Password, self.t("복사", "Copy"), &generated);
                         if ui.add(quiet(self.t("확인했습니다", "I have it"))).clicked() {
                             self.generated = None;
                         }
