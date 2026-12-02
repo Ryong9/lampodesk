@@ -19,6 +19,8 @@ use crate::tray::{self, Tray};
 const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
 const SURFACE: Color32 = Color32::WHITE;
 const LINE: Color32 = Color32::from_rgb(0xD9, 0xDC, 0xE3);
+/// The outline of a field that can be typed into: dark enough to be seen on white (3:1).
+const FIELD_LINE: Color32 = Color32::from_rgb(0x8B, 0x93, 0xA4);
 const INK: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
 const MUTED: Color32 = Color32::from_rgb(0x4B, 0x52, 0x61);
 const ACCENT: Color32 = Color32::from_rgb(0x33, 0x40, 0xB8);
@@ -78,7 +80,14 @@ pub fn apply_style(ctx: &egui::Context) {
         style.visuals.panel_fill = GROUND;
         style.visuals.override_text_color = Some(INK);
         style.visuals.selection.bg_fill = ACCENT_TINT;
-        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        // egui's light theme outlines a text field only while it has focus, on a white that is
+        // the cards' white too, so a field nobody had clicked could not be seen on a card. Every
+        // field is outlined now, darker under the pointer and in the accent while typed into.
+        // Checkboxes and radio buttons take the same outline. Buttons set their own.
+        style.visuals.text_edit_bg_color = Some(SURFACE);
+        style.visuals.selection.stroke = Stroke::new(2.0, ACCENT);
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_LINE);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
         for widget in [
             &mut style.visuals.widgets.inactive,
             &mut style.visuals.widgets.hovered,
@@ -388,6 +397,7 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) {
 fn primary(text: &str) -> Button<'_> {
     Button::new(RichText::new(text).color(Color32::WHITE).strong())
         .fill(ACCENT)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 40.0))
 }
@@ -448,6 +458,7 @@ impl Controller {
             let text = if selected { RichText::new(label).color(ACCENT_DEEP).strong() } else { RichText::new(label) };
             let button = Button::new(text)
                 .fill(if selected { ACCENT_TINT } else { SURFACE })
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(8))
                 .min_size(Vec2::new(ui.available_width(), 40.0));
             if ui.add(button).clicked() {
@@ -477,6 +488,53 @@ impl Controller {
 }
 
 // ───────────────────────────── home ─────────────────────────────
+
+fn peer_id_input(ui: &mut Ui, id: &mut String) -> egui::Response {
+    let mut edit = TextEdit::singleline(id)
+        .hint_text("123-456-789")
+        .font(TextStyle::Monospace)
+        .desired_width(320.0)
+        .show(ui);
+    if edit.response.changed() {
+        // A whole ID pasted into a field that already had some of one in it takes its place,
+        // rather than running on into a number no machine has.
+        let pasted = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => model::pasted_numeric_id(text),
+                _ => None,
+            })
+        });
+        if let Some(pasted) = pasted.filter(|_| model::normalize_device_id(id).len() > 9) {
+            let end = egui::text::CCursor::new(pasted.chars().count());
+            edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            edit.state.store(ui.ctx(), edit.response.id);
+            *id = pasted;
+            ui.ctx().request_repaint();
+            return edit.response.response;
+        }
+        let grouped = model::group_id_input(id);
+        if grouped != *id {
+            if let Some(mut range) = edit.cursor_range {
+                // Keep each selection endpoint beside the same digit after regrouping.
+                // Forward Delete can step past a restored separator, as Backspace steps back.
+                let forward = ui.input(|i| i.key_pressed(egui::Key::Delete));
+                for cursor in [&mut range.primary, &mut range.secondary] {
+                    let digits = id.chars().take(cursor.index.0).filter(char::is_ascii_digit).count();
+                    let mut index = digits + digits.saturating_sub(1) / 3;
+                    if forward && grouped.as_bytes().get(index) == Some(&b'-') {
+                        index += 1;
+                    }
+                    cursor.index = index.into();
+                }
+                edit.state.cursor.set_char_range(Some(range));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            *id = grouped;
+            ui.ctx().request_repaint();
+        }
+    }
+    edit.response.response
+}
 
 impl Controller {
     fn home(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
@@ -594,7 +652,7 @@ impl Controller {
         card(ui, |ui| {
             ui.label(RichText::new(self.t("다른 PC로 접속", "Connect to another machine")).strong().size(17.0));
             ui.label(self.t("상대 PC의 ID", "The other machine's ID"));
-            ui.add(TextEdit::singleline(&mut self.peer_id).hint_text("123-456-789").font(TextStyle::Monospace).desired_width(320.0));
+            peer_id_input(ui, &mut self.peer_id);
             ui.label(self.t("접속 비밀번호", "Access password"));
             ui.add(TextEdit::singleline(&mut self.peer_password).password(true).desired_width(320.0));
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
@@ -1021,6 +1079,69 @@ mod tests {
     use lampodesk_control::{HelloReply, LogEntry, LogKind, LogReply};
 
     use super::*;
+
+    #[test]
+    fn peer_id_field_groups_typing_and_paste() {
+        use egui::Event::{Paste, Text};
+
+        fn edit(ctx: &egui::Context, id: &mut String, events: Vec<egui::Event>) {
+            let input = egui::RawInput { events, ..Default::default() };
+            ctx.run_ui(input, |ui| peer_id_input(ui, id).request_focus()).textures_delta.clear();
+        }
+
+        let ctx = egui::Context::default();
+        let mut id = String::new();
+        edit(&ctx, &mut id, vec![]);
+        for (key, expected) in [
+            ("1", "1"), ("2", "12"), ("3", "123"), ("4", "123-4"), ("5", "123-45"),
+            ("6", "123-456"), ("7", "123-456-7"), ("8", "123-456-78"), ("9", "123-456-789"),
+        ] {
+            edit(&ctx, &mut id, vec![Text(key.into())]);
+            assert_eq!(id, expected);
+        }
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        // Move just past the second separator and edit both sides of it.
+        edit(&ctx, &mut id, vec![key(egui::Key::ArrowLeft); 3]);
+        edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
+        edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
+        assert_eq!(id, "123-457-89");
+        edit(&ctx, &mut id, vec![Text("6".into())]);
+        assert_eq!(id, "123-456-789");
+        edit(&ctx, &mut id, vec![key(egui::Key::Delete)]);
+        edit(&ctx, &mut id, vec![key(egui::Key::Delete)]);
+        assert_eq!(id, "123-456-89");
+        for pasted in ["123-456-789", "123456789", "123 456 789", "office-pc"] {
+            let ctx = egui::Context::default();
+            let mut id = String::new();
+            edit(&ctx, &mut id, vec![]);
+            edit(&ctx, &mut id, vec![Paste(pasted.into())]);
+            assert_eq!(id, if pasted == "office-pc" { pasted } else { "123-456-789" });
+        }
+
+        // Typing the separator by hand does not double it.
+        let ctx = egui::Context::default();
+        let mut id = String::new();
+        edit(&ctx, &mut id, vec![]);
+        for key in ["1", "2", "3", "-", "4", "5", "6", "-", "-", "7", "8", "9"] {
+            edit(&ctx, &mut id, vec![Text(key.into())]);
+        }
+        assert_eq!(id, "123-456-789");
+
+        // A whole ID pasted over part of one, or after a whole one, replaces it.
+        for before in ["12", "123-4", "987-654-321"] {
+            let ctx = egui::Context::default();
+            let mut id = String::new();
+            edit(&ctx, &mut id, vec![]);
+            edit(&ctx, &mut id, vec![Text(before.into())]);
+            edit(&ctx, &mut id, vec![Paste("123–123–123".into())]);
+            assert_eq!(id, "123-123-123", "pasted after {before:?}");
+            // The cursor is at the end: what is typed next goes after the ID.
+            edit(&ctx, &mut id, vec![key(egui::Key::Backspace)]);
+            assert_eq!(id, "123-123-12", "pasted after {before:?}");
+        }
+    }
 
     fn entry(kind: LogKind, seconds_ago: u64) -> LogEntry {
         let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();
