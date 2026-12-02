@@ -493,9 +493,8 @@ fn switch(ui: &mut Ui, on: bool, enabled: bool, label: &str) -> bool {
 
 impl Controller {
     fn nav(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        // The menu alone: the window's title already says which app this is.
         ui.add_space(4.0);
-        ui.label(RichText::new("lampodesk").size(18.0).strong());
-        ui.add_space(14.0);
         for (page, label) in [
             (Page::Home, self.t("홈", "Home")),
             (Page::Settings, self.t("설정", "Settings")),
