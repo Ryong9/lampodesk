@@ -28,6 +28,12 @@ pub struct Frame {
 pub trait VideoDecoder {
     fn name(&self) -> &'static str;
 
+    /// Whether this is the portable software decoder, the one there is nothing to fall back
+    /// from.
+    fn is_software(&self) -> bool {
+        false
+    }
+
     /// Decodes one access unit (Annex B). Finished pictures are appended to `out`; with a
     /// low-latency stream that is exactly one per call, but a decoder is free to deliver none (it
     /// is still waiting for a keyframe) or several.
