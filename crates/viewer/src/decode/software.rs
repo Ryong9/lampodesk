@@ -22,6 +22,10 @@ impl VideoDecoder for SoftwareDecoder {
         "OpenH264 (software)"
     }
 
+    fn is_software(&self) -> bool {
+        true
+    }
+
     fn decode(&mut self, access_unit: &[u8], timestamp_us: u64, out: &mut Vec<Frame>) -> Result<()> {
         // Until the first keyframe arrives the decoder reports errors for every slice; that is
         // expected and not worth tearing the session down for.

@@ -126,12 +126,12 @@ pub fn run_decoder(
     force_software: bool,
     wake: impl Fn(),
 ) -> anyhow::Result<()> {
-    let mut decoder = decode::create_decoder(force_software)?;
+    let mut decoder = pooled(|| decode::create_decoder(force_software))?;
     *shared.decoder_name.lock().unwrap() = decoder.name();
     log::info!("decoder: {}", decoder.name());
 
     let mut out = Vec::with_capacity(2);
-    let mut consecutive_errors = 0u32;
+    let mut recovery = Recovery::default();
     // Nothing can be decoded until a keyframe with parameter sets arrives.
     let mut synced = false;
 
@@ -149,19 +149,32 @@ pub fn run_decoder(
 
         let timestamp_us = lampodesk_core::h264::parse_timing_sei(&unit.data).unwrap_or(0);
         let started = Instant::now();
-        match decoder.decode(&unit.data, timestamp_us, &mut out) {
-            Ok(()) => consecutive_errors = 0,
+        match pooled(|| decoder.decode(&unit.data, timestamp_us, &mut out)) {
+            Ok(()) => recovery.decoded(),
             Err(e) => {
-                consecutive_errors += 1;
                 log::warn!("decode error: {e:#}");
                 // The decoder's reference pictures are now suspect; only a keyframe fixes that.
                 synced = false;
                 shared.keyframe_needed.store(true, Ordering::Relaxed);
-                if consecutive_errors >= 3 {
-                    log::warn!("recreating the decoder after repeated errors");
-                    decoder = decode::create_decoder(force_software)?;
+                if let Some(software) = recovery.failed(decoder.is_software()) {
+                    let replacement = if software {
+                        log::warn!("{} keeps failing; switching to the software decoder", decoder.name());
+                        pooled(|| decode::create_decoder(true))
+                    } else {
+                        log::warn!("recreating the decoder after repeated errors");
+                        // Of the same kind: a viewer that went over to software stays there.
+                        let software = force_software || decoder.is_software();
+                        pooled(|| decode::create_decoder(software))
+                    };
+                    match replacement {
+                        // The old one goes in a pool too: tearing a platform decoder down hands
+                        // out objects of its own.
+                        Ok(replacement) => pooled(|| drop(std::mem::replace(&mut decoder, replacement))),
+                        // Without a software decoder in this build, the one there is stays.
+                        Err(e) => log::warn!("no other decoder: {e:#}"),
+                    }
                     *shared.decoder_name.lock().unwrap() = decoder.name();
-                    consecutive_errors = 0;
+                    log::info!("decoder: {}", decoder.name());
                 }
                 continue;
             }
@@ -174,5 +187,81 @@ pub fn run_decoder(
             wake();
         }
     }
+    pooled(|| drop(decoder));
     Ok(())
+}
+
+/// Runs `f` in an autorelease pool of its own. The decode thread has none and lives as long as the
+/// session, so what VideoToolbox hands out on it would otherwise pile up until the window closes.
+#[cfg(target_os = "macos")]
+fn pooled<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pooled<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// When to give up on a decoder that keeps failing, and what to put in its place.
+#[derive(Default)]
+struct Recovery {
+    /// Errors since the last access unit that decoded.
+    errors: u32,
+    /// Whether the decoder was already made anew since the last access unit that decoded.
+    renewed: bool,
+}
+
+impl Recovery {
+    /// Errors in a row that a decoder is allowed before it is replaced.
+    const ERRORS: u32 = 3;
+
+    fn decoded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Notes a failed access unit. Returns `None` to carry on with the same decoder, or whether
+    /// its replacement should be the software decoder: a platform decoder is first made anew,
+    /// which cures one that broke along the way (after sleep, say), and given up on only if the
+    /// new one fails just the same, as on a machine whose hardware cannot take this stream.
+    fn failed(&mut self, software_now: bool) -> Option<bool> {
+        self.errors += 1;
+        if self.errors < Self::ERRORS {
+            return None;
+        }
+        let to_software = self.renewed && !software_now;
+        self.errors = 0;
+        self.renewed = true;
+        Some(to_software)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fail(recovery: &mut Recovery, times: u32, software_now: bool) -> Vec<Option<bool>> {
+        (0..times).map(|_| recovery.failed(software_now)).collect()
+    }
+
+    #[test]
+    fn a_failing_platform_decoder_is_renewed_once_then_given_up_on() {
+        let mut recovery = Recovery::default();
+        assert_eq!(fail(&mut recovery, 3, false), [None, None, Some(false)], "made anew first");
+        assert_eq!(fail(&mut recovery, 3, false), [None, None, Some(true)], "then the software decoder");
+    }
+
+    #[test]
+    fn one_good_access_unit_starts_over() {
+        let mut recovery = Recovery::default();
+        fail(&mut recovery, 3, false);
+        recovery.decoded();
+        assert_eq!(fail(&mut recovery, 3, false), [None, None, Some(false)], "a decoder that worked again is not blamed");
+    }
+
+    #[test]
+    fn the_software_decoder_is_only_ever_made_anew() {
+        let mut recovery = Recovery::default();
+        assert_eq!(fail(&mut recovery, 6, true), [None, None, Some(false), None, None, Some(false)]);
+    }
 }
