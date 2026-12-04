@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use lampodesk_control::{
-    AgentState, ConsentInfo, ControlError, Event, Handler, HelloReply, LogKind, Mode, PasswordReply, Request,
+    AgentState, ConsentInfo, ControlError, Event, Handler, HelloReply, LogKind, Mode, PasswordReply, Peer, Request,
     SessionInfo, Settings, SettingsPatch, Status, PROTOCOL,
 };
 use lampodesk_core::config::{random_password, Config, MIN_PASSWORD_LEN};
@@ -28,6 +28,8 @@ pub struct Agent {
     inner: Mutex<Inner>,
     /// Told when a controller has asked the agent to end.
     shutdown: tokio::sync::Notify,
+    /// This agent runs with administrator rights. See [`Agent::admit`] for what that changes.
+    elevated: bool,
 }
 
 struct Inner {
@@ -75,7 +77,13 @@ fn reply<T: serde::Serialize>(value: T) -> Result<Value, ControlError> {
 impl Agent {
     /// Loads the configuration, creating this host's identity on first use, and starts sharing
     /// if it was on when the agent last ran.
+    #[cfg(test)]
     pub fn open(config_path: &Path, backend: Box<dyn HostBackend>) -> Result<Arc<Self>> {
+        Self::open_as(config_path, backend, false)
+    }
+
+    /// [`Agent::open`] for an agent that runs with administrator rights, or not.
+    pub fn open_as(config_path: &Path, backend: Box<dyn HostBackend>, elevated: bool) -> Result<Arc<Self>> {
         let mut config = Config::load(config_path)?;
         config.check_host_password()?;
         if config.ensure_host_identity() {
@@ -100,6 +108,7 @@ impl Agent {
                 generation: 0,
                 history,
             }),
+            elevated,
         });
         if resume {
             agent.begin();
@@ -141,7 +150,21 @@ impl Agent {
             consent_requests: inner.consents.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             mode: Mode::User,
+            elevated: self.elevated,
         }
+    }
+
+    /// The configuration the host is started with. An elevated agent receives no files: it
+    /// would write them with administrator rights into a folder that the configuration, and
+    /// the user's own settings for where Downloads is, name. Programs without those rights can
+    /// change both, and would choose where.
+    fn host_config(&self, config: &Config) -> Config {
+        let mut config = config.clone();
+        if self.elevated && config.host.allow_file_transfer {
+            log::info!("receiving files is off while the agent runs with administrator rights");
+            config.host.allow_file_transfer = false;
+        }
+        config
     }
 
     fn emit_state(&self, inner: &Inner) {
@@ -161,7 +184,7 @@ impl Agent {
             inner.sessions.clear();
             inner.registered = false;
             inner.consents.clear();
-            match self.backend.start(&inner.config, tx) {
+            match self.backend.start(&self.host_config(&inner.config), tx) {
                 Ok(()) => {
                     inner.state = AgentState::Connecting;
                     inner.detail = None;
@@ -423,6 +446,25 @@ impl Handler for Agent {
         HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: Mode::User }
     }
 
+    /// An elevated agent hands viewers the keyboard and mouse of windows that run as
+    /// administrator. Who may connect, and through which server, is then not for a program
+    /// without those rights to decide: it would get them by connecting. Those settings are
+    /// changed from an elevated client, or after going back to an agent that is not elevated.
+    /// Everything else stays open to every client of this user. The worst it can do is stop
+    /// sharing, which such a program could do to an agent without rights anyway.
+    fn admit(&self, request: &Request, peer: Peer) -> Result<(), ControlError> {
+        let decides_access =
+            matches!(request, Request::SetSettings { .. } | Request::SetPassword { .. } | Request::Enroll { .. });
+        if self.elevated && !peer.elevated && decides_access {
+            return Err(ControlError::new(
+                ControlError::NEEDS_ELEVATION,
+                "the agent runs with administrator rights, so its settings, password and server can only be changed \
+                 with administrator rights too; switch it back to normal rights to change them",
+            ));
+        }
+        Ok(())
+    }
+
     async fn handle(&self, request: Request) -> Result<Value, ControlError> {
         match request {
             Request::Status => reply(self.status()),
@@ -496,6 +538,8 @@ mod tests {
         /// Sessions the host would accept an answer for, and the answers it was given.
         asking: Vec<String>,
         answers: Vec<(String, bool)>,
+        /// Whether each start was allowed to receive files.
+        receives_files: Vec<bool>,
     }
 
     #[derive(Clone, Default)]
@@ -519,6 +563,7 @@ mod tests {
                 anyhow::bail!("no usable encoder");
             }
             calls.starts.push((config.host.password.clone(), events));
+            calls.receives_files.push(config.host.allow_file_transfer);
             Ok(())
         }
 
@@ -607,6 +652,54 @@ mod tests {
         assert_eq!((status.state, status.sharing), (AgentState::Off, false));
         assert_eq!(fake.0.lock().unwrap().stops, 1);
         cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn an_elevated_agent_keeps_who_gets_in_for_elevated_clients() {
+        let path = seeded("elevated", true);
+        let fake = Fake::default();
+        let agent = Agent::open_as(&path, Box::new(fake.clone()), true).unwrap();
+        assert!(agent.status().elevated);
+        // Files would be written with its rights into a folder others choose.
+        assert_eq!(fake.0.lock().unwrap().receives_files, [false]);
+        let saved = Config::load(&path).unwrap();
+        assert!(saved.host.allow_file_transfer, "the setting itself is left alone for the next agent");
+
+        let normal = Peer { elevated: false };
+        let admin = Peer { elevated: true };
+        let deciding = [
+            Request::SetSettings { settings: SettingsPatch { allow_input: Some(false), ..Default::default() } },
+            Request::SetPassword { password: Some("a new password".into()) },
+            Request::Enroll { code: "LD1.abc".into() },
+        ];
+        for request in &deciding {
+            assert_eq!(agent.admit(request, normal).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?}");
+            agent.admit(request, admin).unwrap();
+        }
+        // Looking, switching off, disconnecting, answering and stopping stay open to everyone.
+        for request in [
+            Request::Status,
+            Request::GetSettings,
+            Request::RecentLog,
+            Request::SetSharing { on: false },
+            Request::DisconnectSession { session: "s".into() },
+            Request::AnswerConsent { session: "s".into(), allow: false },
+            Request::Shutdown,
+        ] {
+            agent.admit(&request, normal).unwrap();
+        }
+
+        // An agent without rights has nothing of the kind to protect.
+        let plain_path = seeded("not-elevated", true);
+        let plain_fake = Fake::default();
+        let plain = Agent::open(&plain_path, Box::new(plain_fake.clone())).unwrap();
+        assert!(!plain.status().elevated);
+        assert_eq!(plain_fake.0.lock().unwrap().receives_files, [true]);
+        for request in &deciding {
+            plain.admit(request, normal).unwrap();
+        }
+        cleanup(&path);
+        cleanup(&plain_path);
     }
 
     #[cfg(unix)]

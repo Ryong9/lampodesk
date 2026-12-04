@@ -30,52 +30,81 @@ const WHEEL_DELTA: f32 = 120.0;
 const XBUTTON1: u32 = 1;
 const XBUTTON2: u32 = 2;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldInput {
+    Key(u32),
+    Button(proto::Button),
+}
+
+#[derive(Default)]
+struct HeldInputs(HashSet<HeldInput>);
+
+impl HeldInputs {
+    fn update(&mut self, input: HeldInput, down: bool, events: &[INPUT], submit: impl FnOnce(&[INPUT]) -> usize) {
+        if !down && !self.0.contains(&input) {
+            return;
+        }
+        // For a mouse button the transition is the last event, after the pointer move.
+        if submit(events) == events.len() {
+            if down {
+                self.0.insert(input);
+            } else {
+                self.0.remove(&input);
+            }
+        }
+    }
+
+    fn release_with(&mut self, submit: impl FnOnce(&[INPUT]) -> usize) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut releases = Vec::with_capacity(self.0.len());
+        for &held in &self.0 {
+            let (order, up) = match held {
+                HeldInput::Key(usb) => {
+                    let Some((scan, extended)) = scancode(usb) else { continue };
+                    let modifier = matches!(usb, 0x07_00e0..=0x07_00e7);
+                    (if modifier { 2 } else { 0 }, key_input(scan, extended, false))
+                }
+                HeldInput::Button(button) => {
+                    let (flags, data) = button_flags(button, false);
+                    (1, mouse_input(flags, 0, 0, data))
+                }
+            };
+            releases.push((order, held, up));
+        }
+        // A drag ending at button-up must still see the modifiers that were held.
+        releases.sort_unstable_by_key(|&(order, _, _)| order);
+        let events: Vec<_> = releases.iter().map(|&(_, _, up)| up).collect();
+        let sent = submit(&events);
+        for (_, held, _) in releases.into_iter().take(sent) {
+            self.0.remove(&held);
+        }
+    }
+}
+
 pub struct WinInjector {
-    held_keys: HashSet<u32>,
-    held_buttons: HashSet<i32>,
+    held: HeldInputs,
     /// Wheel motion smaller than one unit, carried over to the next event.
     wheel_remainder: (f32, f32),
 }
 
 impl WinInjector {
     pub fn new() -> Self {
-        Self { held_keys: HashSet::new(), held_buttons: HashSet::new(), wheel_remainder: (0.0, 0.0) }
-    }
-
-    fn take_releases(&mut self) -> Vec<INPUT> {
-        let mut inputs = Vec::with_capacity(self.held_keys.len() + self.held_buttons.len());
-        let mut modifiers = Vec::new();
-        for usb in self.held_keys.drain() {
-            if let Some((scan, extended)) = scancode(usb) {
-                let up = key_input(scan, extended, false);
-                if matches!(usb, 0x07_00e0..=0x07_00e7) {
-                    modifiers.push(up);
-                } else {
-                    inputs.push(up);
-                }
-            }
-        }
-        for button in self.held_buttons.drain() {
-            if let Ok(button) = proto::Button::try_from(button) {
-                let (flags, data) = button_flags(button, false);
-                inputs.push(mouse_input(flags, 0, 0, data));
-            }
-        }
-        // A drag ending at button-up must still see the modifiers that were held.
-        inputs.extend(modifiers);
-        inputs
+        Self { held: HeldInputs::default(), wheel_remainder: (0.0, 0.0) }
     }
 }
 
-fn send(inputs: &[INPUT]) {
+fn send(inputs: &[INPUT]) -> usize {
     if inputs.is_empty() {
-        return;
+        return 0;
     }
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         // Typically UIPI: the foreground window belongs to a more privileged process.
         log::debug!("SendInput delivered {sent} of {} events", inputs.len());
     }
+    sent as usize
 }
 
 fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
@@ -167,14 +196,10 @@ impl Injector for WinInjector {
     }
 
     fn mouse_button(&mut self, display: DisplayRect, button: proto::Button, down: bool, x: f32, y: f32) {
-        if down {
-            self.held_buttons.insert(button as i32);
-        } else if !self.held_buttons.remove(&(button as i32)) {
-            return;
-        }
         let (flags, data) = button_flags(button, down);
         // Position and click travel together so the click lands exactly where it was made.
-        send(&[move_input(display, x, y), mouse_input(flags, 0, 0, data)]);
+        let events = [move_input(display, x, y), mouse_input(flags, 0, 0, data)];
+        self.held.update(HeldInput::Button(button), down, &events, send);
     }
 
     fn mouse_wheel(&mut self, dx: f32, dy: f32) {
@@ -197,16 +222,11 @@ impl Injector for WinInjector {
             log::debug!("no scancode for USB key {usb:#08x}");
             return;
         };
-        if down {
-            self.held_keys.insert(usb);
-        } else if !self.held_keys.remove(&usb) {
-            return;
-        }
-        send(&[key_input(scan, extended, down)]);
+        self.held.update(HeldInput::Key(usb), down, &[key_input(scan, extended, down)], send);
     }
 
     fn release_all(&mut self) {
-        send(&self.take_releases());
+        self.held.release_with(send);
     }
 }
 
@@ -222,11 +242,15 @@ mod tests {
 
     #[test]
     fn releases_keys_then_buttons_then_left_and_right_modifiers() {
-        let mut injector = WinInjector::new();
-        injector.held_keys.insert(0x07_0004); // A
-        injector.held_keys.extend(0x07_00e0..=0x07_00e7);
-        injector.held_buttons.insert(proto::Button::Left as i32);
-        let batch = injector.take_releases();
+        let mut held = HeldInputs::default();
+        held.0.insert(HeldInput::Key(0x07_0004)); // A
+        held.0.extend((0x07_00e0..=0x07_00e7).map(HeldInput::Key));
+        held.0.insert(HeldInput::Button(proto::Button::Left));
+        let mut batch = Vec::new();
+        held.release_with(|events| {
+            batch.extend_from_slice(events);
+            events.len()
+        });
         assert_eq!(batch.len(), 10);
         assert_eq!(batch[0].r#type, INPUT_KEYBOARD);
         assert_eq!(batch[1].r#type, INPUT_MOUSE);
@@ -244,7 +268,50 @@ mod tests {
         }
         let expected: HashSet<_> = (0x07_00e0..=0x07_00e7).map(|usb| scancode(usb).unwrap()).collect();
         assert_eq!(modifiers, expected);
-        assert!(injector.take_releases().is_empty());
+        assert!(held.0.is_empty());
+    }
+
+    #[test]
+    fn blocked_input_is_not_counted_as_delivered() {
+        let mut held = HeldInputs::default();
+        let key = HeldInput::Key(0x07_0004);
+        let button = HeldInput::Button(proto::Button::Left);
+        let key_events = [INPUT::default()];
+        let mouse_events = [INPUT::default(); 2];
+        held.update(key, true, &key_events, |_| 0);
+        held.update(button, true, &mouse_events, |_| 1); // only the move succeeded
+        held.update(key, false, &key_events, |_| panic!("unmatched key up"));
+        held.update(button, false, &mouse_events, |_| panic!("unmatched button up"));
+        held.update(key, true, &key_events, |_| 1);
+        held.update(button, true, &mouse_events, |_| 2);
+        held.update(key, false, &key_events, |_| 0);
+        held.update(button, false, &mouse_events, |_| 1);
+        held.release_with(|events| {
+            assert_eq!(events.len(), 2);
+            1
+        });
+        held.release_with(|events| {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].r#type, INPUT_MOUSE);
+            1
+        });
+        held.release_with(|_| panic!("all releases were delivered"));
+    }
+
+    #[test]
+    fn blocked_repeat_does_not_forget_an_accepted_press() {
+        let mut held = HeldInputs::default();
+        let key = HeldInput::Key(0x07_00e6);
+        let events = [INPUT::default()];
+        let mut submitted = Vec::new();
+        for (down, delivered) in [(true, 1), (true, 0), (true, 1), (false, 1)] {
+            held.update(key, down, &events, |_| {
+                submitted.push(down);
+                delivered
+            });
+        }
+        assert_eq!(submitted, [true, true, true, false]);
+        held.release_with(|_| panic!("key was already released"));
     }
 
     #[test]

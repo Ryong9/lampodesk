@@ -14,6 +14,7 @@ members = [
     "crates/icon",
     "crates/enroll",
     "crates/relay",
+    "crates/service-ipc",
 ]
 
 [workspace.package]

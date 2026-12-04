@@ -12,10 +12,25 @@ use crate::wire::*;
 /// rather than allowed to pile up events in the agent's memory.
 const OUTGOING_QUEUE: usize = 256;
 
+/// Who is on the other end of a control connection. The transport has already made sure it is
+/// this user; this is what else is known about it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Peer {
+    /// The client runs with administrator rights. On Windows: its token's integrity level is
+    /// high or above, as it is for an app started with "Run as administrator". Always false on
+    /// other systems.
+    pub elevated: bool,
+}
+
 /// What the agent does with requests. `hello` and `subscribe` are handled by the connection.
 #[async_trait::async_trait]
 pub trait Handler: Send + Sync + 'static {
     fn hello(&self) -> HelloReply;
+    /// Whether `peer` may make `request` at all, asked before [`Handler::handle`]. Everything is
+    /// allowed unless the agent says otherwise.
+    fn admit(&self, _request: &Request, _peer: Peer) -> Result<(), ControlError> {
+        Ok(())
+    }
     async fn handle(&self, request: Request) -> Result<Value, ControlError>;
     fn events(&self) -> broadcast::Receiver<Event>;
 }
@@ -33,7 +48,7 @@ pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::i
 }
 
 /// Serves one controller until it disconnects or breaks the protocol.
-pub async fn serve_connection<S>(stream: S, handler: Arc<dyn Handler>)
+pub async fn serve_connection<S>(stream: S, handler: Arc<dyn Handler>, peer: Peer)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -108,7 +123,10 @@ where
                 }
                 Ok(json!({}))
             }
-            Ok(request) => handler.handle(request).await,
+            Ok(request) => match handler.admit(&request, peer) {
+                Ok(()) => handler.handle(request).await,
+                Err(refused) => Err(refused),
+            },
         };
         if out.send(encode_response(id, &result)).await.is_err() {
             break;

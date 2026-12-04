@@ -34,7 +34,14 @@ tray-icon = "0.27"
 
 # Toast notifications, and the registry entry that names where they come from.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_Registry"] }
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_System_Registry",
+    # Starting the agent as administrator.
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # To make the controller the active application when its window has to come to the front.
 [target.'cfg(target_os = "macos")'.dependencies]

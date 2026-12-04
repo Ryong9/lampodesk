@@ -74,37 +74,53 @@ mod imp {
         Ok(listener)
     }
 
-    pub(super) async fn serve(endpoint: &Path, handler: Arc<dyn Handler>) -> Result<()> {
+    /// Only Windows tells clients with administrator rights apart.
+    pub(super) fn elevated() -> bool {
+        false
+    }
+
+    pub(super) struct Listener {
+        listener: UnixListener,
+    }
+
+    pub(super) async fn listen(endpoint: &Path) -> Result<Listener> {
         let listener = bind(endpoint).await?;
-        let owner = me();
         log::info!("control channel on {}", endpoint.display());
-        loop {
-            // A failed accept is the system being short of something. That passes; ending here
-            // would end the agent, and with it the sharing it runs.
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
-                Err(e) => {
-                    log::warn!("could not accept a control connection: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    continue;
+        Ok(Listener { listener })
+    }
+
+    impl Listener {
+        pub(super) async fn serve(self, handler: Arc<dyn Handler>) -> Result<()> {
+            let Listener { listener } = self;
+            let owner = me();
+            loop {
+                // A failed accept is the system being short of something. That passes; ending
+                // here would end the agent, and with it the sharing it runs.
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        log::warn!("could not accept a control connection: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
+                // The file mode already keeps other users out; this also covers a socket that
+                // was somehow made reachable to them.
+                match stream.peer_cred() {
+                    Ok(peer) if peer.uid() == owner => {}
+                    Ok(peer) => {
+                        log::warn!("refused a control connection from uid {}", peer.uid());
+                        continue;
+                    }
+                    // Usually a client that hung up straight away, such as a second agent
+                    // checking whether this one is alive.
+                    Err(e) => {
+                        log::debug!("dropped a control connection whose peer could not be identified: {e}");
+                        continue;
+                    }
                 }
-            };
-            // The file mode already keeps other users out; this also covers a socket that was
-            // somehow made reachable to them.
-            match stream.peer_cred() {
-                Ok(peer) if peer.uid() == owner => {}
-                Ok(peer) => {
-                    log::warn!("refused a control connection from uid {}", peer.uid());
-                    continue;
-                }
-                // Usually a client that hung up straight away, such as a second agent checking
-                // whether this one is alive.
-                Err(e) => {
-                    log::debug!("dropped a control connection whose peer could not be identified: {e}");
-                    continue;
-                }
+                tokio::spawn(crate::serve_connection(stream, handler.clone(), crate::Peer::default()));
             }
-            tokio::spawn(crate::serve_connection(stream, handler.clone()));
         }
     }
 
@@ -137,10 +153,11 @@ mod imp {
         SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, RevertToSelf, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, RevertToSelf, TokenIntegrityLevel, TokenUser,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     };
-    use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, ImpersonateNamedPipeClient};
     use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
     use super::*;
@@ -207,29 +224,68 @@ mod imp {
         unsafe { text.to_string() }.context("the SID is not valid UTF-16")
     }
 
-    /// The SID of the user a token belongs to.
-    fn token_user_sid(token: HANDLE) -> Result<String> {
+    /// One piece of what a token says about itself, in a buffer aligned for any of its structures.
+    fn token_information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
         let mut needed = 0u32;
         unsafe {
             // The first call only reports the size.
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            let _ = GetTokenInformation(token, class, None, 0, &mut needed);
         }
         if needed == 0 {
             bail!("GetTokenInformation did not report a size");
         }
-        // u64 storage keeps the buffer aligned for TOKEN_USER.
         let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-        unsafe { GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr().cast()), needed, &mut needed) }
+        unsafe { GetTokenInformation(token, class, Some(buffer.as_mut_ptr().cast()), needed, &mut needed) }
             .context("GetTokenInformation")?;
+        Ok(buffer)
+    }
+
+    /// The SID of the user a token belongs to.
+    fn token_user_sid(token: HANDLE) -> Result<String> {
+        let buffer = token_information(token, TokenUser)?;
         let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
         sid_to_string(user.User.Sid)
     }
 
-    fn current_user_sid() -> Result<String> {
+    /// The integrity level at which elevated programs run. User Interface Privilege Isolation
+    /// keeps a program below it from sending input to their windows.
+    const HIGH_INTEGRITY: u32 = 0x3000;
+
+    /// Whether a token runs at high integrity or above: an elevated administrator, or a service.
+    fn token_is_elevated(token: HANDLE) -> Result<bool> {
+        let buffer = token_information(token, TokenIntegrityLevel)?;
+        let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+        let sid = label.Label.Sid;
+        // The level is the last sub-authority of the label's SID.
+        let level = unsafe {
+            let count = *GetSidSubAuthorityCount(sid);
+            if count == 0 {
+                bail!("the integrity label has no level");
+            }
+            *GetSidSubAuthority(sid, u32::from(count) - 1)
+        };
+        Ok(level >= HIGH_INTEGRITY)
+    }
+
+    fn process_token() -> Result<Handle> {
         let mut token = HANDLE::default();
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.context("OpenProcessToken")?;
-        let token = Handle(token);
-        token_user_sid(token.0)
+        Ok(Handle(token))
+    }
+
+    fn current_user_sid() -> Result<String> {
+        token_user_sid(process_token()?.0)
+    }
+
+    /// Whether this process runs with administrator rights.
+    pub(super) fn elevated() -> bool {
+        match process_token().and_then(|token| token_is_elevated(token.0)) {
+            Ok(elevated) => elevated,
+            Err(e) => {
+                log::warn!("could not tell whether this process is elevated; taking it as not: {e:#}");
+                false
+            }
+        }
     }
 
     /// The security descriptor of the agent's pipe: owned by this user, and nobody else may open
@@ -273,20 +329,23 @@ mod imp {
     /// A client has to connect with at least identification-level impersonation for this to
     /// work, which is what `open` below does. One that connects anonymously (the default in
     /// some libraries) cannot be identified and is dropped.
-    fn client_user_sid(pipe: &NamedPipeServer) -> Result<String> {
+    ///
+    /// Also says whether the client runs elevated, which an elevated agent needs to know: a
+    /// program without administrator rights must not decide what it does with them.
+    fn client_identity(pipe: &NamedPipeServer) -> Result<(String, bool)> {
         let handle = HANDLE(pipe.as_raw_handle());
         unsafe { ImpersonateNamedPipeClient(handle) }.context("ImpersonateNamedPipeClient")?;
-        let sid = (|| {
+        let identity = (|| {
             let mut token = HANDLE::default();
             unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.context("OpenThreadToken")?;
             let token = Handle(token);
-            token_user_sid(token.0)
+            Ok((token_user_sid(token.0)?, token_is_elevated(token.0)?))
         })();
         if unsafe { RevertToSelf() }.is_err() {
             // This thread would keep acting as the client. Nothing sensible can run after that.
             std::process::abort();
         }
-        sid
+        identity
     }
 
     /// Checks that the pipe a client just opened belongs to this user. Any local process can
@@ -338,11 +397,18 @@ mod imp {
         Ok(pipe)
     }
 
-    pub(super) async fn serve(endpoint: &Path, handler: Arc<dyn Handler>) -> Result<()> {
+    pub(super) struct Listener {
+        name: String,
+        me: String,
+        security: Security,
+        listening: NamedPipeServer,
+    }
+
+    pub(super) async fn listen(endpoint: &Path) -> Result<Listener> {
         let name = pipe_name(endpoint)?;
         let me = current_user_sid()?;
         let security = Security::for_user(&me)?;
-        let mut listening = match security.create(&name, true) {
+        let listening = match security.create(&name, true) {
             Ok(pipe) => pipe,
             Err(e) => {
                 // The name is taken. By an agent of ours, if its pipe passes the owner check.
@@ -353,30 +419,45 @@ mod imp {
             }
         };
         log::info!("control channel on {name} (for {})", endpoint.display());
-        loop {
-            listening.connect().await.context("accepting a control connection")?;
-            // Open the next instance before serving this one, so the name never disappears.
-            let next = security.create(&name, false).context("opening the next control pipe instance")?;
-            let connected = std::mem::replace(&mut listening, next);
-            match client_user_sid(&connected) {
-                Ok(peer) if peer == me => {}
-                Ok(peer) => {
-                    log::warn!("refused a control connection from {peer}");
-                    continue;
-                }
-                // Usually a client that hung up straight away, such as a second agent checking
-                // whether this one is alive.
-                Err(e) => {
-                    log::debug!("dropped a control connection whose peer could not be identified: {e:#}");
-                    continue;
-                }
+        Ok(Listener { name, me, security, listening })
+    }
+
+    impl Listener {
+        pub(super) async fn serve(self, handler: Arc<dyn Handler>) -> Result<()> {
+            let Listener { name, me, security, mut listening } = self;
+            loop {
+                listening.connect().await.context("accepting a control connection")?;
+                // Open the next instance before serving this one, so the name never disappears.
+                let next = security.create(&name, false).context("opening the next control pipe instance")?;
+                let connected = std::mem::replace(&mut listening, next);
+                let elevated = match client_identity(&connected) {
+                    Ok((peer, elevated)) if peer == me => elevated,
+                    Ok((peer, _)) => {
+                        log::warn!("refused a control connection from {peer}");
+                        continue;
+                    }
+                    // Usually a client that hung up straight away, such as a second agent
+                    // checking whether this one is alive.
+                    Err(e) => {
+                        log::debug!("dropped a control connection whose peer could not be identified: {e:#}");
+                        continue;
+                    }
+                };
+                tokio::spawn(crate::serve_connection(connected, handler.clone(), crate::Peer { elevated }));
             }
-            tokio::spawn(crate::serve_connection(connected, handler.clone()));
         }
     }
 
     pub(super) async fn connect(endpoint: &Path) -> Result<Client> {
         Client::over(open(endpoint).await?).await
+    }
+
+    pub(super) async fn agent_process_id(endpoint: &Path) -> Result<u32> {
+        let pipe = open(endpoint).await?;
+        let mut id = 0u32;
+        unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut id) }
+            .context("GetNamedPipeServerProcessId")?;
+        Ok(id)
     }
 
     /// The pipe's access control as SDDL text, for the tests.
@@ -408,8 +489,20 @@ mod imp {
 
     use super::*;
 
-    pub(super) async fn serve(_endpoint: &Path, _handler: Arc<dyn Handler>) -> Result<()> {
+    pub(super) fn elevated() -> bool {
+        false
+    }
+
+    pub(super) struct Listener;
+
+    pub(super) async fn listen(_endpoint: &Path) -> Result<Listener> {
         bail!("the control channel is not implemented on this platform")
+    }
+
+    impl Listener {
+        pub(super) async fn serve(self, _handler: Arc<dyn Handler>) -> Result<()> {
+            bail!("the control channel is not implemented on this platform")
+        }
     }
 
     pub(super) async fn connect(_endpoint: &Path) -> Result<Client> {
@@ -417,15 +510,50 @@ mod imp {
     }
 }
 
+/// Whether this process runs with administrator rights: on Windows, elevated (high integrity
+/// or above). Always false elsewhere.
+pub fn elevated() -> bool {
+    imp::elevated()
+}
+
+/// The agent's end of the control channel, taken but not yet served.
+pub struct Listener(imp::Listener);
+
+/// Takes `endpoint` for this agent. Fails straight away if another agent already owns it, so
+/// that a second agent finds out before it does anything else, such as registering this
+/// machine with the signaling server under the first one's ID.
+pub async fn listen(endpoint: &Path) -> Result<Listener> {
+    imp::listen(endpoint).await.map(Listener)
+}
+
+impl Listener {
+    /// Serves controllers until it fails.
+    pub async fn serve(self, handler: Arc<dyn Handler>) -> Result<()> {
+        self.0.serve(handler).await
+    }
+}
+
 /// Listens on `endpoint` and serves controllers until it fails. Returns an error straight away
 /// if another agent already owns the endpoint.
 pub async fn serve(endpoint: &Path, handler: Arc<dyn Handler>) -> Result<()> {
-    imp::serve(endpoint, handler).await
+    listen(endpoint).await?.serve(handler).await
 }
 
 /// Connects to the agent listening on `endpoint`.
 pub async fn connect(endpoint: &Path) -> Result<Client> {
     imp::connect(endpoint).await
+}
+
+/// The process ID of this user's agent listening on `endpoint`. Windows only: it is how an
+/// agent takes over from one too old to be asked to stop.
+pub async fn agent_process_id(endpoint: &Path) -> Result<u32> {
+    #[cfg(windows)]
+    return imp::agent_process_id(endpoint).await;
+    #[cfg(not(windows))]
+    {
+        let _ = endpoint;
+        anyhow::bail!("only Windows tells which process serves the control channel")
+    }
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -546,6 +674,61 @@ mod tests {
         assert!(name.starts_with(&format!(r"\\.\pipe\lampodesk-agent-{me}-")), "{name}");
         assert_ne!(name, imp::pipe_name(&endpoint("other")).unwrap());
         assert_eq!(name, imp::pipe_name(Path::new(&path.to_string_lossy().to_uppercase().replace('\\', "/"))).unwrap());
+    }
+
+    /// Remembers whether the last client it was asked about was elevated, and refuses
+    /// `set_sharing` from one that is not.
+    struct Gatekeeper {
+        events: broadcast::Sender<Event>,
+        seen: std::sync::Mutex<Option<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Handler for Gatekeeper {
+        fn hello(&self) -> HelloReply {
+            HelloReply { protocol: PROTOCOL, agent_version: "test".into(), mode: Mode::User }
+        }
+
+        fn admit(&self, request: &Request, peer: crate::Peer) -> Result<(), ControlError> {
+            *self.seen.lock().unwrap() = Some(peer.elevated);
+            match request {
+                Request::SetSharing { .. } if !peer.elevated => Err(ControlError::new(ControlError::NEEDS_ELEVATION, "no")),
+                _ => Ok(()),
+            }
+        }
+
+        async fn handle(&self, _request: Request) -> Result<Value, ControlError> {
+            Ok(json!({}))
+        }
+
+        fn events(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_is_told_whether_a_client_runs_elevated_and_may_refuse_it() {
+        let path = endpoint("peer");
+        clean(&path);
+        let gate = Arc::new(Gatekeeper { events: broadcast::channel(4).0, seen: Default::default() });
+        // Taken before it is served: a second agent is refused from that moment on.
+        let listener = listen(&path).await.unwrap();
+        let refused = listen(&path).await.err().expect("the endpoint is taken");
+        assert!(refused.to_string().contains("already running"), "{refused:#}");
+        let handler: Arc<dyn Handler> = gate.clone();
+        let _agent = tokio::spawn(listener.serve(handler));
+
+        let client = connect(&path).await.unwrap();
+        client.request(Request::Status).await.unwrap();
+        // This test runs as whatever it was started as; the agent must see the same.
+        assert_eq!(*gate.seen.lock().unwrap(), Some(elevated()));
+        let asked = client.set_sharing(true).await;
+        if elevated() {
+            asked.unwrap();
+        } else {
+            assert_eq!(asked.unwrap_err().code, ControlError::NEEDS_ELEVATION);
+        }
+        clean(&path);
     }
 
     #[cfg(unix)]

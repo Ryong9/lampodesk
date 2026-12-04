@@ -391,6 +391,7 @@ mod tests {
                 consent_requests: Vec::new(),
                 agent_version: "0.1.0".into(),
                 mode: Mode::User,
+                elevated: false,
             }),
             ..Snapshot::default()
         }

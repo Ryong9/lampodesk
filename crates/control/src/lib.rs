@@ -26,8 +26,8 @@ mod wire;
 pub mod viewer_progress;
 
 pub use client::Client;
-pub use local::{connect, default_endpoint, serve};
-pub use server::{serve_connection, Handler};
+pub use local::{agent_process_id, connect, default_endpoint, elevated, listen, serve, Listener};
+pub use server::{serve_connection, Handler, Peer};
 pub use wire::*;
 
 /// Prefix of the agent's diagnostic when its backend failed before it could use signaling.

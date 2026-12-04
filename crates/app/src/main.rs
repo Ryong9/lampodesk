@@ -29,40 +29,43 @@ fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     // `--start-agent` (what Windows runs at login, see `autostart`) starts the agent out of sight
-    // and ends without opening a window.
+    // and ends without opening a window. With normal rights: nobody is there to answer Windows'
+    // prompt for more, and with the switch on the controller asks for them when it is opened.
     if std::env::args().skip(1).any(|arg| arg == autostart::START_AGENT) {
-        if let Err(e) = launch::start_agent() {
+        if let Err(e) = launch::start_agent(launch::Rights::Normal) {
             log::error!("{e:#}");
             std::process::exit(1);
         }
         return Ok(());
     }
     // `--endpoint PATH` points the controller at an agent somewhere other than the default place.
-    // `--agent-config PATH`, for tests, has the agent this window starts use that configuration
-    // and that endpoint; without it the agent beside this program is started as it is.
+    // The agents it starts are given that place too, so that it starts the one it talks to.
+    // `--agent-config PATH`, for tests, has the agents this window starts use that configuration,
+    // and the endpoint this window uses; without either the agent beside this program is started
+    // as it is.
     let mut args = std::env::args().skip(1);
-    let mut endpoint = lampodesk_control::default_endpoint();
+    // Where to look for the agent when no `--endpoint` says otherwise.
+    #[allow(unused_mut)]
+    let mut fallback = lampodesk_control::default_endpoint();
     // Finder starts the controller directly. A bundle using a separate agent profile
     // can supply its socket in Info.plist's LSEnvironment without a launcher script.
     #[cfg(target_os = "macos")]
     if let Some(path) = std::env::var_os("LAMPODESK_CONTROLLER_ENDPOINT").filter(|p| !p.is_empty()) {
-        endpoint = path.into();
+        fallback = path.into();
     }
-    let mut agent_config = None;
+    let mut place = launch::AgentPlace::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--endpoint" => {
-                if let Some(path) = args.next() {
-                    endpoint = path.into();
-                }
-            }
-            "--agent-config" => agent_config = args.next(),
+            "--endpoint" => place.endpoint = args.next().map(Into::into),
+            "--agent-config" => place.config = args.next().map(Into::into),
             _ => {}
         }
     }
-    if let Some(config) = agent_config {
-        launch::set_agent_args(vec!["--config".into(), config.into(), "--endpoint".into(), endpoint.clone().into_os_string()]);
+    let endpoint = place.endpoint.clone().unwrap_or(fallback);
+    if place.config.is_some() {
+        place.endpoint = Some(endpoint.clone());
     }
+    launch::set_agent_place(place);
     autostart::refresh();
     // The controller is a window and an icon; it stays up for weeks.
     lampodesk_guard::watch("lampodesk", 1536);

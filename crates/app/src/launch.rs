@@ -109,24 +109,159 @@ fn error_line(line: &str) -> Option<&str> {
     line.trim().strip_prefix("Error: ").map(str::trim).filter(|message| !message.is_empty())
 }
 
-/// Arguments for the agent this window starts, when it is not to be started as it is.
-static AGENT_ARGS: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
-
-pub fn set_agent_args(args: Vec<std::ffi::OsString>) {
-    let _ = AGENT_ARGS.set(args);
+/// Where the agents this controller starts keep their control channel and configuration, when
+/// it was told other than the defaults.
+#[derive(Debug, Clone, Default)]
+pub struct AgentPlace {
+    pub endpoint: Option<PathBuf>,
+    pub config: Option<PathBuf>,
 }
 
-/// Starts the agent in the background. It keeps running after the controller closes.
-pub fn start_agent() -> Result<()> {
+static AGENT_PLACE: std::sync::OnceLock<AgentPlace> = std::sync::OnceLock::new();
+
+/// Sets, once, where the agents this controller starts are to live.
+pub fn set_agent_place(place: AgentPlace) {
+    let _ = AGENT_PLACE.set(place);
+}
+
+/// The arguments that put an agent in the place this controller looks for it, followed by
+/// `command`.
+fn agent_args(command: &[&str]) -> Vec<std::ffi::OsString> {
+    let place = AGENT_PLACE.get().cloned().unwrap_or_default();
+    let mut args = Vec::new();
+    for (flag, path) in [("--config", place.config), ("--endpoint", place.endpoint)] {
+        if let Some(path) = path {
+            args.push(flag.into());
+            args.push(path.into_os_string());
+        }
+    }
+    args.extend(command.iter().map(Into::into));
+    args
+}
+
+/// Starts the agent in the background, with the rights given. It keeps running after the
+/// controller closes. Like [`restart_agent`], `Ok(false)` means the user said no to Windows'
+/// prompt for administrator rights and nothing was started; call it off the window's thread.
+pub fn start_agent(rights: Rights) -> Result<bool> {
+    match rights {
+        Rights::Normal => spawn_agent(&agent_args(&[])).map(|()| true),
+        // Taking over is the same as starting when no agent runs, and settles the one that may
+        // have come up meanwhile.
+        Rights::Administrator => restart_agent(rights),
+    }
+}
+
+/// Whether the user wants the agent run as administrator: the switch on the settings page. Its
+/// file sits with the agent's control channel, so a controller pointed at another agent has a
+/// switch of its own. It is this controller's preference, not the agent's configuration: an
+/// elevated agent does not take changes to its configuration from this window.
+///
+/// Any program running as this user can write it. All that gets anyone is Windows asking the
+/// user for administrator rights the next time the agent starts.
+fn preference_path() -> PathBuf {
+    let endpoint = AGENT_PLACE.get().and_then(|place| place.endpoint.clone()).unwrap_or_else(lampodesk_control::default_endpoint);
+    let dir = endpoint.parent().map(Path::to_path_buf).unwrap_or_default();
+    dir.join("agent-as-administrator")
+}
+
+pub fn wants_administrator() -> bool {
+    cfg!(windows) && preference_path().exists()
+}
+
+pub fn set_wants_administrator(on: bool) -> Result<()> {
+    let path = preference_path();
+    if on {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(&path, "The controller starts the agent as administrator while this file exists.\n")
+            .with_context(|| format!("writing {}", path.display()))
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", path.display())),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn spawn_agent(args: &[std::ffi::OsString]) -> Result<()> {
     let program = sibling("lampodesk-agent");
     in_background(&mut Command::new(&program))
-        .args(AGENT_ARGS.get().map(Vec::as_slice).unwrap_or_default())
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?;
     Ok(())
+}
+
+/// The arguments of an agent that takes over from the one that runs.
+const REPLACE_ARGS: [&str; 2] = ["run", "--replace"];
+
+/// How an agent that takes over from the running one is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rights {
+    /// As this user, like the agent started any other way.
+    Normal,
+    /// As administrator, after Windows has asked the user (UAC).
+    Administrator,
+}
+
+/// Starts an agent that asks the running one to stop and takes its place, with the rights
+/// given. With administrator rights this waits until the user has answered Windows' prompt, so
+/// call it off the window's thread. `Ok(false)` means the user said no there; nothing was
+/// started and the running agent goes on as it was.
+pub fn restart_agent(rights: Rights) -> Result<bool> {
+    let args = agent_args(&REPLACE_ARGS);
+    match rights {
+        Rights::Normal => spawn_agent(&args).map(|()| true),
+        Rights::Administrator => start_elevated(&sibling("lampodesk-agent"), &command_line(&args)),
+    }
+}
+
+/// Arguments as one Windows command line: each in quotes. A path cannot contain a quote, and
+/// none of these ends in a backslash, the two things that would need more.
+fn command_line(args: &[std::ffi::OsString]) -> String {
+    args.iter().map(|arg| format!("\"{}\"", arg.to_string_lossy())).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(windows)]
+fn start_elevated(program: &Path, args: &str) -> Result<bool> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let (verb, file, parameters) = (HSTRING::from("runas"), HSTRING::from(program.as_os_str()), HSTRING::from(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        // The agent has no window of its own; this keeps its console from showing.
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => {
+            if !info.hProcess.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(info.hProcess);
+                }
+            }
+            Ok(true)
+        }
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
+        Err(e) => Err(anyhow::anyhow!(e)).with_context(|| format!("starting {} as administrator", program.display())),
+    }
+}
+
+/// Only Windows has a prompt to run a program as administrator.
+#[cfg(not(windows))]
+fn start_elevated(_program: &Path, _args: &str) -> Result<bool> {
+    anyhow::bail!("running the agent as administrator is only possible on Windows")
 }
 
 #[cfg(test)]
@@ -147,6 +282,29 @@ mod tests {
         );
         assert_eq!(error_line("14:17:46.920Z INFO  lampodesk_viewer::session: connection connected"), None);
         assert_eq!(error_line("Error: "), None);
+    }
+
+    #[test]
+    fn an_agent_started_as_administrator_gets_its_arguments_quoted() {
+        let args: Vec<std::ffi::OsString> =
+            ["--config", r"C:\Users\A B\config.toml", "run", "--replace"].iter().map(Into::into).collect();
+        assert_eq!(command_line(&args), r#""--config" "C:\Users\A B\config.toml" "run" "--replace""#);
+    }
+
+    #[test]
+    fn the_switch_is_kept_next_to_the_agents_control_channel() {
+        let dir = std::env::temp_dir().join(format!("lampodesk-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_agent_place(AgentPlace { endpoint: Some(dir.join("agent.sock")), config: None });
+        assert_eq!(preference_path(), dir.join("agent-as-administrator"));
+        assert!(!wants_administrator());
+        set_wants_administrator(true).unwrap();
+        // Only Windows has administrator rights to ask for.
+        assert_eq!(wants_administrator(), cfg!(windows));
+        set_wants_administrator(false).unwrap();
+        set_wants_administrator(false).unwrap();
+        assert!(!wants_administrator());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
