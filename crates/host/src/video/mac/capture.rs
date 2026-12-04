@@ -298,6 +298,19 @@ impl Drop for Capture {
         unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&completion)) };
         if answered.recv_timeout(STOP_TIMEOUT).is_err() {
             log::warn!("the system did not confirm that screen capture stopped");
+            // The stream may still be running and may still call the receiver on its queue.
+            // Both are kept alive for good rather than freed under it: a few bytes, against a
+            // call into freed memory. The receiver drops what arrives, since `closed` is set.
+            std::mem::forget(self._receiver.clone());
+            std::mem::forget(self._queue.clone());
+            return;
+        }
+        // Stopped: the stream lets go of the receiver before it is freed.
+        // SAFETY: the receiver was added for this type in `start` and is alive for the call.
+        if let Err(e) =
+            unsafe { self.stream.removeStreamOutput_type_error(ProtocolObject::from_ref(&*self._receiver), SCStreamOutputType::Screen) }
+        {
+            log::debug!("could not detach the capture's receiver: {}", describe(&e));
         }
     }
 }

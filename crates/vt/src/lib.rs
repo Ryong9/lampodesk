@@ -5,7 +5,7 @@
 //! nothing that needs a C toolchain, so it can be type-checked from any host with
 //! `cargo check -p lampodesk-vt --target aarch64-apple-darwin`.
 //!
-//! The viewer falls back to the software decoder if the decoder here reports an error, and
+//! The viewer falls back to the software decoder if the decoder here keeps failing, and
 //! `--software-decoder` bypasses it entirely. The host has no such fallback: see [`Encoder::new`].
 
 #![cfg(target_os = "macos")]
@@ -80,6 +80,9 @@ impl Decoder {
 
     /// Decodes one Annex B access unit and returns the pictures it produced (normally one).
     pub fn decode(&mut self, access_unit: &[u8], timestamp_us: u64) -> Result<Vec<Picture>> {
+        // Whatever a failed call left behind is not this call's to hand back.
+        self.sink.pictures.clear();
+        self.sink.error = None;
         // Parameter sets travel in band with every keyframe; a change means a new stream.
         let (mut sps, mut pps) = (None, None);
         for nal in nal_units(access_unit) {
@@ -152,7 +155,6 @@ impl Decoder {
             check(status, "CMSampleBufferCreateReady")?;
             let sample = Owned(sample.cast());
 
-            self.sink.error = None;
             let mut info_flags = 0u32;
             // No asynchronous-decompression flag: the callback has run by the time this returns.
             let status = VTDecompressionSessionDecodeFrame(
@@ -162,6 +164,11 @@ impl Decoder {
                 timestamp_us as usize as *mut c_void,
                 &mut info_flags,
             );
+            if matches!(status, K_VT_INVALID_SESSION_ERR | K_VT_VIDEO_DECODER_MALFUNCTION_ERR) {
+                // The system has given up on this session (after sleep, or a GPU switch). The
+                // next keyframe makes a new one, rather than going on feeding a dead one.
+                self.session = None;
+            }
             check(status, "VTDecompressionSessionDecodeFrame")?;
         }
 
@@ -247,6 +254,11 @@ impl Drop for Owned {
         }
     }
 }
+
+/// `kVTInvalidSessionErr`: the session is gone and cannot be used again.
+const K_VT_INVALID_SESSION_ERR: OSStatus = -12903;
+/// `kVTVideoDecoderMalfunctionErr`: the decoder behind the session has failed.
+const K_VT_VIDEO_DECODER_MALFUNCTION_ERR: OSStatus = -12911;
 
 fn check(status: OSStatus, what: &str) -> Result<()> {
     if status == 0 {

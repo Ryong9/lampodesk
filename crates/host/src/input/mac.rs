@@ -351,10 +351,15 @@ impl MacInjector {
     fn post_key(&mut self, virtual_key: u16, down: bool, flags: u64, modifier: bool, repeat: bool) {
         post(unsafe { CGEventCreateKeyboardEvent(self.source.0, virtual_key, down) }, |event| unsafe {
             if modifier {
-                // A modifier is not a key going down or up but the flags changing.
+                // A modifier is not a key going down or up but the flags changing, and the
+                // flags say which: they are set even when they say none is held.
                 CGEventSetType(event, FLAGS_CHANGED);
+                CGEventSetFlags(event, flags);
+            } else {
+                // Any other key goes like a mouse event: "no modifiers" would also let go of
+                // one the person at this Mac is holding.
+                set_held_flags(event, flags);
             }
-            CGEventSetFlags(event, flags);
             if repeat {
                 CGEventSetIntegerValueField(event, FIELD_AUTOREPEAT, 1);
             }

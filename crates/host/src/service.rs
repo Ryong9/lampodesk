@@ -22,6 +22,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const DENIED_RETRY: Duration = Duration::from_secs(300);
 /// How long the signaling server has to answer a registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Sessions at once, authenticated or not. The signaling server allows four per host; this
+/// holds even when a server does not.
+const MAX_SESSIONS: usize = 8;
 
 /// Runs until the host is stopped. Network trouble is retried with backoff; only errors that
 /// retrying cannot fix (the server refusing this host's identity) end the loop with an error.
@@ -121,6 +124,14 @@ async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
                 // be disconnected by name.
                 if sessions.contains_key(&session) {
                     log::warn!("[{session}] the signaling server introduced a session that is already running; ignored");
+                    continue;
+                }
+                // Each session holds a peer connection, its sockets included, for up to the
+                // authentication timeout before anyone has said a word. Someone who only knows
+                // this machine's ID could otherwise run it out of sockets.
+                if sessions.len() >= MAX_SESSIONS {
+                    log::warn!("[{session}] turned away: {MAX_SESSIONS} sessions are already open");
+                    let _ = tx.send(SignalMsg::Bye { session });
                     continue;
                 }
                 let (to_session, from_viewer) = mpsc::unbounded_channel();

@@ -39,6 +39,55 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once. Further ones are turned away, which keeps the server inside the
 /// number of sockets the system allows a process: running out of those used to end it.
 const MAX_CONNECTIONS: usize = 512;
+/// Machines the server remembers the owner of. Nothing is ever forgotten, and every new one
+/// rewrites the whole state file, so without a limit whoever may register could make both grow
+/// without end.
+const MAX_OWNERS: usize = 10_000;
+/// Files the server keeps open besides its connections: listeners, the key and state files,
+/// the log.
+const FILES_BESIDES_CONNECTIONS: usize = 64;
+
+/// How many connections to serve at once: [`MAX_CONNECTIONS`], or fewer when the system will not
+/// let this process open that many files. macOS starts a process with 256, below the cap, so the
+/// limit is raised first; without that the server would run out of sockets before the cap ever
+/// turned anyone away.
+fn connection_cap() -> usize {
+    let wanted = MAX_CONNECTIONS + FILES_BESIDES_CONNECTIONS;
+    match open_file_limit(wanted) {
+        Some(limit) if limit < wanted => {
+            let cap = limit.saturating_sub(FILES_BESIDES_CONNECTIONS).max(1);
+            log::warn!("the system lets this process open {limit} files; serving at most {cap} connections at once");
+            cap
+        }
+        _ => MAX_CONNECTIONS,
+    }
+}
+
+/// Raises this process's limit on open files towards `wanted` and returns the limit it then has.
+#[cfg(unix)]
+fn open_file_limit(wanted: usize) -> Option<usize> {
+    // SAFETY: plain calls with a structure of the type they take.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return None;
+        }
+        let wanted = wanted as libc::rlim_t;
+        if limit.rlim_cur < wanted {
+            let raised = libc::rlimit { rlim_cur: wanted.min(limit.rlim_max), rlim_max: limit.rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                limit = raised;
+            }
+        }
+        Some(usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
+    }
+}
+
+/// Windows has no such limit to speak of.
+#[cfg(not(unix))]
+fn open_file_limit(_wanted: usize) -> Option<usize> {
+    None
+}
 /// Messages that may wait to be written to one client. Without a limit the server would hold
 /// everything addressed to a client that had stopped reading, its own answers to that client
 /// included.
@@ -257,7 +306,10 @@ impl State {
                 // Written beside the file and moved over it: a server that stops halfway
                 // through a write must not leave a file the next start cannot read.
                 let partial = keys::beside(path, ".partial");
-                if let Err(e) = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path)) {
+                // File work, on a thread that may wait for it rather than one the connections
+                // share.
+                let written = tokio::task::block_in_place(|| std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path)));
+                if let Err(e) = written {
                     log::warn!("could not persist {}: {e}", path.display());
                 }
             }
@@ -496,7 +548,15 @@ async fn main() -> Result<()> {
                 tick.tick().await;
                 // Reads and writes the key file: not on a thread the connections share.
                 let sweeper = gate.clone();
-                let Ok(Some(live)) = tokio::task::spawn_blocking(move || sweeper.sweep()).await else { return };
+                let live = match tokio::task::spawn_blocking(move || sweeper.sweep()).await {
+                    Ok(Some(live)) => live,
+                    Ok(None) => return,
+                    // A sweep that panicked is not a reason to stop sweeping.
+                    Err(e) => {
+                        log::warn!("checking for revoked keys failed: {e}");
+                        continue;
+                    }
+                };
                 drop_revoked(&*state.lock().await, &live);
             }
         });
@@ -525,7 +585,8 @@ async fn main() -> Result<()> {
         tokio::spawn(admin::serve(admin_listener, page));
     }
 
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let max_connections = connection_cap();
+    let slots = Arc::new(Semaphore::new(max_connections));
     loop {
         // A failed accept is the system being short of something, sockets as a rule. That passes;
         // ending the server over it would take every host offline.
@@ -538,7 +599,7 @@ async fn main() -> Result<()> {
             }
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
-            log::debug!("{addr}: turned away, {MAX_CONNECTIONS} connections are open");
+            log::debug!("{addr}: turned away, {max_connections} connections are open");
             continue;
         };
         let (state, gate) = (state.clone(), gate.clone());
@@ -664,6 +725,11 @@ async fn handle(id: ConnId, addr: SocketAddr, msg: SignalMsg, state: &Arc<Mutex<
                     return;
                 }
                 Some(_) => {}
+                None if st.owners.len() >= MAX_OWNERS => {
+                    log::warn!("{addr}: rejected registration for {device_id}: {MAX_OWNERS} machines are registered already");
+                    tx.reply(SignalMsg::Error { reason: "this server has no room for another machine".into() });
+                    return;
+                }
                 None => {
                     st.owners.insert(device_id.clone(), hash);
                     st.persist_owners();
@@ -780,6 +846,33 @@ mod tests {
         assert_eq!(state.hosts.get("123456789"), Some(&1));
         assert!(state.conns.contains_key(&1));
         assert!(tokio::time::timeout(Duration::from_millis(20), host.overflowed.notified()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_full_server_takes_no_new_machine_but_still_its_known_ones() {
+        let (host, mut host_rx) = Tx::new();
+        let mut state = State::default();
+        for n in 0..MAX_OWNERS {
+            state.owners.insert(format!("{:09}", n + 100_000_000), "someone".into());
+        }
+        state.owners.insert("123456789".into(), token_hash(&"t".repeat(16)));
+        state.owners.remove("100000000");
+        assert_eq!(state.owners.len(), MAX_OWNERS);
+        let state = Arc::new(Mutex::new(state));
+        let register = |device_id: &str| SignalMsg::Register { device_id: device_id.into(), token: "t".repeat(16) };
+        let mut answer = || serde_json::from_str::<SignalMsg>(&host_rx.try_recv().unwrap()).unwrap();
+
+        handle(1, "127.0.0.1:1".parse().unwrap(), register("987654321"), &state, &host).await;
+        assert!(matches!(answer(), SignalMsg::Error { .. }));
+        handle(1, "127.0.0.1:1".parse().unwrap(), register("123456789"), &state, &host).await;
+        assert!(matches!(answer(), SignalMsg::Registered));
+        assert_eq!(state.lock().await.owners.len(), MAX_OWNERS);
+    }
+
+    #[test]
+    fn the_connection_cap_fits_the_files_the_system_allows() {
+        let cap = connection_cap();
+        assert!((1..=MAX_CONNECTIONS).contains(&cap));
     }
 
     /// A server on a port of its own, serving until the test ends.
