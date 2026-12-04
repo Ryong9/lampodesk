@@ -63,6 +63,9 @@ enum Ctl {
     Deny { session: Option<String> },
     /// Point the agent at a signaling server.
     SetSignalUrl { url: String },
+    /// Send at most this many pictures a second: 30, 60 or 120. A display that shows fewer
+    /// limits it. Whoever is connected is disconnected by the change.
+    SetFps { fps: u32 },
     /// Enter a connection code handed over by a signaling server's administrator. The code is
     /// typed at a prompt, or read from standard input, and is never an argument: arguments are
     /// there for every user of the machine to see.
@@ -426,6 +429,17 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
             println!("Clipboard:       {}", if settings.allow_clipboard { "allowed" } else { "not allowed" });
             println!("Receiving files: {}", if settings.allow_file_transfer { "allowed" } else { "not allowed" });
             println!("Consent:         {}", if settings.require_consent { "asked at this machine" } else { "not asked" });
+            match settings.display_hz {
+                Some(hz) if !lampodesk_control::display_shows(settings.fps, Some(hz)) => {
+                    println!("Frame rate:      {} (the display shows {hz}, so no more than that is sent)", settings.fps)
+                }
+                Some(hz) => println!("Frame rate:      {} (the display shows {hz})", settings.fps),
+                None => println!("Frame rate:      {}", settings.fps),
+            }
+        }
+        Ctl::SetFps { fps } => {
+            let settings = client.set_settings(SettingsPatch { fps: Some(fps), ..Default::default() }).await?;
+            println!("Frame rate: {}. Viewers that connect from now on get it.", settings.fps);
         }
         Ctl::RequireConsent { mode } => {
             let patch = SettingsPatch { require_consent: Some(mode == "on"), ..Default::default() };

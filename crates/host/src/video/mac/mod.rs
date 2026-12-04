@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use lampodesk_core::config::USUAL_FPS;
 use lampodesk_vt::Encoder;
 use objc2::rc::autoreleasepool;
 
@@ -75,6 +76,7 @@ extern "C" {
     fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
     fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *mut c_void) -> usize;
+    fn CGDisplayModeGetRefreshRate(mode: *mut c_void) -> f64;
     fn CGDisplayModeRelease(mode: *mut c_void);
 }
 
@@ -150,6 +152,48 @@ pub fn display_rect(index: usize) -> Result<DisplayRect> {
     Ok(DisplaySelection::Index(index).current()?.rect)
 }
 
+/// How many times a second display `index` is refreshed in the mode it is in. `None` when the
+/// display is not there or its mode does not tell: some panels answer zero.
+pub fn refresh_hz(index: usize) -> Option<u32> {
+    let display = DisplaySelection::Index(index).current().ok()?;
+    // SAFETY: the ID came from the system; a display that went away since yields no mode.
+    let rate = unsafe {
+        let mode = CGDisplayCopyDisplayMode(display.id);
+        if mode.is_null() {
+            return None;
+        }
+        let rate = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        rate
+    };
+    whole_hz(rate)
+}
+
+/// A refresh rate as a whole number: 59.94 is 60. `None` for one that says nothing.
+fn whole_hz(rate: f64) -> Option<u32> {
+    (rate.is_finite() && rate >= 1.0 && rate <= 1000.0).then(|| rate.round() as u32)
+}
+
+/// Whether an encoder that failed is to be opened at the usual rate next: when it was opened for
+/// more and never gave a picture. One that worked and then failed did not fail over its rate.
+fn lowers_the_rate(fps: u32, encoded: bool) -> bool {
+    fps > USUAL_FPS && !encoded
+}
+
+/// Opens an encoder for `fps` pictures a second. One that refuses more than the usual rate is
+/// opened at the usual rate instead: a session with fewer pictures is better than none, and the
+/// machine may be one nobody is sitting at to change the setting back.
+fn open_encoder(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<(Encoder, u32)> {
+    match Encoder::new(width, height, fps, bitrate) {
+        Ok(encoder) => Ok((encoder, fps)),
+        Err(e) if fps > USUAL_FPS => {
+            log::warn!("the encoder does not take {width}x{height} at {fps} pictures a second ({e:#}); using {USUAL_FPS}");
+            Ok((Encoder::new(width, height, USUAL_FPS, bitrate)?, USUAL_FPS))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The size a display of `width` by `height` pixels is captured at: its own, made even for the
 /// encoder, or scaled down in proportion when it is larger than the encoder takes.
 fn capture_size(width: u32, height: u32) -> (u32, u32) {
@@ -185,22 +229,34 @@ struct Stage {
     display: Display,
     width: u32,
     height: u32,
+    /// Pictures a second the capture and the encoder were opened for: what was asked, or the
+    /// usual rate where the encoder refused more.
+    fps: u32,
+    /// The encoder has given a picture since it was opened.
+    encoded: bool,
 }
 
 impl Stage {
-    fn new(display: Display, settings: &VideoSettings, control: &VideoControl, bitrate: u32, pointer_in_picture: bool) -> Result<Self> {
+    fn new(
+        display: Display,
+        settings: &VideoSettings,
+        fps: u32,
+        control: &VideoControl,
+        bitrate: u32,
+        pointer_in_picture: bool,
+    ) -> Result<Self> {
         let (width, height) = capture_size(display.pixel_width, display.pixel_height);
-        let encoder = Encoder::new(width, height, settings.fps, bitrate)?;
-        let capture = Capture::start(display.id, width, height, settings.fps, pointer_in_picture)?;
+        let (encoder, fps) = open_encoder(width, height, fps, bitrate)?;
+        let capture = Capture::start(display.id, width, height, fps, pointer_in_picture)?;
         control.set_display_rect(display.rect);
         log::info!(
-            "capturing display {} ({}x{} pixels as {width}x{height}), encoding with {}",
+            "capturing display {} ({}x{} pixels as {width}x{height}) at {fps} pictures a second, encoding with {}",
             settings.display,
             display.pixel_width,
             display.pixel_height,
             encoder.name()
         );
-        Ok(Self { capture, encoder, display, width, height })
+        Ok(Self { capture, encoder, display, width, height, fps, encoded: false })
     }
 
     /// How many pixels of the picture one point of the display takes: the scale the pointer's
@@ -209,11 +265,16 @@ impl Stage {
         pixels_per_point(self.width, self.display.rect.width)
     }
 
-    fn config(&self, settings: &VideoSettings) -> VideoEvent {
+    /// The least time between two pictures.
+    fn frame_interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.fps.max(1) as f64)
+    }
+
+    fn config(&self) -> VideoEvent {
         VideoEvent::Config {
             width: self.width,
             height: self.height,
-            fps: settings.fps,
+            fps: self.fps,
             encoder: self.encoder.name().to_string(),
         }
     }
@@ -247,6 +308,9 @@ struct Pipeline<'a> {
     settings: &'a VideoSettings,
     control: &'a VideoControl,
     frame_interval: Duration,
+    /// Pictures a second the next capture and encoder are opened for: what the session asked,
+    /// until an encoder turned out not to take that many.
+    fps: u32,
     /// Always there between passes; taken out only while one capture is replaced by another.
     stage: Option<Stage>,
     /// `None` where the system does not tell the pointer's shape.
@@ -275,13 +339,21 @@ impl<'a> Pipeline<'a> {
         if pointer.is_none() {
             log::info!("the pointer's shape cannot be read here; it is drawn into the picture");
         }
-        let stage = build_stage(DisplaySelection::Index(settings.display), settings, control, wanted_bitrate(control), pointer.is_none())?;
-        sink(stage.config(settings));
+        let stage = build_stage(
+            DisplaySelection::Index(settings.display),
+            settings,
+            settings.fps,
+            control,
+            wanted_bitrate(control),
+            pointer.is_none(),
+        )?;
+        sink(stage.config());
         let now = Instant::now();
         Ok(Self {
             settings,
             control,
-            frame_interval: Duration::from_secs_f64(1.0 / settings.fps.max(1) as f64),
+            frame_interval: stage.frame_interval(),
+            fps: stage.fps,
             stage: Some(stage),
             pointer,
             newest: None,
@@ -400,6 +472,7 @@ impl<'a> Pipeline<'a> {
 
         match stage.encoder.encode(&frame.picture, frame.capture_us, keyframe) {
             Ok(Some(encoded)) => {
+                stage.encoded = true;
                 self.dirty = false;
                 self.fruitless_starts = 0;
                 if encoded.keyframe {
@@ -421,7 +494,22 @@ impl<'a> Pipeline<'a> {
             }
             // An encoder can stop working while the machine carries on (after sleep, or when the
             // system's encoder service restarts). A new one may well work.
-            Err(e) => self.restart(&format!("the encoder failed: {e:#}"), sink),
+            Err(e) => {
+                // An encoder can be opened for more pictures a second than it then takes: at a
+                // large size the hardware refuses the first picture. Trying again at the same
+                // rate would end the session after a few starts, so the next start is at the
+                // usual rate, for as long as this session lasts.
+                if lowers_the_rate(stage.fps, stage.encoded) {
+                    log::warn!(
+                        "the encoder does not take {}x{} at {} pictures a second; using {USUAL_FPS}",
+                        stage.width,
+                        stage.height,
+                        stage.fps
+                    );
+                    self.fps = USUAL_FPS;
+                }
+                self.restart(&format!("the encoder failed: {e:#}"), sink)
+            }
         }
     }
 
@@ -453,8 +541,11 @@ impl<'a> Pipeline<'a> {
                 std::thread::sleep(PAUSE_WAIT);
             }
         }
-        let stage = build_stage(selection, self.settings, self.control, bitrate, self.pointer.is_none())?;
-        sink(stage.config(self.settings));
+        let stage = build_stage(selection, self.settings, self.fps, self.control, bitrate, self.pointer.is_none())?;
+        sink(stage.config());
+        // A display of another size may be one the encoder takes at another rate.
+        self.frame_interval = stage.frame_interval();
+        self.fps = stage.fps;
         self.stage = Some(stage);
         self.force_keyframe = true;
         self.last_keyframe_asked = None;
@@ -472,6 +563,7 @@ fn wanted_bitrate(control: &VideoControl) -> u32 {
 fn build_stage(
     mut selection: DisplaySelection,
     settings: &VideoSettings,
+    fps: u32,
     control: &VideoControl,
     bitrate: u32,
     pointer_in_picture: bool,
@@ -483,7 +575,7 @@ fn build_stage(
             // Even a failed first open has picked a physical display. A retry must
             // never start sharing a different screen that moved into its slot.
             selection = DisplaySelection::Id(display.id);
-            Stage::new(display, settings, control, bitrate, pointer_in_picture)
+            Stage::new(display, settings, fps, control, bitrate, pointer_in_picture)
         });
         match stage {
             Ok(stage) => return Ok(stage),
@@ -502,6 +594,36 @@ fn build_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encoder_that_never_took_a_higher_rate_is_opened_at_the_usual_one() {
+        assert!(lowers_the_rate(120, false));
+        // It gave pictures at that rate: whatever failed, it was not the rate.
+        assert!(!lowers_the_rate(120, true));
+        // Nothing lower to go to.
+        assert!(!lowers_the_rate(60, false));
+        assert!(!lowers_the_rate(30, false));
+    }
+
+    #[test]
+    fn a_refresh_rate_is_a_whole_number_or_nothing() {
+        assert_eq!(whole_hz(60.0), Some(60));
+        assert_eq!(whole_hz(59.94), Some(60));
+        assert_eq!(whole_hz(119.88), Some(120));
+        // What a panel that does not tell answers, and what nothing answers.
+        assert_eq!(whole_hz(0.0), None);
+        assert_eq!(whole_hz(f64::NAN), None);
+        assert_eq!(whole_hz(1e9), None);
+    }
+
+    /// Reading the mode needs no permission. A machine without a display has none to ask.
+    #[test]
+    fn the_main_display_tells_a_refresh_rate_that_makes_sense() {
+        if let Some(hz) = refresh_hz(0) {
+            assert!((24..=500).contains(&hz), "{hz}");
+        }
+        assert_eq!(refresh_hz(10_000), None);
+    }
 
     #[test]
     fn the_pointer_is_measured_in_the_pixels_of_the_picture() {
