@@ -28,6 +28,15 @@ fn app_icon(size: u32) -> Vec<u8> {
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
+    // `--start-agent` (what Windows runs at login, see `autostart`) starts the agent out of sight
+    // and ends without opening a window.
+    if std::env::args().skip(1).any(|arg| arg == autostart::START_AGENT) {
+        if let Err(e) = launch::start_agent() {
+            log::error!("{e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // `--endpoint PATH` points the controller at an agent somewhere other than the default place.
     // `--agent-config PATH`, for tests, has the agent this window starts use that configuration
     // and that endpoint; without it the agent beside this program is started as it is.
@@ -54,6 +63,7 @@ fn main() -> eframe::Result {
     if let Some(config) = agent_config {
         launch::set_agent_args(vec!["--config".into(), config.into(), "--endpoint".into(), endpoint.clone().into_os_string()]);
     }
+    autostart::refresh();
     // The controller is a window and an icon; it stays up for weeks.
     lampodesk_guard::watch("lampodesk", 1536);
     notify::prepare();

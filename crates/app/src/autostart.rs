@@ -4,6 +4,10 @@
 //! What is started is the agent beside this controller, as the controller itself would start
 //! it. Only this user's own entries are written: a LaunchAgent on macOS, the per-user `Run` key
 //! on Windows. Neither needs an administrator, and either is removed by switching this off.
+//!
+//! On Windows the `Run` key names this controller with [`START_AGENT`], not the agent: the agent
+//! is a console program, and started by Windows at login it would come with a console window
+//! that ends it when closed. The controller starts it out of sight and goes, without a window.
 
 use anyhow::Result;
 
@@ -19,11 +23,35 @@ pub fn enabled() -> bool {
     native::enabled()
 }
 
+/// The controller's argument for starting the agent and going, as Windows runs it at login.
+pub const START_AGENT: &str = "--start-agent";
+
 /// Sets the agent to start at login, or not. Takes effect at the next login; the agent that is
 /// running now is left as it is.
 pub fn set(on: bool) -> Result<()> {
-    let program = std::fs::canonicalize(launch::sibling("lampodesk-agent")).unwrap_or_else(|_| launch::sibling("lampodesk-agent"));
+    // Windows runs this controller, which starts the agent; macOS runs the agent itself.
+    let name = if cfg!(windows) { "lampodesk" } else { "lampodesk-agent" };
+    let program = std::fs::canonicalize(launch::sibling(name)).map(plain).unwrap_or_else(|_| launch::sibling(name));
     native::set(on, &program)
+}
+
+/// The path without the `\\?\` that Windows puts before a full path made canonical: what runs
+/// the command at login is not bound to take it. Network paths keep it, having no plain form.
+fn plain(path: std::path::PathBuf) -> std::path::PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => rest.into(),
+        _ => path,
+    }
+}
+
+/// Writes the login entry again if there is one, so that one made by an earlier version, or for
+/// a controller since moved, starts the agent the way this one does.
+pub fn refresh() {
+    if cfg!(windows) && enabled() {
+        if let Err(e) = set(true) {
+            log::warn!("could not bring the login entry up to date: {e:#}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -150,10 +178,11 @@ mod native {
     }
 }
 
-/// The command line Windows runs at login: the program, quoted for a path with spaces.
+/// The command line Windows runs at login: the controller, quoted for a path with spaces, told to
+/// start the agent.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn run_command(program: &str) -> String {
-    format!("\"{program}\"")
+    format!("\"{program}\" {START_AGENT}")
 }
 
 #[cfg(test)]
@@ -162,7 +191,18 @@ mod tests {
 
     #[test]
     fn the_windows_command_survives_spaces_in_the_path() {
-        assert_eq!(run_command(r"C:\Program Files\lampodesk\lampodesk-agent.exe"), r#""C:\Program Files\lampodesk\lampodesk-agent.exe""#);
+        assert_eq!(
+            run_command(r"C:\Program Files\lampodesk\lampodesk.exe"),
+            r#""C:\Program Files\lampodesk\lampodesk.exe" --start-agent"#
+        );
+    }
+
+    #[test]
+    fn the_login_entry_names_a_plain_path() {
+        use std::path::PathBuf;
+        assert_eq!(plain(r"\\?\C:\Users\A B\lampodesk.exe".into()), PathBuf::from(r"C:\Users\A B\lampodesk.exe"));
+        assert_eq!(plain(r"\\?\UNC\server\share\lampodesk.exe".into()), PathBuf::from(r"\\?\UNC\server\share\lampodesk.exe"));
+        assert_eq!(plain("/Applications/lampodesk.app".into()), PathBuf::from("/Applications/lampodesk.app"));
     }
 
     #[cfg(target_os = "macos")]
