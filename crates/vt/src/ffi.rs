@@ -132,6 +132,7 @@ extern "C" {
     pub fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
     pub fn CFDictionaryGetValue(dictionary: CFDictionaryRef, key: *const c_void) -> *const c_void;
     pub fn CFNumberCreate(allocator: CFAllocatorRef, the_type: isize, value_ptr: *const c_void) -> CFNumberRef;
+    pub fn CFStringCreateWithCString(allocator: CFAllocatorRef, c_string: *const std::ffi::c_char, encoding: u32) -> CFStringRef;
     pub fn CFDictionaryCreate(
         allocator: CFAllocatorRef,
         keys: *const *const c_void,
