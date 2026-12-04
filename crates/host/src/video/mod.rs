@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod mac;
+// The rule both hosts refine a still screen by. Only the macOS host follows it yet.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod refine;
 #[cfg(windows)]
 mod win;
 
