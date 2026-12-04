@@ -1337,6 +1337,39 @@ impl Controller {
             ui.checkbox(&mut draft.allow_file_transfer, self.t("파일 받기 (다운로드 폴더에 저장)", "Receive files (into Downloads)"));
         });
         ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.label(RichText::new(self.t("화면 전송", "Sending the screen")).strong().size(17.0));
+            ui.label(self.t("초당 화면 수", "Pictures a second"));
+            ui.horizontal(|ui| {
+                for choice in lampodesk_control::FPS_CHOICES {
+                    // A rate the display cannot show is not offered. One that was saved before
+                    // the display changed stays selected, and the note below says what is sent.
+                    let shown = lampodesk_control::display_shows(choice, saved.display_hz);
+                    ui.add_enabled_ui(shown || draft.fps == choice, |ui| {
+                        ui.radio_value(&mut draft.fps, choice, choice.to_string());
+                    });
+                }
+            });
+            if !lampodesk_control::FPS_CHOICES.contains(&draft.fps) {
+                muted(ui, &match self.lang {
+                    Lang::Ko => format!("지금은 설정 파일에 적힌 값 {}을 씁니다.", draft.fps),
+                    Lang::En => format!("The value in the configuration file, {}, is used now.", draft.fps),
+                });
+            }
+            if let Some(note) = model::fps_note(draft.fps, saved.display_hz, self.lang) {
+                ui.label(RichText::new(note).color(ACCENT_DEEP));
+            } else if let Some(hz) = saved.display_hz {
+                muted(ui, &match self.lang {
+                    Lang::Ko => format!("이 PC의 화면은 초당 {hz}번 바뀝니다. 그보다 많이는 보낼 수 없습니다."),
+                    Lang::En => format!("This display is refreshed {hz} times a second. No more than that can be sent."),
+                });
+            }
+            muted(ui, self.t(
+                "높을수록 움직임이 부드럽고, 이 PC의 그래픽 카드와 회선을 더 씁니다. 보는 쪽 화면도 그만큼 지원해야 차이가 보입니다. 그래픽 카드가 그 값을 받지 않으면 60으로 보냅니다.",
+                "Higher is smoother and uses more of this machine's graphics card and of the line. The viewer's display has to show as many for it to tell. Where the graphics card does not take the rate, 60 are sent.",
+            ));
+        });
+        ui.add_space(6.0);
 
         let changes = draft.changes_from(saved);
         ui.horizontal(|ui| {
@@ -1944,6 +1977,9 @@ mod tests {
                     allow_file_transfer: true,
                     require_consent: false,
                     enrolled,
+                    // Saved for a display that showed more than this one does.
+                    fps: 120,
+                    display_hz: Some(60),
                 });
                 let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
                 // Half typed, and typed whole: the button is drawn disabled and enabled.
@@ -1980,6 +2016,8 @@ mod tests {
                 allow_file_transfer: true,
                 require_consent: true,
                 enrolled: false,
+                fps: 60,
+                display_hz: None,
             });
             snapshot
         };

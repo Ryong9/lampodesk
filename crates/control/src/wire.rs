@@ -99,6 +99,29 @@ pub struct Settings {
     /// address is not changed on its own.
     #[serde(default)]
     pub enrolled: bool,
+    /// Pictures a second this machine sends at most. An agent from before this field sent 60.
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    /// How many times a second the shared display is refreshed, where the system tells. More
+    /// pictures than that cannot be sent, whatever `fps` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_hz: Option<u32>,
+}
+
+/// The frame rates a controller offers and an agent takes.
+pub const FPS_CHOICES: [u32; 3] = [30, 60, 120];
+
+/// The frame rate of an agent that does not say.
+pub const DEFAULT_FPS: u32 = 60;
+
+fn default_fps() -> u32 {
+    DEFAULT_FPS
+}
+
+/// Whether a display refreshed `display_hz` times a second can show `fps` pictures a second.
+/// A display that does not tell is taken to. One that tells 59 for 59.94 shows 60.
+pub fn display_shows(fps: u32, display_hz: Option<u32>) -> bool {
+    display_hz.is_none_or(|hz| hz == 0 || fps <= hz + 1)
 }
 
 /// A change to some settings; absent fields stay as they are.
@@ -114,6 +137,9 @@ pub struct SettingsPatch {
     pub allow_file_transfer: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_consent: Option<bool>,
+    /// One of [`FPS_CHOICES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,10 +535,34 @@ mod tests {
             allow_file_transfer: false,
             require_consent: true,
             enrolled: true,
+            fps: 120,
+            display_hz: Some(120),
         })
         .unwrap();
         for secret in ["password", "token", "credential", "key", "secret"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+
+    #[test]
+    fn settings_from_an_agent_without_a_frame_rate_read_as_the_usual_one() {
+        let old = r#"{"signal_url":"wss://s.example","allow_input":true,"allow_clipboard":true,"allow_file_transfer":true}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((settings.fps, settings.display_hz), (DEFAULT_FPS, None));
+        // A patch that leaves the frame rate alone does not mention it, so an agent from before
+        // it is not sent a field it does not know.
+        let patch = SettingsPatch { allow_input: Some(false), ..Default::default() };
+        assert_eq!(serde_json::to_string(&patch).unwrap(), r#"{"allow_input":false}"#);
+        let patch = SettingsPatch { fps: Some(120), ..Default::default() };
+        assert_eq!(serde_json::to_string(&patch).unwrap(), r#"{"fps":120}"#);
+    }
+
+    #[test]
+    fn a_display_shows_what_it_is_refreshed_for() {
+        assert!(display_shows(120, Some(120)) && display_shows(60, Some(120)) && display_shows(120, Some(144)));
+        assert!(!display_shows(120, Some(60)));
+        // 59.94 told as 59, and a display that does not tell.
+        assert!(display_shows(60, Some(59)) && display_shows(120, Some(119)));
+        assert!(display_shows(120, None) && display_shows(120, Some(0)));
     }
 }

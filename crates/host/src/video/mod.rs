@@ -148,6 +148,24 @@ pub fn run(
     }
 }
 
+/// How many times a second display `index` is refreshed: the most pictures a second a capture
+/// of it gives. `None` where the system does not tell, or this platform does not ask yet.
+pub fn refresh_hz(index: usize) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win::refresh_hz(index)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::refresh_hz(index)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = index;
+        None
+    }
+}
+
 /// Where display `index` sits on the virtual desktop.
 pub fn display_rect(index: usize) -> anyhow::Result<DisplayRect> {
     #[cfg(windows)]

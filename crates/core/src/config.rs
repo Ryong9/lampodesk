@@ -59,6 +59,7 @@ pub struct HostConfig {
     /// Whether the agent should be sharing this machine. Kept here so that the choice survives a
     /// restart. `lampodesk-host run` shares for as long as it runs and does not read this.
     pub sharing: bool,
+    /// Pictures a second, at most. A session uses [`capture_fps`] of it.
     pub fps: u32,
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
@@ -87,6 +88,26 @@ pub struct ViewerConfig {
 /// Shortest access password a host will run with.
 pub const MIN_PASSWORD_LEN: usize = 8;
 
+/// The frame rate every display shows and every encoder takes: the one a host starts with, and
+/// the one it falls back to when a higher one is refused.
+pub const USUAL_FPS: u32 = 60;
+
+/// No frame rate above this is tried, whatever a configuration file says.
+pub const MAX_FPS: u32 = 240;
+
+/// The frame rate to capture and encode at: the one asked for, kept within reason, and not above
+/// what the shared display shows, when that is known.
+///
+/// A display refreshed 60 times a second gives 60 pictures a second however many are asked for.
+/// An encoder opened for 120 would then spend each picture half the bits it could have had.
+pub fn capture_fps(wanted: u32, refresh_hz: Option<u32>) -> u32 {
+    let wanted = wanted.clamp(1, MAX_FPS);
+    match refresh_hz {
+        Some(hz) if hz > 0 => wanted.min(hz),
+        _ => wanted,
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -114,7 +135,7 @@ impl Default for HostConfig {
             token: String::new(),
             password: String::new(),
             sharing: true,
-            fps: 60,
+            fps: USUAL_FPS,
             min_bitrate_kbps: 500,
             max_bitrate_kbps: 30_000,
             start_bitrate_kbps: 6_000,
@@ -516,5 +537,23 @@ mod tests {
         let partial: Config = toml::from_str("signal_url = \"wss://example.test\"").unwrap();
         assert_eq!(partial.signal_url, "wss://example.test");
         assert_eq!(partial.host.fps, 60);
+    }
+
+    #[test]
+    fn the_frame_rate_stays_within_what_the_display_shows() {
+        // Asked for and shown.
+        assert_eq!(capture_fps(120, Some(120)), 120);
+        assert_eq!(capture_fps(120, Some(144)), 120);
+        // More than the display shows is not captured.
+        assert_eq!(capture_fps(120, Some(60)), 60);
+        assert_eq!(capture_fps(60, Some(59)), 59);
+        // Less than it shows is.
+        assert_eq!(capture_fps(30, Some(120)), 30);
+        // A display that does not tell, or tells nothing of use, does not limit.
+        assert_eq!(capture_fps(120, None), 120);
+        assert_eq!(capture_fps(120, Some(0)), 120);
+        // What a hand-edited file may hold.
+        assert_eq!(capture_fps(0, None), 1);
+        assert_eq!(capture_fps(100_000, None), MAX_FPS);
     }
 }

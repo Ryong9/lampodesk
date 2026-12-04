@@ -110,6 +110,7 @@ pub struct SettingsDraft {
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
     pub require_consent: bool,
+    pub fps: u32,
 }
 
 impl SettingsDraft {
@@ -120,6 +121,7 @@ impl SettingsDraft {
             allow_clipboard: settings.allow_clipboard,
             allow_file_transfer: settings.allow_file_transfer,
             require_consent: settings.require_consent,
+            fps: settings.fps,
         }
     }
 
@@ -134,9 +136,20 @@ impl SettingsDraft {
             allow_file_transfer: (self.allow_file_transfer != saved.allow_file_transfer)
                 .then_some(self.allow_file_transfer),
             require_consent: (self.require_consent != saved.require_consent).then_some(self.require_consent),
+            fps: (self.fps != saved.fps).then_some(self.fps),
         };
         (patch != SettingsPatch::default()).then_some(patch)
     }
+}
+
+/// What to say under the frame rates when the display shows fewer pictures a second than the
+/// one chosen: the host then sends what the display shows.
+pub fn fps_note(fps: u32, display_hz: Option<u32>, lang: Lang) -> Option<String> {
+    let hz = display_hz.filter(|&hz| !lampodesk_control::display_shows(fps, Some(hz)))?;
+    Some(match lang {
+        Lang::Ko => format!("이 PC의 화면은 초당 {hz}번 바뀌어서, {fps}을 골라도 {hz}으로 보냅니다."),
+        Lang::En => format!("This display is refreshed {hz} times a second, so {hz} are sent even with {fps} chosen."),
+    })
 }
 
 /// Shortest access password the agent accepts; checked here only to say so before asking it.
@@ -546,7 +559,31 @@ mod tests {
             allow_file_transfer: false,
             require_consent: false,
             enrolled: false,
+            fps: 60,
+            display_hz: None,
         }
+    }
+
+    #[test]
+    fn the_frame_rate_is_saved_only_when_it_was_changed() {
+        let mut draft = SettingsDraft::from_settings(&saved());
+        assert_eq!(draft.changes_from(&saved()), None);
+        draft.fps = 120;
+        assert_eq!(draft.changes_from(&saved()), Some(SettingsPatch { fps: Some(120), ..Default::default() }));
+        // What the display shows is read from the machine, not a setting: it changes nothing.
+        let another_display = Settings { display_hz: Some(144), ..saved() };
+        assert_eq!(SettingsDraft::from_settings(&another_display).changes_from(&saved()), None);
+    }
+
+    #[test]
+    fn what_the_frame_rate_card_says_follows_the_display() {
+        // The display shows less than was saved: said, with what is sent instead.
+        let note = fps_note(120, Some(60), Lang::Ko).unwrap();
+        assert!(note.contains("60"), "{note}");
+        // It shows as much, or does not tell: nothing to say.
+        assert_eq!(fps_note(120, Some(120), Lang::Ko), None);
+        assert_eq!(fps_note(60, Some(59), Lang::En), None);
+        assert_eq!(fps_note(120, None, Lang::En), None);
     }
 
     #[test]

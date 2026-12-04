@@ -55,6 +55,11 @@ pub trait HostBackend: Send + Sync + 'static {
 
     /// Lets a waiting viewer in, or turns it away. False when it is no longer waiting.
     fn answer_consent(&self, session: &str, allow: bool) -> bool;
+
+    /// How many times a second the display that is shared is refreshed, where that can be told.
+    fn display_refresh_hz(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The backend of a build that has no host implementation wired in.
@@ -92,6 +97,10 @@ pub struct LocalHost {
     running: std::sync::Mutex<Option<lampodesk_host::Host>>,
 }
 
+/// The display the agent shares: the main one.
+#[cfg(any(windows, target_os = "macos"))]
+const SHARED_DISPLAY: usize = 0;
+
 #[cfg(any(windows, target_os = "macos"))]
 impl LocalHost {
     pub fn new() -> Self {
@@ -103,6 +112,10 @@ impl LocalHost {
 impl HostBackend for LocalHost {
     fn supported(&self) -> bool {
         true
+    }
+
+    fn display_refresh_hz(&self) -> Option<u32> {
+        lampodesk_host::video::refresh_hz(SHARED_DISPLAY)
     }
 
     fn start(&self, config: &Config, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
@@ -123,7 +136,7 @@ impl HostBackend for LocalHost {
         if let Some(previous) = running.take() {
             previous.stop();
         }
-        let options = HostOptions { display: 0, guard: Some(self.guard.clone()) };
+        let options = HostOptions { display: SHARED_DISPLAY, guard: Some(self.guard.clone()) };
         *running = Some(Host::start(config.clone(), options, move |event| {
             let _ = events.send(match event {
                 HostEvent::Registered => BackendEvent::Registered,

@@ -135,7 +135,7 @@ TCP 포트는 쓰지 않는다. 같은 PC의 다른 사용자나 웹 페이지�
 | `disconnect_session` | 지정한 세션 종료 | 사용자 |
 | `answer_consent` | 수락 요청에 대한 허용·거부 | 사용자 |
 | `get_settings` | 비밀을 뺀 설정 조회 | 사용자 |
-| `set_settings` | 시그널링 주소, ICE 서버, 허용 항목, 수락 방식 변경 | 관리자(서비스 모드) |
+| `set_settings` | 시그널링 주소, ICE 서버, 허용 항목, 수락 방식, 초당 화면 수 변경 | 관리자(서비스 모드) |
 | `set_password` | 비밀번호 변경. 새 값 지정 또는 무작위 생성. 무작위로 만든 값만 응답에 한 번 포함 | 관리자(서비스 모드) |
 | `recent_log` | 접속 기록 조회 | 사용자 |
 | `enroll` | 시그널링 서버 관리자가 준 연결 코드 등록 | 관리자(서비스 모드), 관리자 권한 클라이언트(관리자 권한 실행) |
@@ -390,7 +390,7 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 | 접속 수락 | 비밀번호 확인 뒤 호스트가 뷰어에 `AuthPending`(원격 프로토콜 6번, 버전 1 유지)을 보내고 30초 대기. 대기 요청은 `status`의 `consent_requests`에 표시. Windows 뷰어로 허용 후 화면 표시, 거부·무응답 시 `AuthFail` 사유 전달, 대기 중 창 닫기, 두 번째 요청 대기 중 기존 세션 유지를 확인 | `crates/host/src/session.rs` |
 | 수락 결과 기록 | 구현. 거부와 무응답을 접속 기록에 남김 | `crates/agent/src/history.rs` |
 | 접속 기록 보관 | 구현. 설정 파일 옆 `connections.jsonl`, 소유자만 읽기. 30일 보관(2026-12-02에 90일에서 변경), 최대 500건, 초과 시 실패 기록부터 삭제. 오래된 기록은 새 기록이 생길 때, 에이전트가 1시간마다, 컨트롤러가 기록을 열 때 정리. 에이전트 종료로 끝을 모르는 세션은 지속 시간 미상으로 표시 | `crates/agent/src/history.rs` |
-| 설정 항목 | 시그널링 주소, 허용 항목 셋, 수락 방식(`require_consent`, 기본값 꺼짐). ICE 서버는 이후 추가 | |
+| 설정 항목 | 시그널링 주소, 허용 항목 셋, 수락 방식(`require_consent`, 기본값 꺼짐), 초당 화면 수(`fps`: 30·60·120, 기본값 60). 조회에는 공유 화면의 주사율(`display_hz`, 알 수 있을 때만)이 함께 옴. ICE 서버는 이후 추가 | macOS와 Windows에서 확인. Windows는 `EnumDisplaySettingsW`로 주사율을 읽고, 60을 넘는 값으로 인코더가 열리지 않거나 한 장도 내지 못하고 실패하면 60으로 내림. Intel Quick Sync는 2560x1600 120을 레벨 5.2로 받음. 열린 뒤 실패해 내리는 경로는 단위 테스트로만 확인 |
 | 명령줄 | `lampodesk-agent ctl status·on·off·settings·log·require-consent·allow·deny·set-signal-url·enroll·set-password·new-password·stop`, `lampodesk-agent run --replace` | `crates/agent/src/main.rs` |
 | 관리자 권한 실행 (Windows) | 2026-12-02. 컨트롤러 설정의 "관리자 권한 앱 조작 허용" 스위치(켜 두면 에이전트 시작도 관리자 권한), `shutdown` 요청으로 `--replace` 인계, 이전 버전 에이전트 인계, `status.elevated`, 일반 권한 클라이언트의 설정 변경 거부(`needs_elevation`), 파일 받기 끔, RedirectionGuard. 제어 통로 열기를 설정 읽기와 공유 시작보다 앞으로 옮겨 중복 에이전트가 시그널링 서버에 등록하지 않게 함. Windows 빌드·단위 테스트와 이 PC 안의 시험 결과는 브랜치 커밋 메시지에 기록. macOS는 `crates/control` 타입 검사만 함 | `crates/agent/src/main.rs`, `crates/control/src/local.rs`, `crates/app/src/launch.rs` |
 | 컨트롤러 창 | 홈, 설정, 접속 기록 화면 구현. macOS와 Windows에서 빌드와 실행 확인 | `crates/app` |

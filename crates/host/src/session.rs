@@ -825,8 +825,13 @@ pub(crate) async fn run(
                             .first()
                             .map(|c| c.payload_type)
                             .ok_or_else(|| anyhow!("H.264 was not negotiated"))?;
+                        // No more pictures than the display shows: the rest could not be captured.
+                        let fps = lampodesk_core::config::capture_fps(config.host.fps, video::refresh_hz(shared.display));
+                        if fps != config.host.fps {
+                            log::info!("[{session}] {} pictures a second were asked for; the display gives {fps}", config.host.fps);
+                        }
                         let (started_video, queue) = begin_video(
-                            VideoSettings { fps: config.host.fps, display: shared.display, constant_rate: false },
+                            VideoSettings { fps, display: shared.display, constant_rate: false },
                             target_bitrate.clone(),
                             events_tx.clone(),
                             track.clone(),

@@ -350,6 +350,12 @@ impl Agent {
     }
 
     fn settings(&self) -> Settings {
+        Settings { display_hz: self.backend.display_refresh_hz(), ..self.saved_settings() }
+    }
+
+    /// The settings as the configuration holds them, without what is read from the machine:
+    /// a display that changed its mode is not a setting that changed.
+    fn saved_settings(&self) -> Settings {
         let inner = self.inner.lock().unwrap();
         Settings {
             signal_url: inner.config.signal_url.clone(),
@@ -358,6 +364,8 @@ impl Agent {
             allow_file_transfer: inner.config.host.allow_file_transfer,
             require_consent: inner.config.host.require_consent,
             enrolled: inner.config.enrolled(),
+            fps: inner.config.host.fps,
+            display_hz: None,
         }
     }
 
@@ -388,7 +396,10 @@ impl Agent {
                 return Err(invalid("the signaling server address must look like wss://host or ws://host:port"));
             }
         }
-        let before = self.settings();
+        if patch.fps.is_some_and(|fps| !lampodesk_control::FPS_CHOICES.contains(&fps)) {
+            return Err(invalid("the frame rate must be 30, 60 or 120"));
+        }
+        let before = self.saved_settings();
         self.try_update_config(|config| {
             if let Some(url) = patch.signal_url {
                 // A key from a connection code stays tied to the address it came with: at another
@@ -407,15 +418,17 @@ impl Agent {
             if let Some(require) = patch.require_consent {
                 config.host.require_consent = require;
             }
+            if let Some(fps) = patch.fps {
+                config.host.fps = fps;
+            }
             Ok(())
         })?;
         // The backend works from the configuration it was started with, so a change means a
         // restart, which disconnects whoever is connected. Saving the same values must not.
-        let after = self.settings();
-        if after != before {
+        if self.saved_settings() != before {
             self.restart_if_sharing();
         }
-        Ok(after)
+        Ok(self.settings())
     }
 
     fn set_password(&self, password: Option<String>) -> Result<PasswordReply, ControlError> {
@@ -540,6 +553,8 @@ mod tests {
         answers: Vec<(String, bool)>,
         /// Whether each start was allowed to receive files.
         receives_files: Vec<bool>,
+        /// What the display says it is refreshed at.
+        display_hz: Option<u32>,
     }
 
     #[derive(Clone, Default)]
@@ -555,6 +570,10 @@ mod tests {
     impl HostBackend for Fake {
         fn supported(&self) -> bool {
             true
+        }
+
+        fn display_refresh_hz(&self) -> Option<u32> {
+            self.0.lock().unwrap().display_hz
         }
 
         fn start(&self, config: &Config, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
@@ -957,6 +976,39 @@ mod tests {
         agent.handle(Request::SetSettings { settings: SettingsPatch::default() }).await.unwrap();
         let calls = fake.0.lock().unwrap();
         assert_eq!((calls.starts.len(), calls.stops), (2, 1), "an unchanged configuration restarts nothing");
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn the_frame_rate_is_one_of_those_offered_and_restarts_only_when_it_changes() {
+        let path = seeded("fps", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let set = |fps| Request::SetSettings { settings: SettingsPatch { fps: Some(fps), ..Default::default() } };
+
+        let reply = agent.handle(Request::GetSettings).await.unwrap();
+        assert_eq!(reply["fps"], 60, "what a configuration without one means");
+        assert!(reply.get("display_hz").is_none(), "a display that does not tell is not mentioned");
+
+        for bad in [0, 45, 144, 1000] {
+            let error = agent.handle(set(bad)).await.unwrap_err();
+            assert_eq!(error.code, ControlError::INVALID, "{bad}");
+        }
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 1, "a refused change restarts nothing");
+
+        let reply = agent.handle(set(120)).await.unwrap();
+        assert_eq!(reply["fps"], 120);
+        assert_eq!(Config::load(&path).unwrap().host.fps, 120);
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 2, "the next session is captured at the new rate");
+
+        // The display is read from the machine each time. It shows in the reply, and a display
+        // that changed is not a setting that changed: saving the same rate disconnects nobody.
+        fake.0.lock().unwrap().display_hz = Some(60);
+        let reply = agent.handle(set(120)).await.unwrap();
+        assert_eq!((reply["fps"].as_u64(), reply["display_hz"].as_u64()), (Some(120), Some(60)));
+        let calls = fake.0.lock().unwrap();
+        assert_eq!((calls.starts.len(), calls.stops), (2, 1));
+        drop(calls);
         cleanup(&path);
     }
 
