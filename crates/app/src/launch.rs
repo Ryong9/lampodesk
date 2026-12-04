@@ -18,6 +18,23 @@ pub fn sibling(name: &str) -> PathBuf {
     }
 }
 
+/// Windows' `CREATE_NO_WINDOW`: a console program started with it gets no console window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A console program this window starts, set to run out of sight. On Windows the agent and the
+/// viewer are console programs (the agent's `ctl` commands print to one), and this window has no
+/// console to share with them, so each would open a console window of its own. Closing that
+/// window would end the program, and the agent with it.
+fn in_background(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// The arguments for a connection. The password is deliberately not among them: arguments show
 /// up in the process list.
 pub fn viewer_args(device_id: &str, view_only: bool) -> Vec<String> {
@@ -38,7 +55,7 @@ pub enum ViewerEvent {
 /// The channel reports progress and ends after both output pipes have drained.
 pub fn start_viewer(device_id: &str, password: &str, view_only: bool) -> Result<mpsc::Receiver<ViewerEvent>> {
     let program = sibling("lampodesk-viewer");
-    let mut child = Command::new(&program)
+    let mut child = in_background(&mut Command::new(&program))
         .args(viewer_args(device_id, view_only))
         // The viewer prefers this variable over its input; it must not pick up a stale one.
         .env_remove("LAMPODESK_PASSWORD")
@@ -102,7 +119,7 @@ pub fn set_agent_args(args: Vec<std::ffi::OsString>) {
 /// Starts the agent in the background. It keeps running after the controller closes.
 pub fn start_agent() -> Result<()> {
     let program = sibling("lampodesk-agent");
-    Command::new(&program)
+    in_background(&mut Command::new(&program))
         .args(AGENT_ARGS.get().map(Vec::as_slice).unwrap_or_default())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
