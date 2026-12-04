@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use lampodesk_control::{AgentState, ConsentInfo, Mode, Settings, Status};
 
-use crate::connection::{Connection, Remote, Server};
+use crate::connection::{host_retrying, Connection, Remote, Server};
 use crate::autostart;
 use crate::launch::{self, ViewerEvent};
 use lampodesk_control::viewer_progress::server_authority;
@@ -1038,7 +1038,9 @@ impl Controller {
             .or_else(|| snapshot.settings.as_ref().map(|s| s.signal_url.as_str())).map(server_authority);
         let outgoing = &self.connection;
         let same_server = agent_authority.is_none_or(|a| a == outgoing.authority);
-        let use_viewer = self.viewer.is_some() || (outgoing.server == Some(Server::Failed) && same_server);
+        let retrying = host_retrying(host);
+        // A viewer's failed try at the agent's server stays shown, until the agent is trying again.
+        let use_viewer = self.viewer.is_some() || (outgoing.server == Some(Server::Failed) && same_server && !retrying);
         let server = outgoing.server.filter(|_| use_viewer).unwrap_or_else(|| Server::from_host(host));
         let address = if use_viewer && !outgoing.authority.is_empty() { &outgoing.authority } else { agent_authority.unwrap_or("—") };
         let (server_text, server_color) = match server {
@@ -1070,6 +1072,10 @@ impl Controller {
                 Some(self.t("서버 응답 시간이 초과되었습니다. 네트워크와 서버 주소를 확인해 주세요.", "The server timed out. Check the network and server address.")),
             (_, _, Some(text)) => Some(text),
             (Server::Failed, _, None) => Some(self.t("시그널링 서버 연결을 확인해 주세요.", "Check the signaling server connection.")),
+            (Server::Connecting, _, None) if retrying => Some(self.t(
+                "시그널링 서버에 연결하지 못해 다시 시도하는 중입니다.",
+                "Could not reach the signaling server; trying again.",
+            )),
             _ => None,
         };
         if let Some(reason) = reason {
