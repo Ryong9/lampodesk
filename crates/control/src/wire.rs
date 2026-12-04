@@ -77,6 +77,11 @@ pub struct Status {
     pub consent_requests: Vec<ConsentInfo>,
     pub agent_version: String,
     pub mode: Mode,
+    /// The agent runs with administrator rights (on Windows: elevated, after a UAC prompt).
+    /// Windows of apps that run as administrator then take a viewer's input too. Changing the
+    /// settings, the password or the server then takes a client with those rights as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elevated: bool,
 }
 
 /// The settings a controller may read. Secrets (the access password, the signaling token, TURN
@@ -200,7 +205,8 @@ pub enum Request {
     Enroll { code: String },
     /// Ends the agent: it ends every session, answers, and exits. Whether this machine shares
     /// its screen is kept for the next start. An agent from before this request answers
-    /// `unknown_request`.
+    /// `unknown_request`. This is also how an agent started with other rights (`run --replace`)
+    /// takes over from the one that runs.
     Shutdown,
 }
 
@@ -250,6 +256,9 @@ impl ControlError {
     pub const UNSUPPORTED: &'static str = "unsupported";
     /// The values given were refused.
     pub const INVALID: &'static str = "invalid";
+    /// The agent runs with administrator rights and the client does not: what was asked would
+    /// let a program without those rights decide what the agent does with them.
+    pub const NEEDS_ELEVATION: &'static str = "needs_elevation";
     pub const INTERNAL: &'static str = "internal";
     /// The connection to the agent went away before the reply.
     pub const DISCONNECTED: &'static str = "disconnected";
@@ -473,6 +482,7 @@ mod tests {
         }))
         .unwrap();
         assert!(status.consent_requests.is_empty());
+        assert!(!status.elevated, "an agent from before elevation never runs elevated");
         let settings: Settings = serde_json::from_value(json!({
             "signal_url": "wss://signal.example.com", "allow_input": true, "allow_clipboard": true,
             "allow_file_transfer": false,
@@ -480,8 +490,14 @@ mod tests {
         .unwrap();
         assert!(!settings.require_consent);
         assert!(!settings.enrolled, "an agent from before connection codes has none");
-        // And a status with nobody waiting looks to an older controller as it always did.
-        assert!(!serde_json::to_string(&status).unwrap().contains("consent"));
+        // And a status with nobody waiting, from an agent that is not elevated, looks to an
+        // older controller as it always did.
+        let text = serde_json::to_string(&status).unwrap();
+        assert!(!text.contains("consent") && !text.contains("elevated"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_request(1, &Request::Shutdown)).unwrap(),
+            json!({ "id": 1, "req": "shutdown" })
+        );
     }
 
     #[test]

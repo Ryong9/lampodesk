@@ -32,7 +32,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the agent (the default when no command is given).
-    Run,
+    Run(RunArgs),
     /// Talk to the running agent.
     Ctl {
         #[command(subcommand)]
@@ -75,17 +75,26 @@ enum Ctl {
     Stop,
 }
 
+#[derive(clap::Args, Default)]
+struct RunArgs {
+    /// Take the place of an agent that is already running for this user: ask it to end, wait
+    /// for it to go, then start. This is how the controller switches between running with and
+    /// without administrator rights.
+    #[arg(long)]
+    replace: bool,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     lampodesk_core::logging::init(None);
     let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
-    match cli.command.unwrap_or(Command::Run) {
-        Command::Run => {
+    match cli.command.unwrap_or(Command::Run(RunArgs::default())) {
+        Command::Run(args) => {
             // With the host inside it, it holds what capturing and encoding a screen takes.
             lampodesk_guard::watch("lampodesk-agent", 3072);
             let config_path = cli.config.unwrap_or_else(Config::default_path);
-            runtime.block_on(run(config_path, endpoint))
+            runtime.block_on(run(config_path, endpoint, args))
         }
         Command::Ctl { action } => {
             let config_path = cli.config.unwrap_or_else(Config::default_path);
@@ -107,8 +116,28 @@ fn host_backend() -> Box<dyn backend::HostBackend> {
     }
 }
 
-async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
-    let agent = agent::Agent::open(&config_path, host_backend())?;
+async fn run(config_path: PathBuf, endpoint: PathBuf, args: RunArgs) -> Result<()> {
+    let elevated = lampodesk_control::elevated();
+    if elevated {
+        log::info!("running with administrator rights: windows of elevated apps take viewers' input too");
+        elevation::harden();
+    }
+    let mut resume_sharing = false;
+    if args.replace {
+        // A configuration this agent cannot use is found before the agent that works is
+        // stopped, not after, which would leave none running.
+        Config::load(&config_path)?.check_host_password()?;
+        resume_sharing = hand_over(&endpoint).await?;
+    }
+    // The control channel is taken before anything else: a second agent stops here, before it
+    // registers this machine under the first one's ID.
+    let listener = lampodesk_control::listen(&endpoint).await?;
+    let agent = agent::Agent::open_as(&config_path, host_backend(), elevated)?;
+    if resume_sharing {
+        if let Err(e) = agent.handle(lampodesk_control::Request::SetSharing { on: true }).await {
+            log::warn!("could not switch sharing back on: {e}");
+        }
+    }
     let status = agent.status();
     log::info!("agent for {} ({})", format_device_id(&status.device_id), config_path.display());
     if !status.host_supported {
@@ -117,7 +146,7 @@ async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
     let ended = agent.clone();
     let handler: Arc<dyn Handler> = agent;
     tokio::select! {
-        result = lampodesk_control::serve(&endpoint, handler) => result,
+        result = listener.serve(handler) => result,
         _ = ended.ended() => {
             log::info!("stopping at a controller's request");
             Ok(())
@@ -128,6 +157,129 @@ async fn run(config_path: PathBuf, endpoint: PathBuf) -> Result<()> {
             log::info!("stopping");
             Ok(())
         }
+    }
+}
+
+/// How long an agent that was asked to stop has to go.
+const HAND_OVER_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Asks the agent running on `endpoint`, if there is one, to stop, and waits until it has.
+/// True when this agent has to switch sharing back on: the one before was too old to be asked
+/// to stop and had sharing switched off on its way out.
+async fn hand_over(endpoint: &std::path::Path) -> Result<bool> {
+    use lampodesk_control::{ControlError, Request};
+
+    let client: Client = match lampodesk_control::connect(endpoint).await {
+        Ok(client) => client,
+        Err(e) if nobody_listening(&e) => return Ok(false),
+        Err(e) => return Err(e).context("an agent seems to be running and did not answer"),
+    };
+    let mut resume_sharing = false;
+    match client.request(Request::Shutdown).await {
+        Ok(_) => {}
+        // It may go before its answer does.
+        Err(e) if e.code == ControlError::DISCONNECTED => {}
+        // An agent from before `shutdown`. It is stopped from outside, after it has ended its
+        // sessions itself: what a viewer was holding down on this machine is let go of then,
+        // and would not be if it were only killed.
+        Err(e) if e.code == ControlError::UNKNOWN_REQUEST && cfg!(windows) => {
+            let process = lampodesk_control::agent_process_id(endpoint).await?;
+            resume_sharing = client.status().await?.sharing;
+            client.set_sharing(false).await.context("asking the older agent to stop sharing")?;
+            elevation::end_older_agent(process)?;
+            log::info!("stopped an older agent that did not know how to step aside");
+        }
+        Err(e) if e.code == ControlError::UNKNOWN_REQUEST => anyhow::bail!(
+            "the agent that is running is older than this program and cannot be asked to stop; quit it and try again"
+        ),
+        Err(e) => return Err(e).context("asking the running agent to stop"),
+    }
+    drop(client);
+    log::info!("asked the running agent to stop; waiting for it to go");
+    let deadline = std::time::Instant::now() + HAND_OVER_WAIT;
+    loop {
+        match lampodesk_control::connect(endpoint).await {
+            Err(e) if nobody_listening(&e) => return Ok(resume_sharing),
+            _ if std::time::Instant::now() > deadline => anyhow::bail!("the agent that was running did not stop"),
+            _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// What running with administrator rights asks of the agent beyond what it does anyway.
+mod elevation {
+    /// Makes this process refuse to follow directory junctions that a user without
+    /// administrator rights made. The configuration and the connection log are written in this
+    /// user's folders; a program of this user could otherwise turn one of those folders into a
+    /// junction to a system folder and have this process write there with its rights. Windows
+    /// 11 22H2 and later know this setting; older systems go on without it.
+    #[cfg(windows)]
+    pub fn harden() {
+        use windows::Win32::System::SystemServices::PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY;
+        use windows::Win32::System::Threading::{ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
+
+        let mut policy = PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY::default();
+        // EnforceRedirectionTrust, the first bit.
+        policy.Anonymous.Flags = 1;
+        let set = unsafe {
+            SetProcessMitigationPolicy(
+                ProcessRedirectionTrustPolicy,
+                (&policy as *const PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY).cast(),
+                std::mem::size_of_val(&policy),
+            )
+        };
+        match set {
+            Ok(()) => log::info!("junctions made without administrator rights are not followed"),
+            Err(e) => log::warn!("this Windows cannot refuse junctions made without administrator rights: {e}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn harden() {}
+
+    /// Ends the process of an agent too old to be asked to stop. `process` is what serves this
+    /// user's control pipe; it is only ended if it is a lampodesk agent.
+    #[cfg(windows)]
+    pub fn end_older_agent(process: u32) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+
+        struct Owned(HANDLE);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+
+        let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let handle = Owned(
+            unsafe { OpenProcess(access, false, process) }.context("the older agent cannot be stopped from here")?,
+        );
+        let mut name = [0u16; 1024];
+        let mut length = name.len() as u32;
+        unsafe { QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut length) }
+            .context("finding out what serves the control channel")?;
+        let path = std::path::PathBuf::from(String::from_utf16_lossy(&name[..length as usize]));
+        let is_agent =
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("lampodesk-agent.exe"));
+        anyhow::ensure!(is_agent, "{} serves the control channel, and it is not a lampodesk agent", path.display());
+        unsafe { TerminateProcess(handle.0, 1) }.context("stopping the older agent")?;
+        unsafe {
+            let _ = WaitForSingleObject(handle.0, 10_000);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn end_older_agent(_process: u32) -> anyhow::Result<()> {
+        anyhow::bail!("only Windows stops an older agent from outside")
     }
 }
 
@@ -148,6 +300,9 @@ fn print_status(status: &Status) {
         None => println!("State:    {}", state_text(status.state)),
     }
     println!("Server:   {}", status.signal_url);
+    if status.elevated {
+        println!("Rights:   administrator (elevated apps take viewers' input too)");
+    }
     if !status.host_supported {
         println!("Sharing:  not available in this build");
     }

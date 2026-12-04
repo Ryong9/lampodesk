@@ -181,6 +181,29 @@ pub struct Controller {
     agent_note: Option<Note>,
     /// Whether the agent starts at login, as last read or set.
     autostart: bool,
+    /// An agent being started, why, with which rights, and then whether it was (false when the
+    /// user said no to Windows' prompt) or why not.
+    restart: Option<(Start, launch::Rights, Receiver<Result<bool, String>>)>,
+    rights_note: Option<Note>,
+    /// The switch for running the agent as administrator (Windows).
+    want_admin: bool,
+    /// Set once the agent has been looked at after the window opened, to bring an agent with
+    /// normal rights up to the switch then and only then.
+    opened_checked: bool,
+}
+
+/// What an agent is started for. A no to Windows' prompt for administrator rights means
+/// something different for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// The switch was flipped; the running agent is replaced to match it. A no turns it back off.
+    Switch,
+    /// Asking Windows again, with the switch on and an agent with normal rights running.
+    Retry,
+    /// The button that starts the agent when none runs. A no starts it with normal rights.
+    Button,
+    /// The window opened with the switch on and found an agent with normal rights.
+    Opened,
 }
 
 /// How long a toast stays, and how much of that it takes to fade out.
@@ -232,6 +255,128 @@ impl Controller {
             restart_agent: false,
             agent_note: None,
             autostart: autostart::enabled(),
+            restart: None,
+            rights_note: None,
+            want_admin: launch::wants_administrator(),
+            opened_checked: false,
+        }
+    }
+
+    /// The rights the switch asks for.
+    fn wanted_rights(&self) -> launch::Rights {
+        if self.want_admin {
+            launch::Rights::Administrator
+        } else {
+            launch::Rights::Normal
+        }
+    }
+
+    /// Where to say how starting an agent went: under the switch, or on the home screen.
+    fn start_note(&mut self, why: Start) -> &mut Option<Note> {
+        match why {
+            Start::Switch | Start::Retry => &mut self.rights_note,
+            Start::Button | Start::Opened => &mut self.home_note,
+        }
+    }
+
+    /// Starts an agent with `rights`, in place of the running one unless it is for the start
+    /// button. Windows' prompt for administrator rights holds the call until it is answered, so
+    /// it runs off this thread.
+    fn begin_restart(&mut self, why: Start, rights: launch::Rights, ctx: &egui::Context) {
+        let (done, outcome) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let started = std::thread::Builder::new().name("agent-start".into()).spawn(move || {
+            let result = if why == Start::Button { launch::start_agent(rights) } else { launch::restart_agent(rights) };
+            let _ = done.send(result.map_err(|e| format!("{e:#}")));
+            wake.request_repaint();
+        });
+        match started {
+            Ok(_) => {
+                *self.start_note(why) = None;
+                self.restart = Some((why, rights, outcome));
+            }
+            Err(e) => *self.start_note(why) = Some(Note::bad(format!("{e}"))),
+        }
+    }
+
+    fn watch_restart(&mut self) {
+        let Some((why, rights, outcome)) = &self.restart else { return };
+        let (why, rights) = (*why, *rights);
+        let result = match outcome.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("starting the agent stopped unexpectedly".to_string()),
+        };
+        self.restart = None;
+        let declined = match result {
+            // The window finds the new agent by itself.
+            Ok(true) if why == Start::Button => return,
+            Ok(true) => {
+                return self.toast(self.t(
+                    "에이전트를 다시 시작합니다. 잠시 뒤 이 창이 다시 연결됩니다.",
+                    "The agent is restarting. This window reconnects in a moment.",
+                ))
+            }
+            Ok(false) => true,
+            Err(e) => {
+                log::warn!("starting the agent: {e}");
+                *self.start_note(why) = Some(Note::bad(e));
+                false
+            }
+        };
+        // Administrator rights were not had; what that leaves depends on what they were for.
+        if rights != launch::Rights::Administrator {
+            return;
+        }
+        let note = match why {
+            Start::Switch => {
+                // The switch says what runs: it goes back off.
+                self.want_admin = false;
+                if let Err(e) = launch::set_wants_administrator(false) {
+                    log::warn!("could not turn the switch back off: {e:#}");
+                }
+                self.t(
+                    "관리자 권한으로 시작하지 못해 스위치를 껐습니다. 에이전트는 일반 권한으로 그대로 실행 중입니다.",
+                    "The agent could not start as administrator, so the switch is off again. It runs on with normal rights.",
+                )
+            }
+            Start::Button => match launch::start_agent(launch::Rights::Normal) {
+                Ok(_) => self.t(
+                    "관리자 권한으로 시작하지 못해 일반 권한으로 시작했습니다. 관리자 권한으로 열린 창은 조작할 수 없습니다.",
+                    "The agent could not start as administrator and started with normal rights. Windows opened as administrator cannot be used.",
+                ),
+                Err(e) => {
+                    self.home_note = Some(Note::bad(format!("{e:#}")));
+                    return;
+                }
+            },
+            Start::Retry | Start::Opened => self.t(
+                "관리자 권한으로 시작하지 못해 에이전트는 일반 권한으로 실행 중입니다. 관리자 권한으로 열린 창은 조작할 수 없습니다. 설정에서 다시 요청할 수 있습니다.",
+                "The agent could not start as administrator and runs with normal rights. Windows opened as administrator cannot be used. Settings can ask again.",
+            ),
+        };
+        // A failure already said why; a no to Windows gets the line above.
+        if declined || why == Start::Button {
+            *self.start_note(why) = Some(Note::bad(note));
+        }
+    }
+
+    /// With the switch on, brings an agent found running with normal rights when the window
+    /// opened up to it. Once: a no to Windows is not asked again until the user asks.
+    fn check_opened(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        if self.opened_checked {
+            return;
+        }
+        match &snapshot.status {
+            Some(status) => {
+                self.opened_checked = true;
+                if self.want_admin && status.host_supported && !status.elevated && self.restart.is_none() {
+                    self.begin_restart(Start::Opened, launch::Rights::Administrator, ctx);
+                }
+            }
+            // No agent: the start button follows the switch.
+            None if snapshot.agent.is_none() && snapshot.problem.is_some() => self.opened_checked = true,
+            None => {}
         }
     }
 
@@ -387,22 +532,36 @@ impl Controller {
     }
 
     /// Starts the agent when the window opens and finds none, and again after it was asked to
-    /// end for a restart. An agent ended on purpose is left ended.
-    fn keep_agent(&mut self, snapshot: &Snapshot) {
+    /// end for a restart. An agent ended on purpose is left ended. It starts with the rights the
+    /// switch asks for.
+    fn keep_agent(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
         if snapshot.agent.is_some() {
             self.agent_started_once = true;
             return;
         }
-        // Not known yet: the first attempt to reach it has not come back.
-        if snapshot.problem.is_none() {
+        // Not known yet: the first attempt to reach it has not come back. Or one is being
+        // started already, with Windows perhaps still asking.
+        if snapshot.problem.is_none() || self.restart.is_some() {
             return;
         }
         if !self.agent_started_once || self.restart_agent {
             self.agent_started_once = true;
             self.restart_agent = false;
-            if let Err(e) = launch::start_agent() {
-                self.agent_note = Some(Note::bad(format!("{e:#}")));
+            self.start_agent(ctx);
+        }
+    }
+
+    /// Starts an agent with the rights the switch asks for. With normal rights at once; as
+    /// administrator off this thread, since Windows asks first. A no then starts it with normal
+    /// rights, as the start button does.
+    fn start_agent(&mut self, ctx: &egui::Context) {
+        match self.wanted_rights() {
+            launch::Rights::Normal => {
+                if let Err(e) = launch::start_agent(launch::Rights::Normal) {
+                    self.agent_note = Some(Note::bad(format!("{e:#}")));
+                }
             }
+            rights => self.begin_restart(Start::Button, rights, ctx),
         }
     }
 
@@ -422,7 +581,7 @@ impl Controller {
                 }
                 Some(agent) => {
                     ui.label(RichText::new(format!("{} · {}", self.t("실행 중", "Running"), agent.agent_version)).color(GOOD).strong());
-                    let busy = self.restart_agent;
+                    let busy = self.restart_agent || self.restart.is_some();
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!busy, quiet(self.t("다시 시작", "Restart"))).clicked() {
                             self.agent_note = None;
@@ -439,16 +598,14 @@ impl Controller {
                         "Ended, it takes no connections and settings cannot be changed. A connected viewer is disconnected.",
                     ));
                 }
-                None if self.restart_agent => {
+                None if self.restart_agent || self.restart.is_some() => {
                     ui.label(RichText::new(self.t("다시 시작하는 중…", "Restarting…")).color(MUTED));
                 }
                 None => {
                     ui.label(RichText::new(self.t("꺼짐", "Not running")).color(MUTED).strong());
                     if ui.add(primary(self.t("에이전트 시작", "Start the agent"))).clicked() {
-                        self.agent_note = match launch::start_agent() {
-                            Ok(()) => None,
-                            Err(e) => Some(Note::bad(format!("{e:#}"))),
-                        };
+                        self.agent_note = None;
+                        self.start_agent(ui.ctx());
                     }
                 }
             }
@@ -578,7 +735,10 @@ impl eframe::App for Controller {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
         let snapshot = self.link.snapshot();
-        self.keep_agent(&snapshot);
+        // Here rather than in `ui`: the window may sit hidden behind the tray icon.
+        self.watch_restart();
+        self.check_opened(ctx, &snapshot);
+        self.keep_agent(ctx, &snapshot);
         self.announce_sessions(&snapshot);
         self.attend_to_consent(ctx, &snapshot);
         self.tend_tray(ctx, &snapshot);
@@ -947,11 +1107,22 @@ impl Controller {
             if let Some(problem) = &snapshot.problem {
                 muted(ui, problem);
             }
-            if ui.add(primary(self.t("에이전트 시작", "Start the agent"))).clicked() {
-                self.home_note = match launch::start_agent() {
-                    Ok(()) => None,
-                    Err(e) => Some(Note::bad(format!("{e:#}"))),
-                };
+            let pending = self.restart.is_some();
+            let label = if self.want_admin {
+                self.t("관리자 권한으로 에이전트 시작", "Start the agent as administrator")
+            } else {
+                self.t("에이전트 시작", "Start the agent")
+            };
+            if ui.add_enabled(!pending, primary(label)).clicked() {
+                self.begin_restart(Start::Button, self.wanted_rights(), ui.ctx());
+            }
+            if pending && self.want_admin {
+                muted(ui, self.t("Windows의 확인을 기다리는 중입니다.", "Waiting for Windows to confirm."));
+            } else if self.want_admin {
+                muted(ui, self.t(
+                    "설정에서 관리자 권한 앱 조작을 허용해 두었습니다. Windows가 한 번 묻습니다.",
+                    "Apps running as administrator are allowed in the settings. Windows asks once.",
+                ));
             }
             show_note(ui, &self.home_note);
         });
@@ -973,6 +1144,9 @@ impl Controller {
                     ui.label(RichText::new(&id).monospace().size(34.0));
                     ui.horizontal(|ui| {
                         pill(ui, label, fill, ink);
+                        if status.elevated {
+                            pill(ui, self.t("관리자 권한", "Administrator"), ACCENT_TINT, ACCENT_DEEP);
+                        }
                         self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), &id);
                     });
                     ui.label(RichText::new(detail).color(MUTED));
@@ -1080,6 +1254,18 @@ impl Controller {
         };
         let in_session = snapshot.status.as_ref().is_some_and(|s| !s.sessions.is_empty());
         let service = snapshot.agent.as_ref().is_some_and(|a| a.mode == Mode::Service);
+        // An elevated agent takes changes to who gets in only from an elevated client, which
+        // this window is not.
+        let locked = snapshot.status.as_ref().is_some_and(|s| s.elevated);
+        if locked {
+            card(ui, |ui| {
+                ui.label(RichText::new(self.t(
+                    "에이전트가 관리자 권한으로 실행 중이라 설정, 연결 코드, 비밀번호를 바꿀 수 없습니다. 바꾸려면 아래에서 관리자 권한 앱 조작을 끄세요.",
+                    "The agent runs as administrator, so the settings, the connection code and the password cannot be changed. Turn off apps running as administrator below to change them.",
+                )).color(ACCENT_DEEP));
+            });
+            ui.add_space(6.0);
+        }
 
         let mut draft = self.draft.take().unwrap_or_else(|| SettingsDraft::from_settings(saved));
         card(ui, |ui| {
@@ -1106,7 +1292,7 @@ impl Controller {
             ));
             ui.horizontal(|ui| {
                 let ready = model::looks_like_connection_code(&self.connection_code);
-                if ui.add_enabled(ready, primary(self.t("코드 등록", "Enter code"))).clicked() {
+                if ui.add_enabled(ready && !locked, primary(self.t("코드 등록", "Enter code"))).clicked() {
                     self.settings_note = None;
                     // Taken out of the field as it is sent: it is not left behind in a window
                     // that may sit hidden for days, and the button cannot send it twice.
@@ -1148,7 +1334,7 @@ impl Controller {
 
         let changes = draft.changes_from(saved);
         ui.horizontal(|ui| {
-            if ui.add_enabled(changes.is_some(), primary(self.t("저장", "Save"))).clicked() {
+            if ui.add_enabled(changes.is_some() && !locked, primary(self.t("저장", "Save"))).clicked() {
                 if let Some(patch) = changes.clone() {
                     self.settings_note = None;
                     self.link.send(Command::SaveSettings(patch));
@@ -1165,12 +1351,73 @@ impl Controller {
         self.draft = Some(draft);
 
         ui.add_space(6.0);
-        self.password(ui, in_session, service);
+        self.password(ui, in_session, service, locked);
         ui.add_space(6.0);
         self.agent_card(ui, snapshot);
+
+        if cfg!(windows) {
+            if let Some(status) = snapshot.status.as_ref().filter(|s| s.host_supported) {
+                ui.add_space(6.0);
+                self.rights(ui, status);
+            }
+        }
     }
 
-    fn password(&mut self, ui: &mut Ui, in_session: bool, service: bool) {
+    /// The switch for running the agent with administrator rights, and what runs now.
+    fn rights(&mut self, ui: &mut Ui, status: &Status) {
+        card(ui, |ui| {
+            let pending = self.restart.is_some();
+            ui.horizontal(|ui| {
+                let caption = self.t("관리자 권한 앱 조작 허용", "Allow apps running as administrator");
+                ui.label(RichText::new(caption).strong().size(17.0));
+                if switch(ui, self.want_admin, !pending, caption) {
+                    self.flip_administrator(status, ui.ctx());
+                }
+                if status.elevated {
+                    pill(ui, self.t("관리자 권한으로 실행 중", "Running as administrator"), ACCENT_TINT, ACCENT_DEEP);
+                } else {
+                    pill(ui, self.t("일반 권한으로 실행 중", "Running with normal rights"), QUIET_TINT, MUTED);
+                }
+            });
+            if status.elevated {
+                ui.label(self.t(
+                    "작업 관리자처럼 관리자 권한으로 열린 창도 뷰어가 마우스와 키보드로 조작할 수 있습니다. 이 동안 파일 받기는 꺼집니다.",
+                    "Viewers can use the mouse and keyboard in windows opened as administrator, such as Task Manager. Receiving files is off meanwhile.",
+                ));
+            } else {
+                ui.label(self.t(
+                    "지금은 작업 관리자처럼 관리자 권한으로 열린 창에 뷰어의 마우스와 키보드가 전달되지 않습니다.",
+                    "Windows opened as administrator, such as Task Manager, do not take viewers' mouse and keyboard now.",
+                ));
+            }
+            muted(ui, self.t(
+                "켜면 Windows가 관리자 권한을 한 번 묻고 에이전트를 다시 시작합니다. 접속 중인 뷰어는 한 번 끊기고, 같은 ID와 비밀번호로 다시 접속할 수 있습니다. 켜 둔 동안에는 에이전트를 시작할 때마다 Windows가 한 번 묻습니다. 관리자 권한으로 실행하는 동안에는 이 PC에서 같은 사용자로 실행되는 다른 프로그램도 접속 비밀번호를 읽어 관리자 권한 창을 조작할 수 있으니, 믿을 수 있는 PC에서만 켜세요.",
+                "Turning it on has Windows ask once for administrator rights and restarts the agent. The viewer is disconnected once and can reconnect with the same ID and password. While it is on, Windows asks each time the agent starts. Meanwhile, other programs running as this user can read the access password and use windows opened as administrator, so turn it on only on a machine you trust.",
+            ));
+            if pending {
+                muted(ui, self.t("Windows의 확인을 기다리는 중입니다.", "Waiting for Windows to confirm."));
+            } else if self.want_admin && !status.elevated && ui.add(quiet(self.t("Windows에 다시 요청", "Ask Windows again"))).clicked() {
+                self.begin_restart(Start::Retry, launch::Rights::Administrator, ui.ctx());
+            }
+            show_note(ui, &self.rights_note);
+        });
+    }
+
+    /// Flips the switch, remembers it, and restarts the agent when what runs no longer matches.
+    fn flip_administrator(&mut self, status: &Status, ctx: &egui::Context) {
+        let on = !self.want_admin;
+        if let Err(e) = launch::set_wants_administrator(on) {
+            self.rights_note = Some(Note::bad(format!("{e:#}")));
+            return;
+        }
+        self.want_admin = on;
+        self.rights_note = None;
+        if on != status.elevated {
+            self.begin_restart(Start::Switch, self.wanted_rights(), ctx);
+        }
+    }
+
+    fn password(&mut self, ui: &mut Ui, in_session: bool, service: bool, locked: bool) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.t("접속 비밀번호", "Access password")).strong().size(17.0));
@@ -1208,11 +1455,11 @@ impl Controller {
                 muted(ui, problem);
             }
             ui.horizontal(|ui| {
-                if ui.add_enabled(problem.is_none(), primary(self.t("비밀번호 변경", "Change password"))).clicked() {
+                if ui.add_enabled(problem.is_none() && !locked, primary(self.t("비밀번호 변경", "Change password"))).clicked() {
                     self.password_note = None;
                     self.link.send(Command::SetPassword(Some(self.new_password.trim().to_string())));
                 }
-                if ui.add(quiet(self.t("무작위로 만들고 한 번 보기", "Generate one and show it once"))).clicked() {
+                if ui.add_enabled(!locked, quiet(self.t("무작위로 만들고 한 번 보기", "Generate one and show it once"))).clicked() {
                     self.password_note = None;
                     self.link.send(Command::SetPassword(None));
                 }
@@ -1660,6 +1907,7 @@ mod tests {
                 consent_requests: Vec::new(),
                 agent_version: "0.1.0".into(),
                 mode: Mode::User,
+                elevated: false,
             }),
             settings: None,
             log,

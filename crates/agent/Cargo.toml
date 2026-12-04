@@ -27,3 +27,7 @@ lampodesk-icon = { workspace = true, features = ["build"] }
 # The host exists for Windows and macOS. Elsewhere the agent answers controllers without it.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 lampodesk-host.workspace = true
+
+# What an agent running with administrator rights sets for itself.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_SystemServices", "Win32_System_Threading"] }
