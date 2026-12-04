@@ -207,23 +207,59 @@ fn finish_auth(guard: &AuthGuard, state: &HostAuth, attempt: &Attempt, viewer_co
 /// previous one, the way a second remote login would.
 #[derive(Default)]
 pub(crate) struct ActiveSession {
-    current: Mutex<Option<Arc<Notify>>>,
+    current: Mutex<Option<ActiveViewer>>,
+}
+
+struct ActiveViewer {
+    kicked: Arc<Notify>,
+    input: Option<Box<dyn Injector>>,
+}
+
+impl Drop for ActiveViewer {
+    fn drop(&mut self) {
+        if let Some(input) = &mut self.input {
+            input.release_all();
+        }
+    }
+}
+
+struct InputOwner<'a> {
+    active: &'a ActiveSession,
+    kicked: Arc<Notify>,
+}
+
+impl InputOwner<'_> {
+    fn with_input(&self, apply: impl FnOnce(&mut dyn Injector)) {
+        let mut current = self.active.current.lock().unwrap();
+        if let Some(viewer) = current.as_mut().filter(|v| Arc::ptr_eq(&v.kicked, &self.kicked)) {
+            if let Some(input) = viewer.input.as_deref_mut() {
+                apply(input);
+            }
+        }
+    }
+}
+
+impl Drop for InputOwner<'_> {
+    fn drop(&mut self) {
+        let mut current = self.active.current.lock().unwrap();
+        if current.as_ref().is_some_and(|v| Arc::ptr_eq(&v.kicked, &self.kicked)) {
+            *current = None;
+        }
+    }
 }
 
 impl ActiveSession {
-    fn take_over(&self) -> Arc<Notify> {
-        let mine = Arc::new(Notify::new());
-        if let Some(previous) = self.current.lock().unwrap().replace(mine.clone()) {
-            previous.notify_one();
-        }
-        mine
-    }
-
-    fn release(&self, mine: &Arc<Notify>) {
+    fn take_over(&self, input: Option<Box<dyn Injector>>) -> InputOwner<'_> {
+        let kicked = Arc::new(Notify::new());
         let mut current = self.current.lock().unwrap();
-        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, mine)) {
-            *current = None;
+        if let Some(previous) = current.take() {
+            previous.kicked.notify_one();
+            // Drop the old injector under the same lock used to deliver input. Its releases
+            // must finish before the next viewer can press a key or start a drag.
+            drop(previous);
         }
+        *current = Some(ActiveViewer { kicked: kicked.clone(), input });
+        InputOwner { active: self, kicked }
     }
 }
 
@@ -537,10 +573,9 @@ pub(crate) async fn run(
     let mut video: Option<Video> = None;
     // Encoded frames and stream events of the running capture, straight from its bounded queue.
     let mut frames: Option<mpsc::Receiver<VideoEvent>> = None;
-    let mut injector: Option<Box<dyn Injector>> = None;
     let mut clipboard: Option<ClipboardSync> = None;
     let mut files: Option<FileReceiver> = None;
-    let mut takeover: Option<Arc<Notify>> = None;
+    let mut takeover: Option<InputOwner<'_>> = None;
     let mut signaling_open = true;
     let deadline = tokio::time::sleep(AUTH_TIMEOUT);
     tokio::pin!(deadline);
@@ -557,7 +592,7 @@ pub(crate) async fn run(
         #[cfg(target_os = "macos")]
         let mut _session_power;
         loop {
-            let kicked = takeover.clone().unwrap_or_else(|| idle.clone());
+            let kicked = takeover.as_ref().map(|owner| &owner.kicked).unwrap_or(&idle).clone();
             tokio::select! {
                 _ = &mut deadline, if !matches!(auth, AuthState::Authenticated) => {
                     if matches!(auth, AuthState::AwaitConsent { .. }) {
@@ -631,8 +666,8 @@ pub(crate) async fn run(
                                     log::info!("[{session}] the viewer went quiet; capture paused");
                                     video.control.pause();
                                 }
-                                if let Some(injector) = injector.as_mut() {
-                                    injector.release_all();
+                                if let Some(owner) = &takeover {
+                                    owner.with_input(|i| i.release_all());
                                 }
                             }
                             RTCPeerConnectionState::Connected => {
@@ -733,7 +768,7 @@ pub(crate) async fn run(
                                 }
                             }
                             (AuthState::Authenticated, body) => {
-                                handle_message(label, body, &control, video.as_ref(), injector.as_deref_mut()).await?;
+                                handle_message(label, body, &control, video.as_ref(), takeover.as_ref()).await?;
                             }
                             // Anything else before authentication is ignored, not answered.
                             _ => {}
@@ -752,7 +787,12 @@ pub(crate) async fn run(
                             return Ok("declined at this machine");
                         }
                         auth = AuthState::Authenticated;
-                        takeover = Some(shared.active.take_over());
+                        let injector = if config.host.allow_input {
+                            input::create().map_err(|e| log::warn!("input injection unavailable: {e:#}")).ok()
+                        } else {
+                            None
+                        };
+                        takeover = Some(shared.active.take_over(injector));
                         #[cfg(target_os = "macos")]
                         {
                             _session_power = crate::power::SessionPower::acquire();
@@ -764,12 +804,6 @@ pub(crate) async fn run(
                             os: std::env::consts::OS.to_string(),
                         })).await?;
 
-                        if config.host.allow_input {
-                            match input::create() {
-                                Ok(i) => injector = Some(i),
-                                Err(e) => log::warn!("input injection unavailable: {e:#}"),
-                            }
-                        }
                         if config.host.allow_clipboard {
                             let to_session = events_tx.clone();
                             match ClipboardSync::start(move |text| {
@@ -863,12 +897,7 @@ pub(crate) async fn run(
     if let Some(video) = &video {
         video.control.stop();
     }
-    if let Some(mut injector) = injector {
-        injector.release_all();
-    }
-    if let Some(mine) = &takeover {
-        shared.active.release(mine);
-    }
+    drop(takeover);
     let _ = signal.send(SignalMsg::Bye { session: session.clone() });
     let _ = pc.close().await;
     close_on_error.disarm();
@@ -910,7 +939,7 @@ async fn handle_message(
     body: Body,
     control: &Arc<dyn DataChannel>,
     video: Option<&Video>,
-    injector: Option<&mut (dyn Injector + 'static)>,
+    owner: Option<&InputOwner<'_>>,
 ) -> Result<()> {
     let display = video.map(|v| v.control.display_rect()).unwrap_or_default();
     // Until the capture has opened, which can take seconds, where the screen is is not known.
@@ -919,25 +948,25 @@ async fn handle_message(
     let placed = display.width > 0 && display.height > 0;
     match body {
         Body::MouseMove(m) => {
-            if let (Some(injector), true) = (injector, placed) {
-                injector.mouse_move(display, m.x, m.y);
+            if let (Some(owner), true) = (owner, placed) {
+                owner.with_input(|i| i.mouse_move(display, m.x, m.y));
             }
         }
         Body::MouseButton(b) if label == channel::CONTROL => {
             // A release still goes through: the button it lets go of was pressed on a screen
             // that was known.
-            if let (Some(injector), Ok(button), true) = (injector, proto::Button::try_from(b.button), placed || !b.down) {
-                injector.mouse_button(display, button, b.down, b.x, b.y);
+            if let (Some(owner), Ok(button), true) = (owner, proto::Button::try_from(b.button), placed || !b.down) {
+                owner.with_input(|i| i.mouse_button(display, button, b.down, b.x, b.y));
             }
         }
         Body::MouseWheel(w) if label == channel::CONTROL => {
-            if let Some(injector) = injector {
-                injector.mouse_wheel(w.dx, w.dy);
+            if let Some(owner) = owner {
+                owner.with_input(|i| i.mouse_wheel(w.dx, w.dy));
             }
         }
         Body::Key(k) if label == channel::CONTROL => {
-            if let Some(injector) = injector {
-                injector.key(k.usb, k.down);
+            if let Some(owner) = owner {
+                owner.with_input(|i| i.key(k.usb, k.down));
             }
         }
         Body::RequestKeyframe(_) => {
@@ -1398,15 +1427,48 @@ mod tests {
     #[tokio::test]
     async fn newer_session_takes_over() {
         let active = ActiveSession::default();
-        let first = active.take_over();
-        let second = active.take_over();
+        let first = active.take_over(None);
+        let second = active.take_over(None);
         // The first session is told to leave; the second is not.
-        tokio::time::timeout(Duration::from_millis(100), first.notified()).await.expect("first was kicked");
-        assert!(tokio::time::timeout(Duration::from_millis(50), second.notified()).await.is_err());
+        tokio::time::timeout(Duration::from_millis(100), first.kicked.notified()).await.expect("first was kicked");
+        assert!(tokio::time::timeout(Duration::from_millis(50), second.kicked.notified()).await.is_err());
         // A stale session releasing must not clear the current owner.
-        active.release(&first);
+        drop(first);
         assert!(active.current.lock().unwrap().is_some());
-        active.release(&second);
+        drop(second);
         assert!(active.current.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn takeover_releases_before_new_input_and_rejects_stale_work() {
+        #[derive(Default)]
+        struct Trace(Arc<Mutex<Vec<&'static str>>>);
+
+        impl Injector for Trace {
+            fn key(&mut self, _: u32, down: bool) {
+                self.0.lock().unwrap().push(if down { "down" } else { "up" });
+            }
+            fn mouse_move(&mut self, _: video::DisplayRect, _: f32, _: f32) { unreachable!() }
+            fn mouse_button(&mut self, _: video::DisplayRect, _: proto::Button, _: bool, _: f32, _: f32) { unreachable!() }
+            fn mouse_wheel(&mut self, _: f32, _: f32) { unreachable!() }
+            fn release_all(&mut self) { self.0.lock().unwrap().push("release"); }
+        }
+
+        let active = ActiveSession::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let first = active.take_over(Some(Box::new(Trace(events.clone()))));
+        first.with_input(|i| i.key(0x07_00e1, true));
+        let second = active.take_over(Some(Box::new(Trace(events.clone()))));
+        second.with_input(|i| i.key(0x07_00e1, true));
+        first.with_input(|_| panic!("old owner could still send input"));
+        drop(first);
+        second.with_input(|i| i.key(0x07_00e1, false));
+        // Taking over with input disabled still revokes and drains the old input owner.
+        let view_only = active.take_over(None);
+        second.with_input(|_| panic!("old owner survived a view-only takeover"));
+        view_only.with_input(|_| panic!("input disabled"));
+        drop(second);
+        drop(view_only);
+        assert_eq!(*events.lock().unwrap(), ["down", "release", "down", "up", "release"]);
     }
 }
