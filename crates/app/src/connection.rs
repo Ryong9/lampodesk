@@ -16,13 +16,20 @@ impl Server {
         let Some(status) = status else { return Self::Offline };
         match status.state {
             AgentState::Off => Self::Offline,
-            AgentState::Connecting | AgentState::InSession if status.detail.is_some() => Self::Failed,
+            // The agent keeps trying a server it lost or has not reached yet, so it is still
+            // connecting; why the last try failed is told beside it (`host_retrying`).
             AgentState::Connecting => Self::Connecting,
+            AgentState::InSession if status.detail.is_some() => Self::Connecting,
             AgentState::Waiting | AgentState::InSession => Self::Online,
             AgentState::Error if status.detail.as_deref().is_some_and(|s| s.starts_with(lampodesk_control::HOST_START_ERROR)) => Self::Offline,
             AgentState::Error => Self::Failed,
         }
     }
+}
+
+/// Whether the agent could not reach the signaling server, or lost it, and is trying again.
+pub fn host_retrying(status: Option<&Status>) -> bool {
+    status.is_some_and(|s| matches!(s.state, AgentState::Connecting | AgentState::InSession) && s.detail.is_some())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +109,38 @@ impl Connection {
 mod tests {
     use super::*;
     use ViewerProgress::*;
+
+    fn status(state: AgentState, detail: Option<&str>) -> Status {
+        Status {
+            state,
+            detail: detail.map(Into::into),
+            device_id: String::new(),
+            signal_url: String::new(),
+            sharing: true,
+            host_supported: true,
+            sessions: Vec::new(),
+            consent_requests: Vec::new(),
+            agent_version: String::new(),
+            mode: lampodesk_control::Mode::User,
+            elevated: false,
+        }
+    }
+
+    #[test]
+    fn an_agent_trying_the_server_again_is_connecting() {
+        let retrying = status(AgentState::Connecting, Some("signaling connection unavailable; retrying"));
+        assert_eq!(Server::from_host(Some(&retrying)), Server::Connecting);
+        assert!(host_retrying(Some(&retrying)));
+        let first_try = status(AgentState::Connecting, None);
+        assert_eq!(Server::from_host(Some(&first_try)), Server::Connecting);
+        assert!(!host_retrying(Some(&first_try)));
+        let in_session = status(AgentState::InSession, Some("signaling connection unavailable; retrying"));
+        assert_eq!(Server::from_host(Some(&in_session)), Server::Connecting);
+        assert!(host_retrying(Some(&in_session)));
+        let refused = status(AgentState::Error, Some("device id is owned by another host"));
+        assert_eq!(Server::from_host(Some(&refused)), Server::Failed);
+        assert!(!host_retrying(Some(&refused)));
+    }
 
     #[test]
     fn server_failure_and_peer_auth_failure_are_distinct() {

@@ -5,9 +5,9 @@
 //! that is read here a few times a second and passed on when it has changed, for the viewer to
 //! draw with its own pointer. The pointer then moves at the viewer without waiting for video.
 //!
-//! The image is sent at one pixel to the point, the size the pointer has on a display that is
-//! not Retina. A viewer draws it unscaled, beside a picture it usually shows smaller than it is,
-//! and at two pixels to the point the pointer would be twice the size it should be there.
+//! The image is sent in the pixels of the picture: two to the point where a Retina display is
+//! captured at its own size. A viewer draws the pointer at the scale it shows the picture at,
+//! so the two have to be measured alike, as they are from a Windows host.
 //!
 //! Whether the pointer is hidden (a video player, a game) cannot be read this way; a hidden
 //! pointer stays shown at the viewer in its last shape.
@@ -56,12 +56,13 @@ impl Pointer {
     /// `None` when the system gives this process no pointer image, which is then for the capture
     /// to draw into the picture instead.
     pub fn new() -> Option<Self> {
-        read().map(|_| Self { last: None })
+        read(1.0).map(|_| Self { last: None })
     }
 
-    /// The pointer's image, if it is not the one returned last time.
-    pub fn changed(&mut self) -> Option<CursorImage> {
-        let image = read()?;
+    /// The pointer's image at `scale` pixels to the point, if it is not the one returned last
+    /// time. A picture captured at another size makes it another image, which is sent again.
+    pub fn changed(&mut self, scale: f64) -> Option<CursorImage> {
+        let image = read(scale)?;
         if self.last.as_ref() == Some(&image) {
             return None;
         }
@@ -70,8 +71,13 @@ impl Pointer {
     }
 }
 
-/// The system's pointer as it is now.
-fn read() -> Option<CursorImage> {
+/// The least and the most pixels to the point a pointer is drawn at: a picture scaled down from
+/// a large display, and a display denser than any made.
+const SCALE_RANGE: (f64, f64) = (0.5, 4.0);
+
+/// The system's pointer as it is now, drawn at `scale` pixels to the point.
+fn read(scale: f64) -> Option<CursorImage> {
+    let scale = if scale.is_finite() { scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1) } else { 1.0 };
     // This thread has no pool of its own, and what AppKit hands out here would otherwise stay
     // until the thread ends: a few objects several times a second, for as long as a session lasts.
     autoreleasepool(|_| {
@@ -85,9 +91,11 @@ fn read() -> Option<CursorImage> {
         if !(width >= 1.0 && height >= 1.0 && width <= MAX_SIDE as f64 && height <= MAX_SIDE as f64) {
             return None;
         }
-        let (w, h) = (width.ceil() as usize, height.ceil() as usize);
+        let side = |points: f64| ((points * scale).ceil() as usize).clamp(1, MAX_SIDE);
+        let (w, h) = (side(width), side(height));
         let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w as f64, h as f64));
-        // The representation that suits this size: the one for displays that are not Retina.
+        // The representation that suits this many pixels: the one for Retina displays when the
+        // picture has their pixels, so the pointer is as sharp as what is around it.
         let picture = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
 
         let mut rgba = vec![0u8; w * h * 4];
@@ -111,7 +119,8 @@ fn read() -> Option<CursorImage> {
 
         // The hot spot is counted from the top left, as the rows of the image are.
         let hot = cursor.hotSpot();
-        let within = |v: f64, side: usize| if v.is_finite() { (v.round().max(0.0) as usize).min(side - 1) as u32 } else { 0 };
+        let within =
+            |v: f64, side: usize| if v.is_finite() { ((v * scale).round().max(0.0) as usize).min(side - 1) as u32 } else { 0 };
         Some(CursorImage { width: w as u32, height: h as u32, hot_x: within(hot.x, w), hot_y: within(hot.y, h), rgba })
     })
 }
@@ -156,13 +165,33 @@ mod tests {
     /// server) has no pointer to read: that is not what this checks.
     #[test]
     fn the_pointer_of_this_machine_is_an_image_with_a_hot_spot_inside_it() {
-        let Some(image) = read() else { return };
+        let Some(image) = read(1.0) else { return };
         assert!(image.width >= 1 && image.height >= 1);
         assert_eq!(image.rgba.len(), image.width as usize * image.height as usize * 4);
         assert!(image.hot_x < image.width && image.hot_y < image.height);
         assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), "a pointer nobody could see");
         // The same pointer read again is the same image, so it is not sent again.
         let mut pointer = Pointer { last: Some(image) };
-        assert!(pointer.changed().is_none() || read().is_some());
+        assert!(pointer.changed(1.0).is_none() || read(1.0).is_some());
+    }
+
+    /// At two pixels to the point the image has twice the pixels a side, and its hot spot is
+    /// still inside it. Another program may change the pointer between the two readings, so the
+    /// sizes are compared only when both are of one pointer.
+    #[test]
+    fn the_pointer_is_drawn_in_the_pixels_of_the_picture() {
+        let (Some(once), Some(twice), Some(again)) = (read(1.0), read(2.0), read(1.0)) else { return };
+        assert_eq!(twice.rgba.len(), twice.width as usize * twice.height as usize * 4);
+        assert!(twice.hot_x < twice.width && twice.hot_y < twice.height);
+        assert!(twice.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), "a pointer nobody could see");
+        if once == again {
+            assert_eq!((twice.width, twice.height), (once.width * 2, once.height * 2));
+        }
+        // A scale that means nothing is read as one pixel to the point.
+        if let Some(odd) = read(f64::NAN) {
+            if once == again {
+                assert_eq!((odd.width, odd.height), (once.width, once.height));
+            }
+        }
     }
 }

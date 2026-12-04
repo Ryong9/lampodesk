@@ -165,6 +165,16 @@ fn capture_size(width: u32, height: u32) -> (u32, u32) {
     (scale(width), scale(height))
 }
 
+/// How many pixels a picture `picture_width` wide has to the point of a display `point_width`
+/// points wide. One where the display's width is not known.
+fn pixels_per_point(picture_width: u32, point_width: i32) -> f64 {
+    if point_width > 0 && picture_width > 0 {
+        picture_width as f64 / point_width as f64
+    } else {
+        1.0
+    }
+}
+
 /// Everything that depends on the display and its mode. Rebuilt when either changes or the
 /// capture is lost.
 struct Stage {
@@ -191,6 +201,12 @@ impl Stage {
             encoder.name()
         );
         Ok(Self { capture, encoder, display, width, height })
+    }
+
+    /// How many pixels of the picture one point of the display takes: the scale the pointer's
+    /// image is drawn at, so it is measured as the picture is.
+    fn pixels_per_point(&self) -> f64 {
+        pixels_per_point(self.width, self.display.rect.width)
     }
 
     fn config(&self, settings: &VideoSettings) -> VideoEvent {
@@ -336,7 +352,8 @@ impl<'a> Pipeline<'a> {
 
         if self.last_pointer_check.elapsed() >= POINTER_CHECK {
             self.last_pointer_check = Instant::now();
-            if let Some(image) = self.pointer.as_mut().and_then(Pointer::changed) {
+            let scale = stage.pixels_per_point();
+            if let Some(image) = self.pointer.as_mut().and_then(|pointer| pointer.changed(scale)) {
                 sink(VideoEvent::Cursor(image));
             }
         }
@@ -485,6 +502,18 @@ fn build_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pointer_is_measured_in_the_pixels_of_the_picture() {
+        // A Retina display captured at its own size, one that is not, and one scaled down for
+        // the encoder.
+        assert_eq!(pixels_per_point(3024, 1512), 2.0);
+        assert_eq!(pixels_per_point(1920, 1920), 1.0);
+        assert_eq!(pixels_per_point(3840, 2560), 1.5);
+        // A display whose width is not known.
+        assert_eq!(pixels_per_point(1920, 0), 1.0);
+        assert_eq!(pixels_per_point(0, 1920), 1.0);
+    }
 
     #[test]
     fn a_display_is_captured_at_its_own_size_when_the_encoder_takes_it() {
