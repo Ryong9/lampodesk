@@ -16,6 +16,7 @@ use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use lampodesk_icon::Link;
 
+use crate::cursor;
 use crate::decode::Frame;
 use crate::input;
 use crate::overlay::{Action, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
@@ -122,6 +123,10 @@ struct App {
     /// The remote machine's pointer image, to put back when the pointer returns to the picture.
     /// `None` means the remote pointer is hidden.
     remote_cursor: Option<CustomCursor>,
+    /// That image as the host sent it, to draw again when the picture is shown at another size.
+    remote_shape: Option<proto::CursorShape>,
+    /// The size `remote_cursor` was made at.
+    remote_cursor_size: (u16, u16),
 }
 
 /// The shortcut that enters and leaves full screen. It is chosen not to collide with anything
@@ -176,6 +181,8 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         overlay_wake_at: None,
         test_restore_at: None,
         remote_cursor: None,
+        remote_shape: None,
+        remote_cursor_size: (0, 0),
     };
     event_loop.run_app(&mut app)?;
     Ok(app.exit_reason)
@@ -262,6 +269,7 @@ impl App {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_content(painted.content);
         }
+        self.fit_cursor(event_loop);
         self.update_pointer_target();
         if painted.repaint {
             window.request_redraw();
@@ -378,6 +386,8 @@ impl App {
         if first {
             self.fit_window_to(decoded.frame.width, decoded.frame.height);
         }
+        // The first picture, or one of another size, changes the scale the pointer is drawn at.
+        self.fit_cursor(event_loop);
 
         self.stats.frames += 1;
         self.stats.decode_ms += decoded.decode_ms;
@@ -465,6 +475,7 @@ impl App {
 
     fn set_cursor(&mut self, event_loop: &ActiveEventLoop, shape: proto::CursorShape) {
         if shape.rgba.is_empty() || shape.width == 0 || shape.height == 0 {
+            self.remote_shape = None;
             self.remote_cursor = None;
             self.apply_cursor();
             return;
@@ -473,8 +484,47 @@ impl App {
         if shape.rgba.len() != w as usize * h as usize * 4 {
             return;
         }
-        match CustomCursor::from_rgba(shape.rgba, w, h, shape.hot_x.min(w as u32 - 1) as u16, shape.hot_y.min(h as u32 - 1) as u16)
-        {
+        self.remote_shape = Some(shape);
+        self.build_cursor(event_loop);
+    }
+
+    /// The size the remote pointer is to be drawn at now: that of the picture beside it. Before
+    /// there is a picture, as it came.
+    fn cursor_size(&self) -> Option<(u16, u16)> {
+        let shape = self.remote_shape.as_ref()?;
+        let window = self.window.as_ref()?;
+        let picture_scale = self.renderer.as_ref().and_then(|renderer| {
+            let (picture_width, _) = renderer.picture_size()?;
+            let (_, _, shown_width, _) = renderer.picture_rect()?;
+            (picture_width > 0 && shown_width > 0.0).then(|| shown_width / picture_width as f64)
+        });
+        Some(match picture_scale {
+            Some(scale) => cursor::size_for(shape.width, shape.height, scale, window.scale_factor()),
+            None => (shape.width as u16, shape.height as u16),
+        })
+    }
+
+    /// Draws the remote pointer again if the picture is now shown at another size.
+    fn fit_cursor(&mut self, event_loop: &ActiveEventLoop) {
+        if self.cursor_size().is_some_and(|size| size != self.remote_cursor_size) {
+            self.build_cursor(event_loop);
+        }
+    }
+
+    /// Makes the system pointer out of the image the host sent, at the size it is to have here.
+    fn build_cursor(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((w, h)) = self.cursor_size() else { return };
+        let Some(shape) = self.remote_shape.as_ref() else { return };
+        // Tried once for this size, whether or not the system takes the image.
+        self.remote_cursor_size = (w, h);
+        let rgba = if (w as u32, h as u32) == (shape.width, shape.height) {
+            shape.rgba.clone()
+        } else {
+            cursor::resample(&shape.rgba, shape.width as usize, shape.height as usize, w as usize, h as usize)
+        };
+        let hot = (cursor::hot_spot(shape.hot_x, shape.width, w), cursor::hot_spot(shape.hot_y, shape.height, h));
+        log::debug!("the remote pointer, {}x{} at the host, is drawn as {w}x{h}", shape.width, shape.height);
+        match CustomCursor::from_rgba(rgba, w, h, hot.0, hot.1) {
             Ok(source) => {
                 self.remote_cursor = Some(event_loop.create_custom_cursor(source));
                 self.apply_cursor();

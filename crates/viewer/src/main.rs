@@ -1,6 +1,7 @@
 //! lampodesk-viewer: shows and controls a remote lampodesk host.
 
 mod app;
+mod cursor;
 mod decode;
 mod icon;
 mod input;
