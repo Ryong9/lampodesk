@@ -249,6 +249,109 @@ pub fn ico(look: &Look) -> Result<Vec<u8>, png::EncodingError> {
 }
 
 /// For the build scripts of lampodesk's programs.
+#[cfg(all(target_os = "macos", feature = "file-icon"))]
+pub mod macos {
+    //! The icon of a bare executable.
+    //!
+    //! An application in a bundle names its icon in the bundle. A bare executable has none, and
+    //! macOS shows the one it has for every Unix program, a black tile that says "exec":
+    //! on the corner of a minimized window in the Dock, in Finder, and wherever else the system
+    //! draws the program rather than the program itself. What a running program sets as its
+    //! application icon changes its Dock tile only.
+    //!
+    //! macOS lets a file carry an icon of its own, kept beside its contents and not in them.
+    //! Giving the executable the app's icon there is what the system then shows for it.
+
+    use std::path::Path;
+
+    /// Whether `executable` is inside an application bundle, which brings its own icon.
+    pub fn in_bundle(executable: &Path) -> bool {
+        let mut parts = executable.components().rev().map(|c| c.as_os_str());
+        // <name>.app/Contents/MacOS/<executable>
+        parts.next().is_some()
+            && parts.next().is_some_and(|c| c == "MacOS")
+            && parts.next().is_some_and(|c| c == "Contents")
+            && parts.next().is_some_and(|c| Path::new(c).extension().is_some_and(|e| e == "app"))
+    }
+
+    /// Gives this program's executable the icon `look`, unless it runs from a bundle. Called
+    /// first thing, on the main thread: the system reads the icon when the program becomes an
+    /// application, and a program that set it after that shows the old one until it runs again.
+    ///
+    /// The icon is kept in the file's extended attributes: the contents, and so the program's
+    /// signature, are as they were. Where the file cannot be written (installed for every user,
+    /// say) nothing changes and the program runs as before.
+    pub fn mark_executable(look: &crate::Look) {
+        let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) else { return };
+        if in_bundle(&executable) {
+            return;
+        }
+        let Some(path) = executable.to_str() else { return };
+        let Ok(bytes) = crate::png_in(look, 512, crate::MACOS_SHARE) else { return };
+        if !set_file_icon(path, &bytes) {
+            log_once(path);
+        }
+    }
+
+    fn set_file_icon(path: &str, png: &[u8]) -> bool {
+        use objc2::runtime::AnyObject;
+        use objc2::AllocAnyThread;
+        let data = objc2_foundation::NSData::with_bytes(png);
+        let Some(image) = objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data) else { return false };
+        let path = objc2_foundation::NSString::from_str(path);
+        // SAFETY: `sharedWorkspace` returns the one workspace object, and
+        // `setIcon:forFile:options:` takes an image, a path and option bits (none here) and
+        // returns a BOOL. Both objects live across the call.
+        unsafe {
+            let workspace: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return false;
+            }
+            objc2::msg_send![workspace, setIcon: &*image, forFile: &*path, options: 0usize]
+        }
+    }
+
+    /// Said on standard error, where a program started by hand shows it and one started by the
+    /// system does not: no logger is up this early.
+    fn log_once(path: &str) {
+        if std::env::var_os("LAMPODESK_LOG").is_some() {
+            eprintln!("the icon of {path} could not be set; minimized windows show the system's");
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_program_in_a_bundle_is_told_from_a_bare_one() {
+            assert!(in_bundle(Path::new("/Applications/Lampodesk.app/Contents/MacOS/lampodesk")));
+            assert!(in_bundle(Path::new("/Users/someone/Applications/Lampodesk LAN.app/Contents/MacOS/lampodesk-viewer")));
+            assert!(!in_bundle(Path::new("/usr/local/bin/lampodesk")));
+            assert!(!in_bundle(Path::new("/Users/someone/dev/lampodesk/target/debug/lampodesk")));
+            // A folder that only looks like part of one.
+            assert!(!in_bundle(Path::new("/tmp/Contents/MacOS/lampodesk")));
+            assert!(!in_bundle(Path::new("/tmp/Lampodesk.app/MacOS/lampodesk")));
+            assert!(!in_bundle(Path::new("lampodesk")));
+        }
+
+        /// A file given the icon carries it in its attributes, with its contents untouched.
+        #[test]
+        fn a_file_takes_the_icon_beside_its_contents() {
+            let path = std::env::temp_dir().join(format!("ldk-file-icon-{}", std::process::id()));
+            std::fs::write(&path, b"not a program").unwrap();
+            let png = crate::png_in(&crate::Look::APP, 512, crate::MACOS_SHARE).unwrap();
+            let set = set_file_icon(path.to_str().unwrap(), &png);
+            let contents = std::fs::read(&path).unwrap();
+            let fork = std::fs::metadata(path.join("..namedfork/rsrc")).map(|m| m.len()).unwrap_or(0);
+            let _ = std::fs::remove_file(&path);
+            assert!(set, "the system took the icon");
+            assert_eq!(contents, b"not a program");
+            assert!(fork > 0, "the icon is in the file's resource fork");
+        }
+    }
+}
+
 #[cfg(feature = "build")]
 pub mod build {
     /// Gives the Windows executable being built the app's icon, which Explorer, shortcuts and a

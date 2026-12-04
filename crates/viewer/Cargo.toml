@@ -19,7 +19,7 @@ lampodesk-control.workspace = true
 rpassword = "7"
 lampodesk-proto.workspace = true
 lampodesk-core.workspace = true
-lampodesk-icon.workspace = true
+lampodesk-icon = { workspace = true, features = ["file-icon"] }
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true

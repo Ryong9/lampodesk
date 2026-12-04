@@ -86,6 +86,10 @@ fn parse_snapshot(value: &str) -> Result<(PathBuf, u64), String> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Before a window makes this program an application in the system's eyes: a bare
+    // executable's own icon is what the Dock draws on its minimized window.
+    #[cfg(target_os = "macos")]
+    lampodesk_icon::macos::mark_executable(&lampodesk_icon::Look::APP);
     lampodesk_core::logging::init(None);
     // A viewer showing a 4K screen uses well under a gigabyte.
     lampodesk_guard::watch("lampodesk-viewer", 3072);

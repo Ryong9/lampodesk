@@ -26,6 +26,10 @@ fn app_icon(size: u32) -> Vec<u8> {
 }
 
 fn main() -> eframe::Result {
+    // Before anything makes this program an application in the system's eyes: a bare
+    // executable's own icon is what the Dock draws on its minimized window.
+    #[cfg(target_os = "macos")]
+    lampodesk_icon::macos::mark_executable(&lampodesk_icon::Look::APP);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     // `--start-agent` (what Windows runs at login, see `autostart`) starts the agent out of sight
