@@ -99,7 +99,7 @@ struct App {
     /// Last pointer position over the picture, normalised to 0..1.
     pointer: Option<(f32, f32)>,
     /// Keys currently held, so they can be released if the window loses focus.
-    held_keys: HashSet<u32>,
+    held_keys: input::HeldKeys,
     held_buttons: HashSet<i32>,
     presented: u64,
     stats: Stats,
@@ -161,7 +161,7 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         window: None,
         renderer: None,
         pointer: None,
-        held_keys: HashSet::new(),
+        held_keys: input::HeldKeys::default(),
         held_buttons: HashSet::new(),
         presented: 0,
         stats: Stats::default(),
@@ -237,7 +237,7 @@ impl App {
     /// Releases everything that is held down on the host. Without this, switching away from the
     /// window mid-chord (Alt+Tab being the classic) leaves the remote modifier stuck.
     fn release_all(&mut self) {
-        for usb in std::mem::take(&mut self.held_keys) {
+        for usb in std::mem::take(&mut self.held_keys).into_usages() {
             self.send(Outgoing::Control(proto::Body::Key(proto::Key { usb, down: false })));
         }
         let (x, y) = self.pointer.unwrap_or((0.5, 0.5));
@@ -671,14 +671,11 @@ impl ApplicationHandler<UiEvent> for App {
                     self.set_fullscreen(!self.fullscreen);
                     return;
                 }
-                let Some(usb) = input::usb_code(event.physical_key) else { return };
-                if self.options.view_only || (event.repeat && !self.held_keys.contains(&usb)) { return; }
-                if down {
-                    self.held_keys.insert(usb);
-                } else if !self.held_keys.remove(&usb) {
-                    return;
-                }
-                self.send(Outgoing::Control(proto::Body::Key(proto::Key { usb, down })));
+                if self.options.view_only { return; }
+                let Some(tx) = &self.options.input else { return };
+                self.held_keys.update(event.physical_key, &event.logical_key, down, event.repeat, self.shared.macos_host(), |key| {
+                    let _ = tx.send(Outgoing::Control(proto::Body::Key(key)));
+                });
             }
             _ => {}
         }

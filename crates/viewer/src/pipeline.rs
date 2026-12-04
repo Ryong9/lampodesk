@@ -39,6 +39,8 @@ pub fn unit_queue() -> (SyncSender<AccessUnit>, Receiver<AccessUnit>) {
 
 /// State shared between the network, decode and UI threads.
 pub struct Shared {
+    /// Set from AuthOk; sessions without an authenticated Mac use physical key mapping.
+    macos_host: AtomicBool,
     /// The newest decoded picture. The decoder overwrites it: if the UI falls behind, stale
     /// pictures are skipped rather than queued.
     latest: Mutex<Option<Decoded>>,
@@ -57,6 +59,7 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            macos_host: AtomicBool::new(false),
             latest: Mutex::new(None),
             clock_offset_us: AtomicI64::new(i64::MIN),
             keyframe_needed: AtomicBool::new(false),
@@ -68,6 +71,14 @@ impl Shared {
 
     pub fn take_frame(&self) -> Option<Decoded> {
         self.latest.lock().unwrap().take()
+    }
+
+    pub fn set_host_os(&self, os: &str) {
+        self.macos_host.store(os == "macos", Ordering::Relaxed);
+    }
+
+    pub fn macos_host(&self) -> bool {
+        self.macos_host.load(Ordering::Relaxed)
     }
 
     pub fn set_clock_offset(&self, offset_us: i64) {

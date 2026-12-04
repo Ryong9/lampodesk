@@ -494,6 +494,7 @@ pub async fn run(
                                 deadline.as_mut().reset(tokio::time::Instant::now() + wait + CONSENT_GRACE);
                             }
                             Body::AuthOk(ok) if matches!(auth, AuthState::AwaitResult) => {
+                                shared.set_host_os(&ok.os);
                                 auth = AuthState::Authenticated;
                                 for track in unproven_tracks.drain(..) {
                                     pump_video(track, units.clone(), shared.clone(), events_tx.clone());
