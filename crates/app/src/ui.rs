@@ -1261,13 +1261,13 @@ impl Controller {
         let in_session = snapshot.status.as_ref().is_some_and(|s| !s.sessions.is_empty());
         let service = snapshot.agent.as_ref().is_some_and(|a| a.mode == Mode::Service);
         // An elevated agent takes changes to who gets in only from an elevated client, which
-        // this window is not.
+        // this window is not. The frame rate is not one of them.
         let locked = snapshot.status.as_ref().is_some_and(|s| s.elevated);
         if locked {
             card(ui, |ui| {
                 ui.label(RichText::new(self.t(
-                    "에이전트가 관리자 권한으로 실행 중이라 설정, 연결 코드, 비밀번호를 바꿀 수 없습니다. 바꾸려면 아래에서 관리자 권한 앱 조작을 끄세요.",
-                    "The agent runs as administrator, so the settings, the connection code and the password cannot be changed. Turn off apps running as administrator below to change them.",
+                    "에이전트가 관리자 권한으로 실행 중이라 연결, 수락 방식, 허용 항목, 비밀번호는 바꿀 수 없습니다. 바꾸려면 아래에서 관리자 권한 앱 조작을 끄세요. 초당 화면 수는 바꿀 수 있습니다.",
+                    "The agent runs as administrator, so the connection, who is let in, what viewers may do and the password cannot be changed. Turn off apps running as administrator below to change them. The frame rate can be changed.",
                 )).color(ACCENT_DEEP));
             });
             ui.add_space(6.0);
@@ -1275,66 +1275,72 @@ impl Controller {
 
         let mut draft = self.draft.take().unwrap_or_else(|| SettingsDraft::from_settings(saved));
         card(ui, |ui| {
-            ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
-            ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
-            ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
-            if saved.enrolled {
-                muted(ui, self.t(
-                    "연결 코드로 등록한 서버입니다. 주소를 바꾸면 등록한 키는 새 주소로 보내지 않고, 원래 주소로 되돌리면 다시 씁니다.",
-                    "This server was set by a connection code. At another address its key is not sent; back at this one it is used again.",
-                ));
-            } else {
-                muted(ui, self.t(
-                    "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
-                    "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
-                ));
-            }
-            ui.add_space(8.0);
-            ui.label(self.t("연결 코드", "Connection code"));
-            ui.add(TextEdit::singleline(&mut self.connection_code).password(true).char_limit(4096).desired_width(f32::INFINITY));
-            muted(ui, self.t(
-                "서버 관리자에게 받은 코드를 붙여 넣으세요. 서버 주소가 코드에 들어 있습니다.",
-                "Paste the code the server's administrator gave you. It carries the server's address.",
-            ));
-            ui.horizontal(|ui| {
-                let ready = model::looks_like_connection_code(&self.connection_code);
-                if ui.add_enabled(ready && !locked, primary(self.t("코드 등록", "Enter code"))).clicked() {
-                    self.settings_note = None;
-                    // Taken out of the field as it is sent: it is not left behind in a window
-                    // that may sit hidden for days, and the button cannot send it twice.
-                    self.link.send(Command::Enroll(std::mem::take(&mut self.connection_code)));
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.label(RichText::new(self.t("연결", "Connection")).strong().size(17.0));
+                ui.label(self.t("시그널링 서버 주소", "Signaling server address"));
+                ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
+                if saved.enrolled {
+                    muted(ui, self.t(
+                        "연결 코드로 등록한 서버입니다. 주소를 바꾸면 등록한 키는 새 주소로 보내지 않고, 원래 주소로 되돌리면 다시 씁니다.",
+                        "This server was set by a connection code. At another address its key is not sent; back at this one it is used again.",
+                    ));
+                } else {
+                    muted(ui, self.t(
+                        "다른 PC에 있는 서버는 wss:// 주소를 씁니다. ws:// 주소는 이 PC 안의 서버에만 씁니다.",
+                        "Use wss:// for a server on another machine; ws:// is for a server on this one only.",
+                    ));
                 }
-                if in_session {
-                    muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));
+                ui.add_space(8.0);
+                ui.label(self.t("연결 코드", "Connection code"));
+                ui.add(TextEdit::singleline(&mut self.connection_code).password(true).char_limit(4096).desired_width(f32::INFINITY));
+                muted(ui, self.t(
+                    "서버 관리자에게 받은 코드를 붙여 넣으세요. 서버 주소가 코드에 들어 있습니다.",
+                    "Paste the code the server's administrator gave you. It carries the server's address.",
+                ));
+                ui.horizontal(|ui| {
+                    let ready = model::looks_like_connection_code(&self.connection_code);
+                    if ui.add_enabled(ready && !locked, primary(self.t("코드 등록", "Enter code"))).clicked() {
+                        self.settings_note = None;
+                        // Taken out of the field as it is sent: it is not left behind in a window
+                        // that may sit hidden for days, and the button cannot send it twice.
+                        self.link.send(Command::Enroll(std::mem::take(&mut self.connection_code)));
+                    }
+                    if in_session {
+                        muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.label(RichText::new(self.t("접속 수락 방식", "Letting a viewer in")).strong().size(17.0));
+                ui.radio_value(
+                    &mut draft.require_consent,
+                    false,
+                    self.t("비밀번호가 맞으면 바로 접속", "Whoever has the password gets in"),
+                );
+                ui.radio_value(
+                    &mut draft.require_consent,
+                    true,
+                    self.t("비밀번호가 맞아도 이 PC에서 수락해야 접속", "The password, and then a yes at this machine"),
+                );
+                if draft.require_consent {
+                    muted(ui, self.t(
+                        "요청은 이 창에 뜹니다. 이 창이 닫혀 있거나 30초 안에 답하지 않으면 접속이 거부됩니다.",
+                        "Requests appear in this window. With it closed, or without an answer in 30 seconds, the viewer is refused.",
+                    ));
                 }
             });
         });
         ui.add_space(6.0);
         card(ui, |ui| {
-            ui.label(RichText::new(self.t("접속 수락 방식", "Letting a viewer in")).strong().size(17.0));
-            ui.radio_value(
-                &mut draft.require_consent,
-                false,
-                self.t("비밀번호가 맞으면 바로 접속", "Whoever has the password gets in"),
-            );
-            ui.radio_value(
-                &mut draft.require_consent,
-                true,
-                self.t("비밀번호가 맞아도 이 PC에서 수락해야 접속", "The password, and then a yes at this machine"),
-            );
-            if draft.require_consent {
-                muted(ui, self.t(
-                    "요청은 이 창에 뜹니다. 이 창이 닫혀 있거나 30초 안에 답하지 않으면 접속이 거부됩니다.",
-                    "Requests appear in this window. With it closed, or without an answer in 30 seconds, the viewer is refused.",
-                ));
-            }
-        });
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            ui.label(RichText::new(self.t("뷰어에게 허용할 것", "What viewers may do")).strong().size(17.0));
-            ui.checkbox(&mut draft.allow_input, self.t("마우스와 키보드 조작", "Use the mouse and keyboard"));
-            ui.checkbox(&mut draft.allow_clipboard, self.t("클립보드 공유", "Share the clipboard"));
-            ui.checkbox(&mut draft.allow_file_transfer, self.t("파일 받기 (다운로드 폴더에 저장)", "Receive files (into Downloads)"));
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.label(RichText::new(self.t("뷰어에게 허용할 것", "What viewers may do")).strong().size(17.0));
+                ui.checkbox(&mut draft.allow_input, self.t("마우스와 키보드 조작", "Use the mouse and keyboard"));
+                ui.checkbox(&mut draft.allow_clipboard, self.t("클립보드 공유", "Share the clipboard"));
+                ui.checkbox(&mut draft.allow_file_transfer, self.t("파일 받기 (다운로드 폴더에 저장)", "Receive files (into Downloads)"));
+            });
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -1373,7 +1379,9 @@ impl Controller {
 
         let changes = draft.changes_from(saved);
         ui.horizontal(|ui| {
-            if ui.add_enabled(changes.is_some() && !locked, primary(self.t("저장", "Save"))).clicked() {
+            // Locked, only the frame rate goes through; the rest cannot be edited then.
+            let allowed = changes.as_ref().is_some_and(|patch| !locked || !patch.decides_access());
+            if ui.add_enabled(allowed, primary(self.t("저장", "Save"))).clicked() {
                 if let Some(patch) = changes.clone() {
                     self.settings_note = None;
                     self.link.send(Command::SaveSettings(patch));

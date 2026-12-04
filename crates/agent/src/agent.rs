@@ -463,16 +463,22 @@ impl Handler for Agent {
     /// administrator. Who may connect, and through which server, is then not for a program
     /// without those rights to decide: it would get them by connecting. Those settings are
     /// changed from an elevated client, or after going back to an agent that is not elevated.
-    /// Everything else stays open to every client of this user. The worst it can do is stop
-    /// sharing, which such a program could do to an agent without rights anyway.
+    /// Everything else, the frame rate among it, stays open to every client of this user. The
+    /// worst it can do is stop sharing, which such a program could do to an agent without rights
+    /// anyway.
     fn admit(&self, request: &Request, peer: Peer) -> Result<(), ControlError> {
-        let decides_access =
-            matches!(request, Request::SetSettings { .. } | Request::SetPassword { .. } | Request::Enroll { .. });
+        // The frame rate alone says nothing about who gets in, so any client may change it.
+        let decides_access = match request {
+            Request::SetSettings { settings } => settings.decides_access(),
+            Request::SetPassword { .. } | Request::Enroll { .. } => true,
+            _ => false,
+        };
         if self.elevated && !peer.elevated && decides_access {
             return Err(ControlError::new(
                 ControlError::NEEDS_ELEVATION,
-                "the agent runs with administrator rights, so its settings, password and server can only be changed \
-                 with administrator rights too; switch it back to normal rights to change them",
+                "the agent runs with administrator rights, so its settings other than the frame rate, its password \
+                 and its server can only be changed with administrator rights too; switch it back to normal rights \
+                 to change them",
             ));
         }
         Ok(())
@@ -688,6 +694,10 @@ mod tests {
         let admin = Peer { elevated: true };
         let deciding = [
             Request::SetSettings { settings: SettingsPatch { allow_input: Some(false), ..Default::default() } },
+            // The frame rate does not carry the rest along.
+            Request::SetSettings {
+                settings: SettingsPatch { fps: Some(120), require_consent: Some(false), ..Default::default() },
+            },
             Request::SetPassword { password: Some("a new password".into()) },
             Request::Enroll { code: "LD1.abc".into() },
         ];
@@ -695,8 +705,10 @@ mod tests {
             assert_eq!(agent.admit(request, normal).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?}");
             agent.admit(request, admin).unwrap();
         }
-        // Looking, switching off, disconnecting, answering and stopping stay open to everyone.
+        // Looking, switching off, disconnecting, answering, stopping and the frame rate stay open
+        // to everyone.
         for request in [
+            Request::SetSettings { settings: SettingsPatch { fps: Some(120), ..Default::default() } },
             Request::Status,
             Request::GetSettings,
             Request::RecentLog,

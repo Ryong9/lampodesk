@@ -142,6 +142,18 @@ pub struct SettingsPatch {
     pub fps: Option<u32>,
 }
 
+impl SettingsPatch {
+    /// Whether the change touches who gets in, or what they may do: everything but the frame
+    /// rate. An agent running with administrator rights takes those from such a client only.
+    pub fn decides_access(&self) -> bool {
+        self.signal_url.is_some()
+            || self.allow_input.is_some()
+            || self.allow_clipboard.is_some()
+            || self.allow_file_transfer.is_some()
+            || self.require_consent.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordReply {
     /// The new password, only when the agent generated it. This is the one time it is shown.
@@ -368,6 +380,21 @@ pub fn decode_server_line(line: &str) -> ServerLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_frame_rate_leaves_who_gets_in_alone() {
+        assert!(!SettingsPatch { fps: Some(120), ..Default::default() }.decides_access());
+        assert!(!SettingsPatch::default().decides_access());
+        for patch in [
+            SettingsPatch { signal_url: Some("wss://example.test".into()), ..Default::default() },
+            SettingsPatch { allow_input: Some(true), ..Default::default() },
+            SettingsPatch { allow_clipboard: Some(true), ..Default::default() },
+            SettingsPatch { allow_file_transfer: Some(true), ..Default::default() },
+            SettingsPatch { require_consent: Some(false), fps: Some(60), ..Default::default() },
+        ] {
+            assert!(patch.decides_access(), "{patch:?}");
+        }
+    }
 
     #[test]
     fn requests_match_the_documented_lines() {
