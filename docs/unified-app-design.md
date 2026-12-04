@@ -227,6 +227,8 @@ Windows는 무결성 수준이 낮은 프로세스가 높은 프로세스의 창
 - 상태 표시: 꺼짐, 대기, 세션 중
 - 메뉴: 창 열기, 공유 켜기·끄기, 모든 세션 끊기, ID 복사, 컨트롤러 종료
 - 창 닫기: 종료가 아니라 트레이로 숨김. 종료는 트레이 메뉴에서 선택
+- macOS에서는 Dock 아이콘을 눌러도 닫은 창이 다시 나온다. 창 라이브러리의 앱 대리자가 Dock 클릭
+  (`applicationShouldHandleReopen:hasVisibleWindows:`)을 받지 않아서, 그 클래스에 응답을 더한다(`crates/app/src/tray.rs`의 `dock`)
 - Windows에서는 아이콘 왼쪽 클릭으로 창 열기, 오른쪽 클릭으로 메뉴. macOS에서는 클릭으로 메뉴
 - 세션 시작과 수락 요청 시 알림
 
