@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="1. 번개 화면 (원래 후보)">
+<title>1. 번개 화면 (원래 후보)</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3340B8"/><rect x="9" y="11" width="46" height="33" rx="7" fill="#fff"/><path d="M36 14 L21 31 H31 L28 41 L43 24 H33 Z" fill="#3340B8"/><path d="M25 53 H39" stroke="#fff" stroke-width="5" stroke-linecap="round"/><path d="M32 44 V53" stroke="#fff" stroke-width="5"/>
+</svg>

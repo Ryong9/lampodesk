@@ -454,8 +454,9 @@ mod tests {
         use lampodesk_icon::{rgba, Look};
         let pixels = rgba(&tray_look(Remote::Idle), 32);
         let pixel = |x: usize, y: usize| &pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+        // Clear above the monitor and on its empty screen; white on its outline.
         assert_eq!(pixel(16, 3)[3], 0);
-        assert_eq!(pixel(20, 14)[3], 0);
+        assert_eq!(pixel(22, 10)[3], 0);
         assert_eq!(pixel(16, 6), [255; 4]);
         assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == [255; 3]));
         for remote in [Remote::Connecting, Remote::Consent, Remote::Interrupted, Remote::Failed, Remote::AuthFailed] {
@@ -463,8 +464,8 @@ mod tests {
         }
         for remote in [Remote::Active, Remote::ViewOnly] {
             let lit = rgba(&tray_look(remote), 32);
-            assert_eq!(lit[(14 * 32 + 20) * 4..(14 * 32 + 20) * 4 + 4], [255; 4]);
-            assert_eq!(lit[(14 * 32 + 11) * 4 + 3], 0, "the L is cut out");
+            assert_eq!(lit[(10 * 32 + 22) * 4..(10 * 32 + 22) * 4 + 4], [255; 4]);
+            assert_eq!(lit[(12 * 32 + 14) * 4 + 3], 0, "the L is cut out");
             assert_eq!(lit[(3 * 32 + 16) * 4 + 3], 0, "the background stays clear");
         }
     }

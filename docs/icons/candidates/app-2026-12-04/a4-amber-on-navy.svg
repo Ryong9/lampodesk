@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="4. 램프 빛 (남색 + 호박색)">
+<title>4. 램프 빛 (남색 + 호박색)</title>
+<defs>
+<linearGradient id="gb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5468F2"/><stop offset="1" stop-color="#2A2E9E"/></linearGradient>
+<linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD873"/><stop offset="1" stop-color="#FFAE1F"/></linearGradient>
+</defs><rect x="2" y="2" width="60" height="60" rx="14" fill="#161B36"/><rect x="9" y="11" width="46" height="33" rx="7" fill="url(#ga)"/><path d="M36 14 L21 31 H31 L28 41 L43 24 H33 Z" fill="#161B36"/><path d="M25 53 H39" stroke="#FFC247" stroke-width="5" stroke-linecap="round"/><path d="M32 44 V53" stroke="#FFC247" stroke-width="5"/>
+</svg>

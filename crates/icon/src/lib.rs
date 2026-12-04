@@ -1,9 +1,9 @@
-//! lampodesk's icon, drawn as pixels: a monitor shaped like a D with an L on its screen, on a
-//! tile with rounded corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
+//! lampodesk's icon, drawn as pixels: a monitor with a lit screen and an L on it, on a tile with
+//! rounded corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
 //!
 //! It is drawn here rather than shipped as image files so that every program gets it at any
-//! size it asks for, in any colour: the tray shows the remote connection with a white outline or filled screen,
-//! the viewer how its connection is in the screen's.
+//! size it asks for, in any colour: the tray shows the remote connection with a white outline or
+//! a filled screen, the viewer how its connection is in the screen's colour.
 
 /// The app's blue.
 pub const BLUE: [u8; 3] = [0x33, 0x40, 0xB8];
@@ -16,30 +16,34 @@ const SAMPLES: u32 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
     pub tile: Option<[u8; 3]>,
-    /// What the monitor's screen is filled with. `None` leaves the tile showing through.
+    /// What the monitor's screen is filled with. `None` draws the monitor as a white outline,
+    /// the tile showing through.
     pub screen: Option<[u8; 3]>,
-    /// The L on the screen.
+    /// The L on the screen. `None` on a filled screen cuts the L out of it.
     pub letter: Option<[u8; 3]>,
 }
 
 impl Look {
-    /// The app's own icon.
+    /// The app's own icon: a white screen with a blue L, on blue.
     pub const APP: Self = Self::tile(BLUE);
-    /// White monitor, letter and stand on a transparent background for the system tray.
+    /// A white outline of the monitor, with the letter and the stand, on a transparent
+    /// background for the system tray.
     pub const TRAY: Self = Self { tile: None, screen: None, letter: Some(WHITE) };
+    /// The tray's monitor filled, the L cut out of it.
     pub const TRAY_CONNECTED: Self = Self { tile: None, screen: Some(WHITE), letter: None };
 
-    /// The app's icon on a tile of another colour, in white.
+    /// The app's icon on a tile of another colour: a white screen, the L in that colour.
     pub const fn tile(tile: [u8; 3]) -> Self {
-        Self { tile: Some(tile), screen: None, letter: Some(WHITE) }
+        Self { tile: Some(tile), screen: Some(WHITE), letter: Some(tile) }
     }
 
-    /// The viewer's icon: the app's, its screen lit in the colour of the connection.
+    /// The viewer's icon: the app's, its screen in the colour of the connection. Showing the
+    /// other machine it is the app's own icon, the screen on; before that and in trouble the
+    /// screen is not white.
     pub const fn viewer(link: Link) -> Self {
         let (screen, letter) = match link {
             Link::Connecting => ([0xC9, 0xCE, 0xDA], [0x3D, 0x43, 0x52]),
-            // A screen that is on: white, with the app's blue L.
-            Link::Connected => (WHITE, BLUE),
+            Link::Connected => return Self::APP,
             Link::Trouble => ([0xFF, 0xB5, 0x47], [0x5A, 0x2E, 0x00]),
         };
         Self { tile: Some(BLUE), screen: Some(screen), letter: Some(letter) }
@@ -73,26 +77,88 @@ fn segment_distance(x: f32, y: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)) 
     (x - (ax + t * dx)).hypot(y - (ay + t * dy))
 }
 
-/// The colour at (x, y), in units of 1/64 of the side, or `None` outside the tile.
+/// The monitor's screen: 46 by 33 with rounded corners, above the middle of the tile to leave
+/// room for the stand.
+const SCREEN_CENTRE: (f32, f32) = (32.0, 27.5);
+const SCREEN_HALF: (f32, f32) = (23.0, 16.5);
+const SCREEN_RADIUS: f32 = 7.0;
+/// How wide the outline of a monitor that is not filled is.
+const OUTLINE: f32 = 4.5;
+
+/// A capital L of two strokes with round ends: the corners of its strokes' middle line, and
+/// half the strokes' width.
+struct Letter {
+    top: (f32, f32),
+    corner: (f32, f32),
+    end: (f32, f32),
+    half_width: f32,
+}
+
+impl Letter {
+    /// An L `height` tall, `width` wide and `thickness` thick, where it looks centred on the
+    /// screen. An L is heavy at the bottom left: centred by its box it looks low and to the
+    /// left, centred by its weight too far the other way, so it is put halfway between.
+    fn centred(height: f32, width: f32, thickness: f32) -> Self {
+        let (upright, foot) = (thickness * height, (width - thickness) * thickness);
+        let weight_x = (upright * thickness / 2.0 + foot * (width + thickness) / 2.0) / (upright + foot);
+        let weight_y = (upright * height / 2.0 + foot * (height - thickness / 2.0)) / (upright + foot);
+        let left = SCREEN_CENTRE.0 - (width / 2.0 + weight_x) / 2.0;
+        let top = SCREEN_CENTRE.1 - (height / 2.0 + weight_y) / 2.0;
+        let half = thickness / 2.0;
+        Self {
+            top: (left + half, top + half),
+            corner: (left + half, top + height - half),
+            end: (left + width - half, top + height - half),
+            half_width: half,
+        }
+    }
+
+    /// The L on a filled screen.
+    fn on_screen() -> Self {
+        Self::centred(21.0, 15.0, 6.0)
+    }
+
+    /// The L inside an outlined monitor, smaller to stay clear of the outline.
+    fn in_outline() -> Self {
+        Self::centred(16.0, 11.5, 4.6)
+    }
+
+    fn covers(&self, x: f32, y: f32) -> bool {
+        segment_distance(x, y, self.top, self.corner).min(segment_distance(x, y, self.corner, self.end)) <= self.half_width
+    }
+}
+
+/// The colour at (x, y), in units of 1/64 of the side, or `None` where nothing is drawn.
 fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
     if box_distance(x, y, (32.0, 32.0), (30.0, 30.0), 14.0, 14.0) > 0.0 {
         return None;
     }
-    // The monitor: 38 by 34, square on the left and round on the right like a D, outlined 6 wide.
-    let monitor = box_distance(x, y, (33.0, 29.0), (19.0, 17.0), 0.0, 16.0);
-    // The L: two strokes 5 wide with round ends.
-    let letter = segment_distance(x, y, (22.0, 20.0), (22.0, 38.0)).min(segment_distance(x, y, (22.0, 38.0), (31.0, 38.0)));
     // The stand: a neck under the monitor and a foot with round ends.
-    let stand = ((30.5..=35.5).contains(&x) && (46.0..=53.0).contains(&y)) || segment_distance(x, y, (25.0, 53.0), (41.0, 53.0)) <= 2.5;
+    let stand = ((29.5..=34.5).contains(&x) && (44.0..=53.0).contains(&y)) || segment_distance(x, y, (25.0, 53.0), (39.0, 53.0)) <= 2.5;
+    let monitor = box_distance(x, y, SCREEN_CENTRE, SCREEN_HALF, SCREEN_RADIUS, SCREEN_RADIUS);
 
-    if monitor.abs() <= 3.0 || stand {
-        Some(WHITE)
-    } else if letter <= 2.5 {
-        look.letter
-    } else if monitor < 0.0 {
-        look.screen.or(look.tile)
-    } else {
-        look.tile
+    if monitor > 0.0 {
+        return if stand { Some(WHITE) } else { look.tile };
+    }
+    match look.screen {
+        // A lit screen with the L on it, or cut out of it.
+        Some(screen) => {
+            if Letter::on_screen().covers(x, y) {
+                look.letter
+            } else {
+                Some(screen)
+            }
+        }
+        // An outline with the L inside.
+        None => {
+            if monitor >= -OUTLINE {
+                Some(WHITE)
+            } else if Letter::in_outline().covers(x, y) {
+                look.letter
+            } else {
+                look.tile
+            }
+        }
     }
 }
 
@@ -230,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_icon_is_a_white_monitor_with_an_l_on_blue() {
+    fn the_app_icon_is_a_white_screen_with_a_blue_l_on_blue() {
         let size = 64;
         let app = rgba(&Look::APP, size);
         assert_eq!(app.len(), (size * size * 4) as usize);
@@ -238,38 +304,78 @@ mod tests {
         assert_eq!(pixel(&app, size, 0, 0)[3], 0);
         assert_eq!(pixel(&app, size, 63, 63)[3], 0);
         assert_eq!(pixel(&app, size, 2, 32)[3], 255);
-        // The tile around the monitor is blue, and so is its empty screen.
+        // The tile around the monitor is blue.
         assert_eq!(pixel(&app, size, 5, 32), opaque(BLUE));
-        assert_eq!(pixel(&app, size, 40, 28), opaque(BLUE));
-        // The monitor's left edge, its round right side and its stand are white.
-        assert_eq!(pixel(&app, size, 13, 28), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 51, 28), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 33, 52), opaque(WHITE));
-        // The L: its upright and its foot.
-        assert_eq!(pixel(&app, size, 21, 28), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 28, 37), opaque(WHITE));
-        // The D's right corners are round: the box's corner itself is tile.
-        assert_eq!(pixel(&app, size, 54, 11), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 32, 7), opaque(BLUE));
+        // The screen is white from edge to edge, and so is the stand under it.
+        assert_eq!(pixel(&app, size, 10, 27), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 53, 27), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 44, 20), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 32, 48), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 30, 53), opaque(WHITE));
+        // The L: its upright and its foot, and the screen in its crook.
+        assert_eq!(pixel(&app, size, 28, 24), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 36, 33), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 36, 24), opaque(WHITE));
+        // The screen's corners are round: the box's corner itself is tile.
+        assert_eq!(pixel(&app, size, 9, 11), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 54, 43), opaque(BLUE));
     }
 
     #[test]
-    fn the_viewer_lights_the_screen_in_the_colour_of_its_connection() {
+    fn the_l_looks_centred_on_the_screen() {
+        // Centred by its box the L would sit low and left of where it looks centred; by its
+        // weight, high and right. Its box is a little up and right of the screen's centre.
+        let letter = Letter::on_screen();
+        let box_centre = ((letter.top.0 + letter.end.0) / 2.0, (letter.top.1 + letter.corner.1) / 2.0);
+        assert!(box_centre.0 > SCREEN_CENTRE.0 && box_centre.0 - SCREEN_CENTRE.0 < 2.0, "{box_centre:?}");
+        assert!(box_centre.1 < SCREEN_CENTRE.1 && SCREEN_CENTRE.1 - box_centre.1 < 2.0, "{box_centre:?}");
+        // Both sizes stay on the screen, the small one clear of the outline.
+        for (letter, inset) in [(Letter::on_screen(), 0.0), (Letter::in_outline(), OUTLINE)] {
+            let (left, right) = (letter.top.0 - letter.half_width, letter.end.0 + letter.half_width);
+            let (top, bottom) = (letter.top.1 - letter.half_width, letter.corner.1 + letter.half_width);
+            assert!(left > SCREEN_CENTRE.0 - SCREEN_HALF.0 + inset + 1.0 && right < SCREEN_CENTRE.0 + SCREEN_HALF.0 - inset - 1.0);
+            assert!(top > SCREEN_CENTRE.1 - SCREEN_HALF.1 + inset + 1.0 && bottom < SCREEN_CENTRE.1 + SCREEN_HALF.1 - inset - 1.0);
+        }
+    }
+
+    #[test]
+    fn the_viewer_shows_its_connection_in_the_colour_of_the_screen() {
         let size = 64;
         let looks = [Link::Connecting, Link::Connected, Link::Trouble].map(Look::viewer);
         for look in &looks {
             let pixels = rgba(look, size);
             assert_eq!(pixel(&pixels, size, 5, 32), opaque(BLUE), "the tile stays the app's");
-            assert_eq!(pixel(&pixels, size, 40, 28), opaque(look.screen.unwrap()), "the screen is lit");
-            assert_eq!(pixel(&pixels, size, 21, 28), opaque(look.letter.unwrap()), "the L stands out on it");
-            assert_eq!(pixel(&pixels, size, 13, 28), opaque(WHITE), "the monitor is the app's");
+            assert_eq!(pixel(&pixels, size, 44, 20), opaque(look.screen.unwrap()), "the screen has the colour");
+            assert_eq!(pixel(&pixels, size, 10, 27), opaque(look.screen.unwrap()), "to its edge");
+            assert_eq!(pixel(&pixels, size, 28, 24), opaque(look.letter.unwrap()), "the L stands out on it");
+            assert_eq!(pixel(&pixels, size, 32, 48), opaque(WHITE), "the stand is the app's");
         }
-        // Each state looks different, and none like the app.
-        for (i, a) in looks.iter().enumerate() {
-            assert_ne!(rgba(a, 16), rgba(&Look::APP, 16));
-            for b in &looks[i + 1..] {
-                assert_ne!(rgba(a, 16), rgba(b, 16));
-            }
+        // Showing the other machine, the viewer has the app's icon: the screen is on. Waiting
+        // and in trouble it has not, and the two differ.
+        assert_eq!(Look::viewer(Link::Connected), Look::APP);
+        assert_ne!(rgba(&looks[0], 16), rgba(&Look::APP, 16));
+        assert_ne!(rgba(&looks[2], 16), rgba(&Look::APP, 16));
+        assert_ne!(rgba(&looks[0], 16), rgba(&looks[2], 16));
+    }
+
+    #[test]
+    fn the_tray_is_a_white_outline_or_a_white_screen_on_nothing() {
+        let size = 64;
+        let idle = rgba(&Look::TRAY, size);
+        let lit = rgba(&Look::TRAY_CONNECTED, size);
+        for pixels in [&idle, &lit] {
+            assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == WHITE), "nothing but white");
+            assert_eq!(pixel(pixels, size, 5, 32)[3], 0, "no tile");
+            assert_eq!(pixel(pixels, size, 32, 48), opaque(WHITE), "the stand");
+            assert_eq!(pixel(pixels, size, 10, 27), opaque(WHITE), "the monitor's edge");
         }
+        // Idle: an outline, the L white inside it, the rest of the screen clear.
+        assert_eq!(pixel(&idle, size, 44, 20)[3], 0);
+        assert_eq!(pixel(&idle, size, 29, 26), opaque(WHITE));
+        // Showing a remote screen: filled, the L cut out.
+        assert_eq!(pixel(&lit, size, 44, 20), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 28, 24)[3], 0);
     }
 
     #[test]
@@ -310,6 +416,8 @@ mod tests {
                 ("viewer-connecting", Look::viewer(Link::Connecting)),
                 ("viewer-connected", Look::viewer(Link::Connected)),
                 ("viewer-trouble", Look::viewer(Link::Trouble)),
+                ("tray", Look::TRAY),
+                ("tray-connected", Look::TRAY_CONNECTED),
             ] {
                 for size in [16, 32, 256] {
                     std::fs::write(dir.join(format!("{name}-{size}.png")), png(&look, size).unwrap()).unwrap();

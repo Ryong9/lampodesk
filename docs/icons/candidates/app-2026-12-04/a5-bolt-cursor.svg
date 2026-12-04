@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="5. 번개 커서">
+<title>5. 번개 커서</title>
+<defs>
+<linearGradient id="gb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5468F2"/><stop offset="1" stop-color="#2A2E9E"/></linearGradient>
+<linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD873"/><stop offset="1" stop-color="#FFAE1F"/></linearGradient>
+</defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#gb)"/><path d="M15 12 L44 22 L32 28 L46 34 L37 38 L50 53 L27 43 L35 39 L22 33 L19 42 Z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+</svg>
