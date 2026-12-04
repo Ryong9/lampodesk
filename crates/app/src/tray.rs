@@ -111,10 +111,15 @@ pub enum Action {
 #[cfg(any(windows, target_os = "macos", test))]
 fn tray_look(remote: crate::connection::Remote) -> lampodesk_icon::Look {
     use crate::connection::Remote;
-    if matches!(remote, Remote::Active | Remote::ViewOnly) {
-        lampodesk_icon::Look::TRAY_CONNECTED
-    } else {
-        lampodesk_icon::Look::TRAY
+    use lampodesk_icon::Look;
+    match remote {
+        // On its way: being found, signing in, or waiting to be let in.
+        Remote::Connecting | Remote::Consent => Look::TRAY_CONNECTING,
+        Remote::Active | Remote::ViewOnly => Look::TRAY_CONNECTED,
+        // It was showing, and has stopped for now: what turns the viewer's screen orange.
+        Remote::Interrupted => Look::TRAY_TROUBLE,
+        // Nothing going on, or an attempt that came to nothing and is over.
+        Remote::Idle | Remote::AuthFailed | Remote::Failed => Look::TRAY,
     }
 }
 
@@ -529,9 +534,16 @@ mod tests {
         assert_eq!(pixel(22, 10)[3], 0);
         assert_eq!(pixel(16, 6), [255; 4]);
         assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == [255; 3]));
-        for remote in [Remote::Connecting, Remote::Consent, Remote::Interrupted, Remote::Failed, Remote::AuthFailed] {
+        // An attempt that came to nothing is over: the icon is as when nothing is going on.
+        for remote in [Remote::Failed, Remote::AuthFailed] {
             assert_eq!(tray_look(remote), Look::TRAY);
         }
+        // On its way, and waiting to be let in: dots for the L.
+        for remote in [Remote::Connecting, Remote::Consent] {
+            assert_eq!(tray_look(remote), Look::TRAY_CONNECTING);
+        }
+        // Showing, then stopped: the viewer's orange.
+        assert_eq!(tray_look(Remote::Interrupted), Look::TRAY_TROUBLE);
         for remote in [Remote::Active, Remote::ViewOnly] {
             let lit = rgba(&tray_look(remote), 32);
             assert_eq!(lit[(10 * 32 + 22) * 4..(10 * 32 + 22) * 4 + 4], [255; 4]);

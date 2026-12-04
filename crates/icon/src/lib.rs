@@ -1,9 +1,11 @@
-//! lampodesk's icon, drawn as pixels: a monitor with a lit screen and an L on it, on a tile with
-//! rounded corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
+//! lampodesk's icon, drawn as pixels: a monitor with an L on its screen, on a tile with rounded
+//! corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
 //!
 //! It is drawn here rather than shipped as image files so that every program gets it at any
-//! size it asks for, in any colour: the tray shows the remote connection with a white outline or
-//! a filled screen, the viewer how its connection is in the screen's colour.
+//! size it asks for, in any colour. The controller's is the outline of the monitor with a white
+//! L, and never changes. The viewer's screen is lit, in the colour of its connection. The tray
+//! is the outline until a remote screen shows, with dots in place of the L while one is being
+//! reached, and orange when one that was showing has stopped.
 
 /// The app's blue.
 pub const BLUE: [u8; 3] = [0x33, 0x40, 0xB8];
@@ -12,41 +14,58 @@ const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 /// Samples taken along each side of a pixel, to smooth the edges.
 const SAMPLES: u32 = 4;
 
-/// The colours of one icon.
+/// What is on the monitor's screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// The L of lampodesk.
+    Letter,
+    /// Three dots in a row: something is on its way.
+    Dots,
+}
+
+/// The colours of one icon, and what its screen shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
     pub tile: Option<[u8; 3]>,
     /// What the monitor's screen is filled with. `None` draws the monitor as a white outline,
     /// the tile showing through.
     pub screen: Option<[u8; 3]>,
-    /// The L on the screen. `None` on a filled screen cuts the L out of it.
+    /// The colour of what is on the screen. `None` on a filled screen cuts it out of the screen.
     pub letter: Option<[u8; 3]>,
+    pub mark: Mark,
 }
 
+/// The screen of something that was showing and has stopped: the viewer's, and the tray's.
+const TROUBLE: [u8; 3] = [0xFF, 0xB5, 0x47];
+
 impl Look {
-    /// The app's own icon: a white screen with a blue L, on blue.
+    /// The app's own icon, the controller's: the white outline of a monitor with a white L, on
+    /// blue. It never changes: the controller shows a connection in the tray, not here.
     pub const APP: Self = Self::tile(BLUE);
     /// A white outline of the monitor, with the letter and the stand, on a transparent
     /// background for the system tray.
-    pub const TRAY: Self = Self { tile: None, screen: None, letter: Some(WHITE) };
-    /// The tray's monitor filled, the L cut out of it.
-    pub const TRAY_CONNECTED: Self = Self { tile: None, screen: Some(WHITE), letter: None };
+    pub const TRAY: Self = Self { tile: None, screen: None, letter: Some(WHITE), mark: Mark::Letter };
+    /// The tray's outline with dots for the L: a remote screen is being reached.
+    pub const TRAY_CONNECTING: Self = Self { tile: None, screen: None, letter: Some(WHITE), mark: Mark::Dots };
+    /// The tray's monitor filled, the L cut out of it: a remote screen is showing.
+    pub const TRAY_CONNECTED: Self = Self { tile: None, screen: Some(WHITE), letter: None, mark: Mark::Letter };
+    /// The tray's monitor filled with the viewer's orange: the remote screen has stopped.
+    pub const TRAY_TROUBLE: Self = Self { tile: None, screen: Some(TROUBLE), letter: None, mark: Mark::Letter };
 
-    /// The app's icon on a tile of another colour: a white screen, the L in that colour.
+    /// The app's icon on a tile of another colour, in white.
     pub const fn tile(tile: [u8; 3]) -> Self {
-        Self { tile: Some(tile), screen: Some(WHITE), letter: Some(tile) }
+        Self { tile: Some(tile), screen: None, letter: Some(WHITE), mark: Mark::Letter }
     }
 
-    /// The viewer's icon: the app's, its screen in the colour of the connection. Showing the
-    /// other machine it is the app's own icon, the screen on; before that and in trouble the
-    /// screen is not white.
+    /// The viewer's icon: the app's monitor, its screen lit in the colour of the connection.
+    /// White with the app's blue L when the other machine is showing.
     pub const fn viewer(link: Link) -> Self {
         let (screen, letter) = match link {
             Link::Connecting => ([0xC9, 0xCE, 0xDA], [0x3D, 0x43, 0x52]),
-            Link::Connected => return Self::APP,
-            Link::Trouble => ([0xFF, 0xB5, 0x47], [0x5A, 0x2E, 0x00]),
+            Link::Connected => (WHITE, BLUE),
+            Link::Trouble => (TROUBLE, [0x5A, 0x2E, 0x00]),
         };
-        Self { tile: Some(BLUE), screen: Some(screen), letter: Some(letter) }
+        Self { tile: Some(BLUE), screen: Some(screen), letter: Some(letter), mark: Mark::Letter }
     }
 }
 
@@ -128,6 +147,28 @@ impl Letter {
     }
 }
 
+/// Three dots in a row across the middle of the screen: how far apart their centres are, and
+/// their radius. Larger on a filled screen, as the L is.
+fn dots(filled: bool) -> (f32, f32) {
+    if filled {
+        (11.0, 3.4)
+    } else {
+        (9.5, 2.9)
+    }
+}
+
+/// Whether what the screen shows covers (x, y).
+fn mark_covers(mark: Mark, filled: bool, x: f32, y: f32) -> bool {
+    match mark {
+        Mark::Letter if filled => Letter::on_screen().covers(x, y),
+        Mark::Letter => Letter::in_outline().covers(x, y),
+        Mark::Dots => {
+            let (apart, radius) = dots(filled);
+            [-apart, 0.0, apart].iter().any(|dx| (x - SCREEN_CENTRE.0 - dx).hypot(y - SCREEN_CENTRE.1) <= radius)
+        }
+    }
+}
+
 /// The colour at (x, y), in units of 1/64 of the side, or `None` where nothing is drawn.
 fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
     if box_distance(x, y, (32.0, 32.0), (30.0, 30.0), 14.0, 14.0) > 0.0 {
@@ -143,7 +184,7 @@ fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
     match look.screen {
         // A lit screen with the L on it, or cut out of it.
         Some(screen) => {
-            if Letter::on_screen().covers(x, y) {
+            if mark_covers(look.mark, true, x, y) {
                 look.letter
             } else {
                 Some(screen)
@@ -153,7 +194,7 @@ fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
         None => {
             if monitor >= -OUTLINE {
                 Some(WHITE)
-            } else if Letter::in_outline().covers(x, y) {
+            } else if mark_covers(look.mark, false, x, y) {
                 look.letter
             } else {
                 look.tile
@@ -489,23 +530,28 @@ pub mod build {
     /// A missing resource compiler leaves the executable without an icon and says so; the
     /// program is the same either way.
     pub fn windows_executable() {
+        windows_executable_as(&crate::Look::APP)
+    }
+
+    /// The same, with another of the icons: the viewer's executable has the viewer's.
+    pub fn windows_executable_as(look: &crate::Look) {
         println!("cargo:rerun-if-changed=build.rs");
         let for_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
         #[cfg(windows)]
         if for_windows {
-            if let Err(e) = embed() {
+            if let Err(e) = embed(look) {
                 println!("cargo:warning=the executable will have no icon: {e}");
             }
         }
         #[cfg(not(windows))]
-        let _ = for_windows;
+        let _ = (for_windows, look);
     }
 
     #[cfg(windows)]
-    fn embed() -> Result<(), Box<dyn std::error::Error>> {
+    fn embed(look: &crate::Look) -> Result<(), Box<dyn std::error::Error>> {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
         let path = out.join("lampodesk.ico");
-        std::fs::write(&path, crate::ico(&crate::Look::APP)?)?;
+        std::fs::write(&path, crate::ico(look)?)?;
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon(path.to_str().ok_or("OUT_DIR is not UTF-8")?);
         resource.compile()?;
@@ -527,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_icon_is_a_white_screen_with_a_blue_l_on_blue() {
+    fn the_app_icon_is_a_white_outline_of_a_monitor_with_a_white_l_on_blue() {
         let size = 64;
         let app = rgba(&Look::APP, size);
         assert_eq!(app.len(), (size * size * 4) as usize);
@@ -535,22 +581,41 @@ mod tests {
         assert_eq!(pixel(&app, size, 0, 0)[3], 0);
         assert_eq!(pixel(&app, size, 63, 63)[3], 0);
         assert_eq!(pixel(&app, size, 2, 32)[3], 255);
-        // The tile around the monitor is blue.
+        // The tile around the monitor is blue, and so is its screen.
         assert_eq!(pixel(&app, size, 5, 32), opaque(BLUE));
         assert_eq!(pixel(&app, size, 32, 7), opaque(BLUE));
-        // The screen is white from edge to edge, and so is the stand under it.
+        assert_eq!(pixel(&app, size, 44, 20), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 20, 36), opaque(BLUE));
+        // The monitor's outline on every side, and the stand under it, are white.
         assert_eq!(pixel(&app, size, 10, 27), opaque(WHITE));
         assert_eq!(pixel(&app, size, 53, 27), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 44, 20), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 32, 12), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 32, 42), opaque(WHITE));
         assert_eq!(pixel(&app, size, 32, 48), opaque(WHITE));
         assert_eq!(pixel(&app, size, 30, 53), opaque(WHITE));
-        // The L: its upright and its foot, and the screen in its crook.
-        assert_eq!(pixel(&app, size, 28, 24), opaque(BLUE));
-        assert_eq!(pixel(&app, size, 36, 33), opaque(BLUE));
-        assert_eq!(pixel(&app, size, 36, 24), opaque(WHITE));
-        // The screen's corners are round: the box's corner itself is tile.
+        // The L: its upright and its foot, white, and the screen in its crook.
+        assert_eq!(pixel(&app, size, 29, 26), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 34, 32), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 35, 24), opaque(BLUE));
+        // The monitor's corners are round: the box's corner itself is tile.
         assert_eq!(pixel(&app, size, 9, 11), opaque(BLUE));
         assert_eq!(pixel(&app, size, 54, 43), opaque(BLUE));
+    }
+
+    #[test]
+    fn the_viewer_showing_a_screen_is_a_white_screen_with_a_blue_l_on_blue() {
+        let size = 64;
+        let lit = rgba(&Look::viewer(Link::Connected), size);
+        assert_eq!(pixel(&lit, size, 5, 32), opaque(BLUE));
+        // The screen is white from edge to edge, and so is the stand under it.
+        assert_eq!(pixel(&lit, size, 10, 27), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 53, 27), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 44, 20), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 32, 48), opaque(WHITE));
+        // The L: its upright and its foot, and the screen in its crook.
+        assert_eq!(pixel(&lit, size, 28, 24), opaque(BLUE));
+        assert_eq!(pixel(&lit, size, 36, 33), opaque(BLUE));
+        assert_eq!(pixel(&lit, size, 36, 24), opaque(WHITE));
     }
 
     #[test]
@@ -582,31 +647,56 @@ mod tests {
             assert_eq!(pixel(&pixels, size, 28, 24), opaque(look.letter.unwrap()), "the L stands out on it");
             assert_eq!(pixel(&pixels, size, 32, 48), opaque(WHITE), "the stand is the app's");
         }
-        // Showing the other machine, the viewer has the app's icon: the screen is on. Waiting
-        // and in trouble it has not, and the two differ.
-        assert_eq!(Look::viewer(Link::Connected), Look::APP);
-        assert_ne!(rgba(&looks[0], 16), rgba(&Look::APP, 16));
-        assert_ne!(rgba(&looks[2], 16), rgba(&Look::APP, 16));
-        assert_ne!(rgba(&looks[0], 16), rgba(&looks[2], 16));
+        // Each state looks different, and none like the app: the controller and a viewer sit
+        // side by side in the Dock and the taskbar.
+        for (i, a) in looks.iter().enumerate() {
+            assert_ne!(rgba(a, 16), rgba(&Look::APP, 16));
+            for b in &looks[i + 1..] {
+                assert_ne!(rgba(a, 16), rgba(b, 16));
+            }
+        }
     }
 
     #[test]
-    fn the_tray_is_a_white_outline_or_a_white_screen_on_nothing() {
+    fn the_tray_tells_four_things_apart_on_nothing() {
         let size = 64;
         let idle = rgba(&Look::TRAY, size);
+        let reaching = rgba(&Look::TRAY_CONNECTING, size);
         let lit = rgba(&Look::TRAY_CONNECTED, size);
-        for pixels in [&idle, &lit] {
-            assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == WHITE), "nothing but white");
+        let stopped = rgba(&Look::TRAY_TROUBLE, size);
+        for pixels in [&idle, &reaching, &lit, &stopped] {
             assert_eq!(pixel(pixels, size, 5, 32)[3], 0, "no tile");
             assert_eq!(pixel(pixels, size, 32, 48), opaque(WHITE), "the stand");
+        }
+        for pixels in [&idle, &reaching, &lit] {
+            assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == WHITE), "nothing but white");
             assert_eq!(pixel(pixels, size, 10, 27), opaque(WHITE), "the monitor's edge");
         }
         // Idle: an outline, the L white inside it, the rest of the screen clear.
         assert_eq!(pixel(&idle, size, 44, 20)[3], 0);
         assert_eq!(pixel(&idle, size, 29, 26), opaque(WHITE));
+        // Reaching a remote screen: the outline, and three dots where the L was.
+        assert_eq!(pixel(&reaching, size, 44, 20)[3], 0);
+        for x in [22, 32, 41] {
+            assert_eq!(pixel(&reaching, size, x, 27), opaque(WHITE), "a dot at {x}");
+        }
+        assert_eq!(pixel(&reaching, size, 27, 27)[3], 0, "clear between the dots");
+        assert_eq!(pixel(&reaching, size, 29, 21)[3], 0, "no L");
         // Showing a remote screen: filled, the L cut out.
         assert_eq!(pixel(&lit, size, 44, 20), opaque(WHITE));
         assert_eq!(pixel(&lit, size, 28, 24)[3], 0);
+        // Stopped: filled with the orange the viewer's screen has then, the L cut out.
+        assert_eq!(pixel(&stopped, size, 44, 20), opaque(TROUBLE));
+        assert_eq!(pixel(&stopped, size, 10, 27), opaque(TROUBLE));
+        assert_eq!(pixel(&stopped, size, 28, 24)[3], 0);
+        assert_eq!(Look::viewer(Link::Trouble).screen, Some(TROUBLE), "the same orange as the viewer's");
+        // No two of them look alike at the size a tray draws them.
+        let all = [&Look::TRAY, &Look::TRAY_CONNECTING, &Look::TRAY_CONNECTED, &Look::TRAY_TROUBLE];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(rgba(a, 16), rgba(b, 16));
+            }
+        }
     }
 
     #[test]
@@ -648,7 +738,9 @@ mod tests {
                 ("viewer-connected", Look::viewer(Link::Connected)),
                 ("viewer-trouble", Look::viewer(Link::Trouble)),
                 ("tray", Look::TRAY),
+                ("tray-connecting", Look::TRAY_CONNECTING),
                 ("tray-connected", Look::TRAY_CONNECTED),
+                ("tray-trouble", Look::TRAY_TROUBLE),
             ] {
                 for size in [16, 32, 256] {
                     std::fs::write(dir.join(format!("{name}-{size}.png")), png(&look, size).unwrap()).unwrap();
