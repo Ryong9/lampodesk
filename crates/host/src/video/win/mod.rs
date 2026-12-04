@@ -4,6 +4,7 @@ mod capture;
 mod convert;
 mod d3d;
 mod encoder;
+mod refine;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use self::capture::{AcquireError, Capturer};
 use self::convert::Converter;
 use self::encoder::Encoder;
+use self::refine::Refine;
 use super::{EncodedFrame, VideoControl, VideoEvent, VideoSettings};
 
 /// The desktop is polled, never waited on: `AcquireNextFrame` holds the device lock for the whole
@@ -28,11 +30,6 @@ const ACQUIRE_TIMEOUT_MS: u32 = 0;
 /// Sleep between polls when there was nothing to do. With the 1 ms timer resolution this bounds
 /// the added capture latency at about a millisecond.
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
-/// After the screen stops changing, the last frame is re-encoded this many times so the picture
-/// converges to full quality instead of freezing at whatever the rate controller could afford in
-/// the middle of motion.
-const REFINE_PASSES: u32 = 3;
-const REFINE_INTERVAL: Duration = Duration::from_millis(80);
 /// Bitrate changes smaller than this fraction are not worth reprogramming the encoder for.
 const BITRATE_STEP: f64 = 0.08;
 const BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(250);
@@ -185,8 +182,9 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
     let mut capture_us = 0u64;
     let mut force_keyframe = true;
     let mut last_feed = Instant::now() - frame_interval;
-    let mut last_change = Instant::now();
-    let mut refine_left = 0u32;
+    // After the screen stops changing, the last picture is encoded again until the encoder has
+    // spent enough on it to make up for what it could not afford while the screen moved.
+    let mut refine = Refine::new(stage.width, stage.height);
     let mut last_bitrate_change = Instant::now();
     let mut was_paused = false;
 
@@ -207,12 +205,13 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                 stage.encoded = true;
             }
             dirty = false;
-            refine_left = 0;
+            refine.reset();
         }
 
         // Encoded output first: a finished frame should not wait behind the next capture.
         while let Some(out) = stage.encoder.poll_output().map_err(|e| stage.encoder_error(e))? {
             stage.encoded = true;
+            refine.encoded(out.data.len());
             sink(VideoEvent::Frame(EncodedFrame {
                 data: out.data,
                 keyframe: out.keyframe,
@@ -245,8 +244,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                 if acquired.image_changed || synthetic {
                     dirty = true;
                     capture_us = lampodesk_core::clock::now_us();
-                    last_change = Instant::now();
-                    refine_left = REFINE_PASSES;
+                    refine.changed(Instant::now());
                 }
             }
             Err(AcquireError::AccessLost) => {
@@ -257,6 +255,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                 // At the rate the last encoder took: a mode change is no reason to try more again.
                 stage = build_stage(settings, stage_fps, control, bitrate)?;
                 frame_interval = stage.frame_interval();
+                refine = Refine::new(stage.width, stage.height);
                 sink(stage.config());
                 dirty = false;
                 force_keyframe = true;
@@ -272,18 +271,19 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
 
         let due = last_feed.elapsed() >= frame_interval.mul_f64(0.9);
         // With nothing new on screen, a frame is still worth sending when a keyframe is owed or
-        // the static picture can be refined.
-        let refine = !dirty && refine_left > 0 && last_change.elapsed() >= REFINE_INTERVAL && {
-            last_feed.elapsed() >= REFINE_INTERVAL
-        };
-        if !(dirty && due) && !force_keyframe && !refine {
+        // the still picture is to be refined. Refining goes at the capture rate: the encoder
+        // spends one picture's share of the bitrate on each pass, so it is never more than what
+        // a moving screen takes.
+        let share = (stage.encoder.bitrate() / 8 / stage.fps.max(1)) as usize;
+        let refining = !dirty && due && refine.due(Instant::now(), share);
+        if !(dirty && due) && !force_keyframe && !refining {
             std::thread::sleep(IDLE_SLEEP);
             continue;
         }
         if !dirty {
             capture_us = lampodesk_core::clock::now_us();
-            if refine {
-                refine_left -= 1;
+            if refining {
+                refine.gave();
             }
         }
 

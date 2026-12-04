@@ -437,3 +437,252 @@ fn friendly_name(activate: &IMFActivate) -> String {
         Err(_) => "hardware H.264 encoder".to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    use windows::Win32::Media::MediaFoundation::{
+        eAVEncCommonRateControlMode_Quality, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncVideoEncodeQP,
+        CODECAPI_AVEncVideoMaxQP,
+    };
+
+    use super::*;
+    use super::super::refine::{Refine, STILL_AFTER};
+    use crate::video::win::d3d;
+
+    /// An NV12 picture whose brightness is `luma` and whose colour is grey.
+    fn painted(device: &Device, width: usize, height: usize, luma: impl Fn(usize, usize) -> u8) -> ID3D11Texture2D {
+        let mut bytes = vec![128u8; width * height * 3 / 2];
+        for y in 0..height {
+            for x in 0..width {
+                bytes[y * width + x] = luma(x, y);
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32,
+            Height: height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA { pSysMem: bytes.as_ptr().cast(), SysMemPitch: width as u32, SysMemSlicePitch: 0 };
+        let mut texture = None;
+        unsafe { device.device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
+        texture.unwrap()
+    }
+
+    /// Gives the encoder one picture and waits for what it makes of it.
+    fn pass(encoder: &mut Encoder, picture: &ID3D11Texture2D, stamp: u64, keyframe: bool) -> Output {
+        let started = Instant::now();
+        while !encoder.wants_input().unwrap() {
+            assert!(started.elapsed() < Duration::from_secs(2), "the encoder takes no picture");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        encoder.encode(picture, stamp, keyframe).unwrap();
+        loop {
+            if let Some(out) = encoder.poll_output().unwrap() {
+                assert_eq!(out.timestamp_us, stamp, "the encoder gave back another picture than the one just given");
+                return out;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "the encoder gives nothing back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A screen that shows one thing, then another, then stands still: what the encoder does
+    /// with the same picture given again, how large each pass is and how far what a decoder
+    /// shows is from the screen (the mean difference in brightness). The same measurement as
+    /// the macOS encoder's, on the same pictures. Prints a table; run with
+    /// `--ignored --nocapture`.
+    ///
+    /// - `LAMPODESK_STILL` names "width,height,fps,bitrate,changes[,interval_ms]": `changes` is
+    ///   how many pictures in a row show something new before the screen stands still (1 is a
+    ///   window opening, 30 half a second of scrolling at 60), `interval_ms` how far apart the
+    ///   still passes are (a picture's time when left out; Quick Sync does the same whatever it is).
+    /// - `LAMPODESK_SCREEN=desktop` shows text on flat colours instead of a photograph.
+    /// - `LAMPODESK_REFINE` names what is done to make the encoder spend on the still screen:
+    ///   "qp=N" holds it to that coarsest quantizer, "cqp=N" turns it to a constant quantizer,
+    ///   "quality=N" to its quality mode, "rate=N" gives it N times the bitrate; ",key" after any
+    ///   of them makes the first still pass a keyframe. "policy" gives the passes the host gives.
+    ///   Quick Sync took every one of these settings and did nothing different.
+    /// - `LAMPODESK_TRACE` names a file to write every still pass to.
+    #[test]
+    #[ignore = "a measurement, not a check: prints what the encoder does with a still screen"]
+    fn a_still_screen_given_again_and_again() {
+        let wanted = std::env::var("LAMPODESK_STILL").unwrap_or_else(|_| "2560,1600,60,5400000,1".into());
+        let numbers: Vec<usize> = wanted.split(',').map(|n| n.trim().parse().unwrap()).collect();
+        let (width, height, fps, bitrate, changes) = (numbers[0], numbers[1], numbers[2] as u32, numbers[3] as u32, numbers[4]);
+        let still_interval = numbers.get(5).map(|ms| *ms as u64 * 1000).unwrap_or(1_000_000 / fps as u64);
+        let desktop = std::env::var("LAMPODESK_SCREEN").is_ok_and(|kind| kind == "desktop");
+        let screen = |page: usize| {
+            move |x: usize, y: usize| {
+                if desktop {
+                    // Windows of flat colour with lines of text, the way a document or a list
+                    // looks: every page is scrolled by 37 lines.
+                    let mix = |a: usize, b: usize| (a.wrapping_mul(2_654_435_761) ^ b.wrapping_mul(40_503)).wrapping_mul(2_246_822_519) >> 9;
+                    let line = (y + page * 37 * 18) / 18;
+                    let in_window = (x / 640) % 2 == 0 || (y / 400) % 2 == 1;
+                    let ink = in_window && y % 18 < 13 && x % 640 > 24 && x % 640 < 24 + (mix(line, x / 640) % 560) && mix(x / 8, line) % 5 != 0 && (x % 8) < 6 && (mix(x / 8 * 8 + x % 8, (y % 18) + line * 31) % 3 != 0);
+                    return if ink { 30 } else if in_window { 235 } else { 120 + ((x + y) % 64) as u8 / 4 };
+                }
+                let mix = |a: usize, b: usize, c: usize| {
+                    (a.wrapping_mul(2_654_435_761) ^ b.wrapping_mul(40_503) ^ c.wrapping_mul(97_531)).wrapping_mul(2_246_822_519) >> 9
+                };
+                let slope = 110 + ((x + page * 173) % 512) as i64 / 8 + ((y + page * 59) % 384) as i64 / 8;
+                let grain = (mix(x / 2, y / 2, page) % 49) as i64 - 24;
+                let (column, row) = (x / 7, y / 15);
+                let ink = x < width / 2 && mix(column, row, page) % 3 == 0 && y % 15 < 11 && x % 7 < 5;
+                if ink { 40 } else { (slope + grain).clamp(16, 235) as u8 }
+            }
+        };
+        let display = d3d::enumerate_displays().unwrap().into_iter().next().unwrap();
+        let device = d3d::create_device(&display.adapter).unwrap();
+        let mut encoder = Encoder::new(&device, width as u32, height as u32, fps, bitrate).unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let off = |data: &[u8], decoder: &mut openh264::decoder::Decoder, page: usize| -> f64 {
+            use openh264::formats::YUVSource;
+            let yuv = decoder.decode(data).unwrap().expect("the decoder shows nothing");
+            let (stride, _, _) = yuv.strides();
+            let truth = screen(page);
+            let plane = yuv.y();
+            let total: u64 = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| (plane[y * stride + x] as i64 - truth(x, y) as i64).unsigned_abs())
+                .sum();
+            total as f64 / (width * height) as f64
+        };
+        println!("{}", encoder.name());
+        for (what, key) in [
+            ("coarsest quantizer", CODECAPI_AVEncVideoMaxQP),
+            ("constant quantizer", CODECAPI_AVEncVideoEncodeQP),
+            ("quality", CODECAPI_AVEncCommonQuality),
+            ("rate control mode", CODECAPI_AVEncCommonRateControlMode),
+            ("mean bitrate", CODECAPI_AVEncCommonMeanBitRate),
+        ] {
+            let supported = unsafe { encoder.codec.IsSupported(&key) }.is_ok();
+            let modifiable = unsafe { encoder.codec.IsModifiable(&key) }.is_ok();
+            println!("  {what:18} supported {supported:5} modifiable {modifiable:5}");
+        }
+        println!("{width}x{height} at {fps} pictures a second, {} kbit/s: {} bytes a picture", bitrate / 1000, bitrate / 8 / fps);
+        let interval = 1_000_000 / fps as u64;
+        let mut stamp = 1_000u64;
+
+        // A first page until it is as good as it gets.
+        let first = painted(&device, width, height, screen(0));
+        for round in 0..90 {
+            let out = pass(&mut encoder, &first, stamp, round == 0);
+            let error = off(&out.data, &mut decoder, 0);
+            if round == 89 {
+                println!("first page, settled: off by {error:5.2}");
+            }
+            stamp += 33_000;
+        }
+        // Then new pages, one a picture. What the host decides about refining is followed on a
+        // clock of its own, as if every pass took exactly its time.
+        let mut refine = Refine::new(width as u32, height as u32);
+        let share = bitrate as usize / 8 / fps as usize;
+        let (base, mut clock) = (Instant::now(), Duration::ZERO);
+        let mut page = 0;
+        for change in 1..=changes {
+            page = change;
+            stamp += interval;
+            clock += Duration::from_micros(interval);
+            let picture = painted(&device, width, height, screen(page));
+            refine.changed(base + clock);
+            let out = pass(&mut encoder, &picture, stamp, false);
+            refine.encoded(out.data.len());
+            let error = off(&out.data, &mut decoder, page);
+            if change == changes || change % 10 == 0 {
+                println!("page   {change:3}: {:7} bytes, off by {error:5.2}", out.data.len());
+            }
+        }
+        // Then the last page again.
+        let still = painted(&device, width, height, screen(page));
+        let how = std::env::var("LAMPODESK_REFINE").unwrap_or_default();
+        let set = |encoder: &Encoder, key: &GUID, value: VARIANT| unsafe { encoder.codec.SetValue(key, &value) }.map_err(|e| e.to_string());
+        if let Some(qp) = how.strip_prefix("qp=") {
+            let qp: u32 = qp.split(',').next().unwrap().parse().unwrap();
+            println!("held to quantizer {qp}: {:?}", set(&encoder, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(qp)));
+        } else if let Some(qp) = how.strip_prefix("cqp=") {
+            let qp: u64 = qp.split(',').next().unwrap().parse().unwrap();
+            println!(
+                "constant quantizer {qp}: mode {:?}, quantizer {:?}",
+                set(&encoder, &CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32)),
+                set(&encoder, &CODECAPI_AVEncVideoEncodeQP, VARIANT::from(qp))
+            );
+        } else if let Some(quality) = how.strip_prefix("quality=") {
+            let quality: u32 = quality.split(',').next().unwrap().parse().unwrap();
+            println!(
+                "quality {quality}: mode {:?}, quality {:?}",
+                set(&encoder, &CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32)),
+                set(&encoder, &CODECAPI_AVEncCommonQuality, VARIANT::from(quality))
+            );
+        } else if let Some(times) = how.strip_prefix("rate=") {
+            encoder.set_bitrate(bitrate * times.split(',').next().unwrap().parse::<u32>().unwrap());
+            println!("given {} kbit/s", encoder.bitrate() / 1000);
+        }
+        // Three seconds of the still screen, at the rate the screen is captured at.
+        let rounds = fps as usize * 3 + 10;
+        let shown: Vec<usize> = [1, 2, 3, 4, 6, 12, fps as usize / 4, fps as usize / 2, fps as usize, fps as usize * 2, rounds]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (mut sent, mut largest, mut under_5, mut under_3, mut last) = (0usize, 0usize, None, None, 0.0);
+        // As "pass,bytes,error".
+        let mut trace = std::env::var("LAMPODESK_TRACE").ok().map(|path| std::fs::File::create(path).unwrap());
+        // "policy" gives the passes the host gives, and stops where it stops.
+        let policy = how == "policy";
+        let stood = clock;
+        for round in 1..=rounds {
+            stamp += still_interval;
+            clock += if round == 1 { STILL_AFTER } else { Duration::from_micros(interval) };
+            if policy {
+                if !refine.due(base + clock, share) {
+                    println!(
+                        "the host stops after {} passes ({} ms): {sent} bytes, off by {last:.2}",
+                        round - 1,
+                        (clock - stood - STILL_AFTER).as_millis()
+                    );
+                    break;
+                }
+                refine.gave();
+            }
+            let key = round == 1 && how.contains(",key");
+            let out = pass(&mut encoder, &still, stamp, key);
+            refine.encoded(out.data.len());
+            sent += out.data.len();
+            largest = largest.max(out.data.len());
+            let error = off(&out.data, &mut decoder, page);
+            last = error;
+            if let Some(trace) = trace.as_mut() {
+                use std::io::Write;
+                writeln!(trace, "{round},{},{error:.3}", out.data.len()).unwrap();
+            }
+            if under_5.is_none() && error <= 5.0 {
+                under_5 = Some((round, sent));
+            }
+            if under_3.is_none() && error <= 3.0 {
+                under_3 = Some((round, sent));
+            }
+            if shown.contains(&round) {
+                println!(
+                    "still  {round:3} ({:5} ms): {:7} bytes, off by {error:5.2}, {sent:8} bytes since it stopped",
+                    round as u64 * 1000 / fps as u64,
+                    out.data.len()
+                );
+            }
+        }
+        println!("largest {largest} bytes; off by 5 or less after {under_5:?}, by 3 or less after {under_3:?} (passes, bytes)");
+    }
+}
