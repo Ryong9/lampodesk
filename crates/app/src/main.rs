@@ -25,6 +25,19 @@ fn app_icon(size: u32) -> Vec<u8> {
     lampodesk_icon::rgba_in(&lampodesk_icon::Look::APP, size, share)
 }
 
+/// Gives the window the title bar other macOS applications have, its buttons clear of the
+/// corner. See `lampodesk_icon::macos::roomy_title_bar`.
+#[cfg(target_os = "macos")]
+fn roomy_title_bar(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = cc.window_handle() else { return };
+    if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
+        // SAFETY: the handle is the window's own view, alive while the app is being set up,
+        // and the app is set up on the main thread.
+        unsafe { lampodesk_icon::macos::roomy_title_bar(handle.ns_view.as_ptr()) };
+    }
+}
+
 fn main() -> eframe::Result {
     // Before anything makes this program an application in the system's eyes: a bare
     // executable's own icon is what the Dock draws on its minimized window.
@@ -87,6 +100,8 @@ fn main() -> eframe::Result {
         "lampodesk",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            roomy_title_bar(cc);
             let lang = ui::install_fonts(&cc.egui_ctx);
             ui::apply_style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();

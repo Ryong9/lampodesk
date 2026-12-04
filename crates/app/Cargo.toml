@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 lampodesk-guard.workspace = true
 lampodesk-control.workspace = true
-lampodesk-icon = { workspace = true, features = ["file-icon"] }
+lampodesk-icon = { workspace = true, features = ["macos-look"] }
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
@@ -47,3 +47,5 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+# To reach the window the toolkit made, for its title bar.
+raw-window-handle = "0.6"

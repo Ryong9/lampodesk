@@ -249,9 +249,12 @@ pub fn ico(look: &Look) -> Result<Vec<u8>, png::EncodingError> {
 }
 
 /// For the build scripts of lampodesk's programs.
-#[cfg(all(target_os = "macos", feature = "file-icon"))]
+#[cfg(all(target_os = "macos", feature = "macos-look"))]
 pub mod macos {
-    //! The icon of a bare executable.
+    //! What a lampodesk program with a window needs to look at home on macOS: an icon the
+    //! system knows of, and a title bar like other applications'.
+    //!
+    //! # The icon of a bare executable
     //!
     //! An application in a bundle names its icon in the bundle. A bare executable has none, and
     //! macOS shows the one it has for every Unix program, a black tile that says "exec":
@@ -311,6 +314,117 @@ pub mod macos {
         }
     }
 
+    /// `NSWindowToolbarStyleUnifiedCompact`.
+    const TOOLBAR_UNIFIED_COMPACT: isize = 4;
+    /// `NSApplicationPresentationAutoHideMenuBar`, `…FullScreen` and `…AutoHideToolbar`.
+    const AUTO_HIDE_MENU_BAR: usize = 1 << 2;
+    const FULL_SCREEN: usize = 1 << 10;
+    const AUTO_HIDE_TOOLBAR: usize = 1 << 11;
+
+    /// Gives the window that holds `ns_view` the title bar of an application with a toolbar,
+    /// the lower of the two kinds.
+    ///
+    /// A window with a title and nothing else gets the shortest title bar there is, 32 points,
+    /// and its close, minimize and zoom buttons sit 9 points under the window's edge. Most
+    /// applications have a toolbar, which makes the bar taller and puts the buttons lower and
+    /// further in, and beside them a plain window's buttons look pushed up into the corner. An
+    /// empty toolbar in the compact style is the smallest step to that look: a bar of 40
+    /// points, the buttons 13 under the edge.
+    ///
+    /// In full screen a toolbar stays on show where a bare title bar slides away with the menu
+    /// bar. The window is made to say that its toolbar hides with the menu bar too.
+    ///
+    /// # Safety
+    /// `ns_view` is a live `NSView`, and this is the main thread.
+    pub unsafe fn roomy_title_bar(ns_view: *mut std::ffi::c_void) {
+        use objc2::rc::{Allocated, Retained};
+        use objc2::runtime::AnyObject;
+        let window: *mut AnyObject = objc2::msg_send![ns_view as *mut AnyObject, window];
+        if window.is_null() {
+            return;
+        }
+        let existing: *mut AnyObject = objc2::msg_send![window, toolbar];
+        if !existing.is_null() {
+            return;
+        }
+        // What the window was made to hold. The taller bar is to be added above it, not taken
+        // out of it or, as AppKit does on its own, padded with the old bar's height as well.
+        let content: *mut AnyObject = objc2::msg_send![window, contentView];
+        let wanted: Option<objc2_foundation::NSRect> = (!content.is_null()).then(|| objc2::msg_send![content, frame]);
+
+        let delegate: *mut AnyObject = objc2::msg_send![window, delegate];
+        hide_toolbar_in_full_screen(delegate);
+
+        let identifier = objc2_foundation::NSString::from_str("lampodesk");
+        let allocated: Allocated<AnyObject> = objc2::msg_send![objc2::class!(NSToolbar), alloc];
+        let toolbar: Retained<AnyObject> = objc2::msg_send![allocated, initWithIdentifier: &*identifier];
+        // The style first: a toolbar put in before it is, for a moment, of the tall kind.
+        let _: () = objc2::msg_send![window, setToolbarStyle: TOOLBAR_UNIFIED_COMPACT];
+        // The window keeps the toolbar.
+        let _: () = objc2::msg_send![window, setToolbar: &*toolbar];
+        if let Some(wanted) = wanted {
+            let _: () = objc2::msg_send![window, setContentSize: wanted.size];
+        }
+    }
+
+    /// `-[NSWindowDelegate window:willUseFullScreenPresentationOptions:]` as it has to be typed.
+    type PresentationOptions =
+        extern "C-unwind" fn(*mut objc2::runtime::AnyObject, objc2::runtime::Sel, *mut objc2::runtime::AnyObject, usize) -> usize;
+
+    /// The window delegate's own answer to what full screen is to look like, from before it
+    /// was replaced, if it had one. Every window of a program has the same delegate class.
+    static ASKED_BEFORE: std::sync::OnceLock<Option<PresentationOptions>> = std::sync::OnceLock::new();
+
+    /// Adds "and the toolbar hides with the menu bar" to what full screen looks like. AppKit
+    /// takes that only together with full screen and a menu bar that hides.
+    fn with_hidden_toolbar(options: usize) -> usize {
+        if options & FULL_SCREEN != 0 && options & AUTO_HIDE_MENU_BAR != 0 {
+            options | AUTO_HIDE_TOOLBAR
+        } else {
+            options
+        }
+    }
+
+    extern "C-unwind" fn presentation_options(
+        this: *mut objc2::runtime::AnyObject,
+        selector: objc2::runtime::Sel,
+        window: *mut objc2::runtime::AnyObject,
+        proposed: usize,
+    ) -> usize {
+        let options = match ASKED_BEFORE.get().copied().flatten() {
+            Some(before) => before(this, selector, window, proposed),
+            None => proposed,
+        };
+        with_hidden_toolbar(options)
+    }
+
+    /// Has the class of `delegate` answer `window:willUseFullScreenPresentationOptions:` with
+    /// the toolbar hidden. The toolkit's delegate already answers; its answer is asked for
+    /// first and added to. Done once: the class is the same for every window.
+    ///
+    /// # Safety
+    /// `delegate` is a live object or null, and this is the main thread.
+    unsafe fn hide_toolbar_in_full_screen(delegate: *mut objc2::runtime::AnyObject) {
+        use objc2::runtime::{AnyClass, Imp};
+        if delegate.is_null() || ASKED_BEFORE.get().is_some() {
+            return;
+        }
+        let class = objc2::ffi::object_getClass(delegate.cast()) as *mut AnyClass;
+        let selector = objc2::sel!(window:willUseFullScreenPresentationOptions:);
+        let ours: Imp = std::mem::transmute(presentation_options as PresentationOptions);
+        let method = objc2::ffi::class_getInstanceMethod(class, selector);
+        if method.is_null() {
+            // An unsigned long from an object, a selector, an object and an unsigned long.
+            let _ = ASKED_BEFORE.set(None);
+            objc2::ffi::class_addMethod(class, selector, ours, c"Q@:@Q".as_ptr());
+        } else {
+            // The old answer is kept before the new one can be asked for it.
+            let before = objc2::ffi::method_getImplementation(method);
+            let _ = ASKED_BEFORE.set(before.map(|imp| std::mem::transmute::<Imp, PresentationOptions>(imp)));
+            objc2::ffi::method_setImplementation(method as *mut _, ours);
+        }
+    }
+
     /// Said on standard error, where a program started by hand shows it and one started by the
     /// system does not: no logger is up this early.
     fn log_once(path: &str) {
@@ -322,6 +436,20 @@ pub mod macos {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn the_toolbar_hides_in_full_screen_only_where_appkit_takes_that() {
+            // What macOS proposes for a window going full screen: the Dock and the menu bar
+            // hide on their own.
+            let proposed = FULL_SCREEN | AUTO_HIDE_MENU_BAR | (1 << 0);
+            assert_eq!(with_hidden_toolbar(proposed), proposed | AUTO_HIDE_TOOLBAR);
+            // Not full screen, or a menu bar that is hidden for good: left as it is, since
+            // AppKit refuses the toolbar's option without the other two.
+            assert_eq!(with_hidden_toolbar(0), 0);
+            assert_eq!(with_hidden_toolbar(AUTO_HIDE_MENU_BAR), AUTO_HIDE_MENU_BAR);
+            let games = FULL_SCREEN | (1 << 1) | (1 << 3);
+            assert_eq!(with_hidden_toolbar(games), games);
+        }
 
         #[test]
         fn a_program_in_a_bundle_is_told_from_a_bare_one() {
