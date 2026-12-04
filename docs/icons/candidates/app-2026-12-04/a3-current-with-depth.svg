@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="3. 지금 모양 + 깊이">
+<title>3. 지금 모양 + 깊이</title>
+<defs>
+<linearGradient id="gb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5468F2"/><stop offset="1" stop-color="#2A2E9E"/></linearGradient>
+<linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD873"/><stop offset="1" stop-color="#FFAE1F"/></linearGradient>
+</defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#gb)"/><path d="M14 12 H36 a16 16 0 0 1 16 16 V30 a16 16 0 0 1 -16 16 H14 Z" fill="#fff" fill-opacity="0.16" stroke="#fff" stroke-width="5" stroke-linejoin="round"/><path d="M23 20 V38 H32" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M25 53 H41" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/><path d="M33 46 V53" stroke="#fff" stroke-width="4.5"/>
+</svg>

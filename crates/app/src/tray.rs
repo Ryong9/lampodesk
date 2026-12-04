@@ -111,10 +111,15 @@ pub enum Action {
 #[cfg(any(windows, target_os = "macos", test))]
 fn tray_look(remote: crate::connection::Remote) -> lampodesk_icon::Look {
     use crate::connection::Remote;
-    if matches!(remote, Remote::Active | Remote::ViewOnly) {
-        lampodesk_icon::Look::TRAY_CONNECTED
-    } else {
-        lampodesk_icon::Look::TRAY
+    use lampodesk_icon::Look;
+    match remote {
+        // On its way: being found, signing in, or waiting to be let in.
+        Remote::Connecting | Remote::Consent => Look::TRAY_CONNECTING,
+        Remote::Active | Remote::ViewOnly => Look::TRAY_CONNECTED,
+        // It was showing, and has stopped for now: what turns the viewer's screen orange.
+        Remote::Interrupted => Look::TRAY_TROUBLE,
+        // Nothing going on, or an attempt that came to nothing and is over.
+        Remote::Idle | Remote::AuthFailed | Remote::Failed => Look::TRAY,
     }
 }
 
@@ -139,6 +144,76 @@ pub fn activate_app() {
 /// Elsewhere, asking the window for focus is all it takes.
 #[cfg(not(target_os = "macos"))]
 pub fn activate_app() {}
+
+/// Clicks on the controller's icon in the Dock.
+///
+/// Closing the window leaves the controller running behind its icons, and on macOS one of them
+/// is in the Dock. Clicking it is how every application's window is asked back, and macOS tells
+/// the application's delegate. The toolkit's delegate does not listen for that, so the answer
+/// is added to its class here: note the click, wake the app's logic, and let AppKit go on.
+#[cfg(target_os = "macos")]
+pub mod dock {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+
+    static CLICKED: AtomicBool = AtomicBool::new(false);
+    static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    /// `-[NSApplicationDelegate applicationShouldHandleReopen:hasVisibleWindows:]`.
+    extern "C-unwind" fn reopen(_this: *mut AnyObject, _selector: Sel, _app: *mut AnyObject, _has_visible_windows: Bool) -> Bool {
+        CLICKED.store(true, Ordering::Release);
+        if let Some(wake) = WAKE.get() {
+            wake();
+        }
+        // AppKit's own part: a window that is minimized comes back out of the Dock.
+        Bool::YES
+    }
+
+    /// How Objective-C writes that method's types: a BOOL from an object, a selector, an object
+    /// and a BOOL. BOOL is a `bool` on Apple silicon and a `signed char` on Intel.
+    const TYPES: &std::ffi::CStr = if cfg!(target_arch = "aarch64") { c"B@:@B" } else { c"c@:@c" };
+
+    /// Starts listening. `wake` is called, on the main thread, each time the icon is clicked;
+    /// [`take_click`] then says so once. False where the click cannot be listened for, and the
+    /// window is then asked back from the menu bar icon as before.
+    pub fn watch(wake: impl Fn() + Send + Sync + 'static) -> bool {
+        let Some(main_thread) = objc2::MainThreadMarker::new() else { return false };
+        let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
+        // SAFETY: `delegate` is a plain getter, and this is the main thread.
+        let delegate: *mut AnyObject = unsafe { objc2::msg_send![&*app, delegate] };
+        if delegate.is_null() {
+            return false;
+        }
+        let _ = WAKE.set(Box::new(wake));
+        // SAFETY: the delegate is a live object, so it has a class. The method added has the
+        // types `TYPES` names, and takes nothing from the object it is called on. A class that
+        // already answers the selector is left as it is, and `class_addMethod` says so.
+        unsafe {
+            let class = objc2::ffi::object_getClass(delegate.cast()) as *mut AnyClass;
+            let imp: Imp = std::mem::transmute(reopen as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool);
+            objc2::ffi::class_addMethod(class, objc2::sel!(applicationShouldHandleReopen:hasVisibleWindows:), imp, TYPES.as_ptr()).as_bool()
+        }
+    }
+
+    /// Whether the icon was clicked since this was last asked.
+    pub fn take_click() -> bool {
+        CLICKED.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// No Dock elsewhere: Windows' taskbar button is the window's, and gone while it is hidden.
+#[cfg(not(target_os = "macos"))]
+pub mod dock {
+    pub fn watch(_wake: impl Fn() + Send + Sync + 'static) -> bool {
+        false
+    }
+
+    pub fn take_click() -> bool {
+        false
+    }
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use native::Tray;
@@ -454,17 +529,25 @@ mod tests {
         use lampodesk_icon::{rgba, Look};
         let pixels = rgba(&tray_look(Remote::Idle), 32);
         let pixel = |x: usize, y: usize| &pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+        // Clear above the monitor and on its empty screen; white on its outline.
         assert_eq!(pixel(16, 3)[3], 0);
-        assert_eq!(pixel(20, 14)[3], 0);
+        assert_eq!(pixel(22, 10)[3], 0);
         assert_eq!(pixel(16, 6), [255; 4]);
         assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == [255; 3]));
-        for remote in [Remote::Connecting, Remote::Consent, Remote::Interrupted, Remote::Failed, Remote::AuthFailed] {
+        // An attempt that came to nothing is over: the icon is as when nothing is going on.
+        for remote in [Remote::Failed, Remote::AuthFailed] {
             assert_eq!(tray_look(remote), Look::TRAY);
         }
+        // On its way, and waiting to be let in: dots for the L.
+        for remote in [Remote::Connecting, Remote::Consent] {
+            assert_eq!(tray_look(remote), Look::TRAY_CONNECTING);
+        }
+        // Showing, then stopped: the viewer's orange.
+        assert_eq!(tray_look(Remote::Interrupted), Look::TRAY_TROUBLE);
         for remote in [Remote::Active, Remote::ViewOnly] {
             let lit = rgba(&tray_look(remote), 32);
-            assert_eq!(lit[(14 * 32 + 20) * 4..(14 * 32 + 20) * 4 + 4], [255; 4]);
-            assert_eq!(lit[(14 * 32 + 11) * 4 + 3], 0, "the L is cut out");
+            assert_eq!(lit[(10 * 32 + 22) * 4..(10 * 32 + 22) * 4 + 4], [255; 4]);
+            assert_eq!(lit[(12 * 32 + 14) * 4 + 3], 0, "the L is cut out");
             assert_eq!(lit[(3 * 32 + 16) * 4 + 3], 0, "the background stays clear");
         }
     }

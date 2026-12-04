@@ -388,6 +388,11 @@ impl Controller {
             Ok(tray) => self.tray = Some(tray),
             Err(e) => log::warn!("running without a tray icon: {e}"),
         }
+        // On macOS the Dock icon asks the window back too.
+        let wake = ctx.clone();
+        if cfg!(target_os = "macos") && !tray::dock::watch(move || wake.request_repaint()) {
+            log::warn!("clicks on the Dock icon cannot be listened for; the window comes back from the menu bar icon");
+        }
     }
 
     fn bring_to_front(ctx: &egui::Context) {
@@ -430,6 +435,11 @@ impl Controller {
 
     /// Keeps the tray icon current and carries out what was chosen from it.
     fn tend_tray(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        // The Dock icon was clicked: the window is wanted, whether it was closed or is behind
+        // another application's.
+        if tray::dock::take_click() {
+            Self::bring_to_front(ctx);
+        }
         let Some(tray) = self.tray.as_mut() else { return };
         let model = tray::model_of(snapshot, &chrono::Local::now(), self.lang);
         // Before the menu is made current: what was clicked is read off the menu as it was.

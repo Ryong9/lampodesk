@@ -1,9 +1,11 @@
-//! lampodesk's icon, drawn as pixels: a monitor shaped like a D with an L on its screen, on a
-//! tile with rounded corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
+//! lampodesk's icon, drawn as pixels: a monitor with an L on its screen, on a tile with rounded
+//! corners. `docs/icons` has the same pictures as SVG, and why they were chosen.
 //!
 //! It is drawn here rather than shipped as image files so that every program gets it at any
-//! size it asks for, in any colour: the tray shows the remote connection with a white outline or filled screen,
-//! the viewer how its connection is in the screen's.
+//! size it asks for, in any colour. The controller's is the outline of the monitor with a white
+//! L, and never changes. The viewer's screen is lit, in the colour of its connection. The tray
+//! is the outline until a remote screen shows, with dots in place of the L while one is being
+//! reached, and orange when one that was showing has stopped.
 
 /// The app's blue.
 pub const BLUE: [u8; 3] = [0x33, 0x40, 0xB8];
@@ -12,37 +14,58 @@ const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
 /// Samples taken along each side of a pixel, to smooth the edges.
 const SAMPLES: u32 = 4;
 
-/// The colours of one icon.
+/// What is on the monitor's screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// The L of lampodesk.
+    Letter,
+    /// Three dots in a row: something is on its way.
+    Dots,
+}
+
+/// The colours of one icon, and what its screen shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
     pub tile: Option<[u8; 3]>,
-    /// What the monitor's screen is filled with. `None` leaves the tile showing through.
+    /// What the monitor's screen is filled with. `None` draws the monitor as a white outline,
+    /// the tile showing through.
     pub screen: Option<[u8; 3]>,
-    /// The L on the screen.
+    /// The colour of what is on the screen. `None` on a filled screen cuts it out of the screen.
     pub letter: Option<[u8; 3]>,
+    pub mark: Mark,
 }
 
+/// The screen of something that was showing and has stopped: the viewer's, and the tray's.
+const TROUBLE: [u8; 3] = [0xFF, 0xB5, 0x47];
+
 impl Look {
-    /// The app's own icon.
+    /// The app's own icon, the controller's: the white outline of a monitor with a white L, on
+    /// blue. It never changes: the controller shows a connection in the tray, not here.
     pub const APP: Self = Self::tile(BLUE);
-    /// White monitor, letter and stand on a transparent background for the system tray.
-    pub const TRAY: Self = Self { tile: None, screen: None, letter: Some(WHITE) };
-    pub const TRAY_CONNECTED: Self = Self { tile: None, screen: Some(WHITE), letter: None };
+    /// A white outline of the monitor, with the letter and the stand, on a transparent
+    /// background for the system tray.
+    pub const TRAY: Self = Self { tile: None, screen: None, letter: Some(WHITE), mark: Mark::Letter };
+    /// The tray's outline with dots for the L: a remote screen is being reached.
+    pub const TRAY_CONNECTING: Self = Self { tile: None, screen: None, letter: Some(WHITE), mark: Mark::Dots };
+    /// The tray's monitor filled, the L cut out of it: a remote screen is showing.
+    pub const TRAY_CONNECTED: Self = Self { tile: None, screen: Some(WHITE), letter: None, mark: Mark::Letter };
+    /// The tray's monitor filled with the viewer's orange: the remote screen has stopped.
+    pub const TRAY_TROUBLE: Self = Self { tile: None, screen: Some(TROUBLE), letter: None, mark: Mark::Letter };
 
     /// The app's icon on a tile of another colour, in white.
     pub const fn tile(tile: [u8; 3]) -> Self {
-        Self { tile: Some(tile), screen: None, letter: Some(WHITE) }
+        Self { tile: Some(tile), screen: None, letter: Some(WHITE), mark: Mark::Letter }
     }
 
-    /// The viewer's icon: the app's, its screen lit in the colour of the connection.
+    /// The viewer's icon: the app's monitor, its screen lit in the colour of the connection.
+    /// White with the app's blue L when the other machine is showing.
     pub const fn viewer(link: Link) -> Self {
         let (screen, letter) = match link {
             Link::Connecting => ([0xC9, 0xCE, 0xDA], [0x3D, 0x43, 0x52]),
-            // A screen that is on: white, with the app's blue L.
             Link::Connected => (WHITE, BLUE),
-            Link::Trouble => ([0xFF, 0xB5, 0x47], [0x5A, 0x2E, 0x00]),
+            Link::Trouble => (TROUBLE, [0x5A, 0x2E, 0x00]),
         };
-        Self { tile: Some(BLUE), screen: Some(screen), letter: Some(letter) }
+        Self { tile: Some(BLUE), screen: Some(screen), letter: Some(letter), mark: Mark::Letter }
     }
 }
 
@@ -73,26 +96,110 @@ fn segment_distance(x: f32, y: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)) 
     (x - (ax + t * dx)).hypot(y - (ay + t * dy))
 }
 
-/// The colour at (x, y), in units of 1/64 of the side, or `None` outside the tile.
+/// The monitor's screen: 46 by 33 with rounded corners, above the middle of the tile to leave
+/// room for the stand.
+const SCREEN_CENTRE: (f32, f32) = (32.0, 27.5);
+const SCREEN_HALF: (f32, f32) = (23.0, 16.5);
+const SCREEN_RADIUS: f32 = 7.0;
+/// How wide the outline of a monitor that is not filled is.
+const OUTLINE: f32 = 4.5;
+
+/// A capital L of two strokes with round ends: the corners of its strokes' middle line, and
+/// half the strokes' width.
+struct Letter {
+    top: (f32, f32),
+    corner: (f32, f32),
+    end: (f32, f32),
+    half_width: f32,
+}
+
+impl Letter {
+    /// An L `height` tall, `width` wide and `thickness` thick, where it looks centred on the
+    /// screen. An L is heavy at the bottom left: centred by its box it looks low and to the
+    /// left, centred by its weight too far the other way, so it is put halfway between.
+    fn centred(height: f32, width: f32, thickness: f32) -> Self {
+        let (upright, foot) = (thickness * height, (width - thickness) * thickness);
+        let weight_x = (upright * thickness / 2.0 + foot * (width + thickness) / 2.0) / (upright + foot);
+        let weight_y = (upright * height / 2.0 + foot * (height - thickness / 2.0)) / (upright + foot);
+        let left = SCREEN_CENTRE.0 - (width / 2.0 + weight_x) / 2.0;
+        let top = SCREEN_CENTRE.1 - (height / 2.0 + weight_y) / 2.0;
+        let half = thickness / 2.0;
+        Self {
+            top: (left + half, top + half),
+            corner: (left + half, top + height - half),
+            end: (left + width - half, top + height - half),
+            half_width: half,
+        }
+    }
+
+    /// The L on a filled screen.
+    fn on_screen() -> Self {
+        Self::centred(21.0, 15.0, 6.0)
+    }
+
+    /// The L inside an outlined monitor, smaller to stay clear of the outline.
+    fn in_outline() -> Self {
+        Self::centred(16.0, 11.5, 4.6)
+    }
+
+    fn covers(&self, x: f32, y: f32) -> bool {
+        segment_distance(x, y, self.top, self.corner).min(segment_distance(x, y, self.corner, self.end)) <= self.half_width
+    }
+}
+
+/// Three dots in a row across the middle of the screen: how far apart their centres are, and
+/// their radius. Larger on a filled screen, as the L is.
+fn dots(filled: bool) -> (f32, f32) {
+    if filled {
+        (11.0, 3.4)
+    } else {
+        (9.5, 2.9)
+    }
+}
+
+/// Whether what the screen shows covers (x, y).
+fn mark_covers(mark: Mark, filled: bool, x: f32, y: f32) -> bool {
+    match mark {
+        Mark::Letter if filled => Letter::on_screen().covers(x, y),
+        Mark::Letter => Letter::in_outline().covers(x, y),
+        Mark::Dots => {
+            let (apart, radius) = dots(filled);
+            [-apart, 0.0, apart].iter().any(|dx| (x - SCREEN_CENTRE.0 - dx).hypot(y - SCREEN_CENTRE.1) <= radius)
+        }
+    }
+}
+
+/// The colour at (x, y), in units of 1/64 of the side, or `None` where nothing is drawn.
 fn sample(look: &Look, x: f32, y: f32) -> Option<[u8; 3]> {
     if box_distance(x, y, (32.0, 32.0), (30.0, 30.0), 14.0, 14.0) > 0.0 {
         return None;
     }
-    // The monitor: 38 by 34, square on the left and round on the right like a D, outlined 6 wide.
-    let monitor = box_distance(x, y, (33.0, 29.0), (19.0, 17.0), 0.0, 16.0);
-    // The L: two strokes 5 wide with round ends.
-    let letter = segment_distance(x, y, (22.0, 20.0), (22.0, 38.0)).min(segment_distance(x, y, (22.0, 38.0), (31.0, 38.0)));
     // The stand: a neck under the monitor and a foot with round ends.
-    let stand = ((30.5..=35.5).contains(&x) && (46.0..=53.0).contains(&y)) || segment_distance(x, y, (25.0, 53.0), (41.0, 53.0)) <= 2.5;
+    let stand = ((29.5..=34.5).contains(&x) && (44.0..=53.0).contains(&y)) || segment_distance(x, y, (25.0, 53.0), (39.0, 53.0)) <= 2.5;
+    let monitor = box_distance(x, y, SCREEN_CENTRE, SCREEN_HALF, SCREEN_RADIUS, SCREEN_RADIUS);
 
-    if monitor.abs() <= 3.0 || stand {
-        Some(WHITE)
-    } else if letter <= 2.5 {
-        look.letter
-    } else if monitor < 0.0 {
-        look.screen.or(look.tile)
-    } else {
-        look.tile
+    if monitor > 0.0 {
+        return if stand { Some(WHITE) } else { look.tile };
+    }
+    match look.screen {
+        // A lit screen with the L on it, or cut out of it.
+        Some(screen) => {
+            if mark_covers(look.mark, true, x, y) {
+                look.letter
+            } else {
+                Some(screen)
+            }
+        }
+        // An outline with the L inside.
+        None => {
+            if monitor >= -OUTLINE {
+                Some(WHITE)
+            } else if mark_covers(look.mark, false, x, y) {
+                look.letter
+            } else {
+                look.tile
+            }
+        }
     }
 }
 
@@ -183,6 +290,237 @@ pub fn ico(look: &Look) -> Result<Vec<u8>, png::EncodingError> {
 }
 
 /// For the build scripts of lampodesk's programs.
+#[cfg(all(target_os = "macos", feature = "macos-look"))]
+pub mod macos {
+    //! What a lampodesk program with a window needs to look at home on macOS: an icon the
+    //! system knows of, and a title bar like other applications'.
+    //!
+    //! # The icon of a bare executable
+    //!
+    //! An application in a bundle names its icon in the bundle. A bare executable has none, and
+    //! macOS shows the one it has for every Unix program, a black tile that says "exec":
+    //! on the corner of a minimized window in the Dock, in Finder, and wherever else the system
+    //! draws the program rather than the program itself. What a running program sets as its
+    //! application icon changes its Dock tile only.
+    //!
+    //! macOS lets a file carry an icon of its own, kept beside its contents and not in them.
+    //! Giving the executable the app's icon there is what the system then shows for it.
+
+    use std::path::Path;
+
+    /// Whether `executable` is inside an application bundle, which brings its own icon.
+    pub fn in_bundle(executable: &Path) -> bool {
+        let mut parts = executable.components().rev().map(|c| c.as_os_str());
+        // <name>.app/Contents/MacOS/<executable>
+        parts.next().is_some()
+            && parts.next().is_some_and(|c| c == "MacOS")
+            && parts.next().is_some_and(|c| c == "Contents")
+            && parts.next().is_some_and(|c| Path::new(c).extension().is_some_and(|e| e == "app"))
+    }
+
+    /// Gives this program's executable the icon `look`, unless it runs from a bundle. Called
+    /// first thing, on the main thread: the system reads the icon when the program becomes an
+    /// application, and a program that set it after that shows the old one until it runs again.
+    ///
+    /// The icon is kept in the file's extended attributes: the contents, and so the program's
+    /// signature, are as they were. Where the file cannot be written (installed for every user,
+    /// say) nothing changes and the program runs as before.
+    pub fn mark_executable(look: &crate::Look) {
+        let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) else { return };
+        if in_bundle(&executable) {
+            return;
+        }
+        let Some(path) = executable.to_str() else { return };
+        let Ok(bytes) = crate::png_in(look, 512, crate::MACOS_SHARE) else { return };
+        if !set_file_icon(path, &bytes) {
+            log_once(path);
+        }
+    }
+
+    fn set_file_icon(path: &str, png: &[u8]) -> bool {
+        use objc2::runtime::AnyObject;
+        use objc2::AllocAnyThread;
+        let data = objc2_foundation::NSData::with_bytes(png);
+        let Some(image) = objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data) else { return false };
+        let path = objc2_foundation::NSString::from_str(path);
+        // SAFETY: `sharedWorkspace` returns the one workspace object, and
+        // `setIcon:forFile:options:` takes an image, a path and option bits (none here) and
+        // returns a BOOL. Both objects live across the call.
+        unsafe {
+            let workspace: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return false;
+            }
+            objc2::msg_send![workspace, setIcon: &*image, forFile: &*path, options: 0usize]
+        }
+    }
+
+    /// `NSWindowToolbarStyleUnifiedCompact`.
+    const TOOLBAR_UNIFIED_COMPACT: isize = 4;
+    /// `NSApplicationPresentationAutoHideMenuBar`, `…FullScreen` and `…AutoHideToolbar`.
+    const AUTO_HIDE_MENU_BAR: usize = 1 << 2;
+    const FULL_SCREEN: usize = 1 << 10;
+    const AUTO_HIDE_TOOLBAR: usize = 1 << 11;
+
+    /// Gives the window that holds `ns_view` the title bar of an application with a toolbar,
+    /// the lower of the two kinds.
+    ///
+    /// A window with a title and nothing else gets the shortest title bar there is, 32 points,
+    /// and its close, minimize and zoom buttons sit 9 points under the window's edge. Most
+    /// applications have a toolbar, which makes the bar taller and puts the buttons lower and
+    /// further in, and beside them a plain window's buttons look pushed up into the corner. An
+    /// empty toolbar in the compact style is the smallest step to that look: a bar of 40
+    /// points, the buttons 13 under the edge.
+    ///
+    /// In full screen a toolbar stays on show where a bare title bar slides away with the menu
+    /// bar. The window is made to say that its toolbar hides with the menu bar too.
+    ///
+    /// # Safety
+    /// `ns_view` is a live `NSView`, and this is the main thread.
+    pub unsafe fn roomy_title_bar(ns_view: *mut std::ffi::c_void) {
+        use objc2::rc::{Allocated, Retained};
+        use objc2::runtime::AnyObject;
+        let window: *mut AnyObject = objc2::msg_send![ns_view as *mut AnyObject, window];
+        if window.is_null() {
+            return;
+        }
+        let existing: *mut AnyObject = objc2::msg_send![window, toolbar];
+        if !existing.is_null() {
+            return;
+        }
+        // What the window was made to hold. The taller bar is to be added above it, not taken
+        // out of it or, as AppKit does on its own, padded with the old bar's height as well.
+        let content: *mut AnyObject = objc2::msg_send![window, contentView];
+        let wanted: Option<objc2_foundation::NSRect> = (!content.is_null()).then(|| objc2::msg_send![content, frame]);
+
+        let delegate: *mut AnyObject = objc2::msg_send![window, delegate];
+        hide_toolbar_in_full_screen(delegate);
+
+        let identifier = objc2_foundation::NSString::from_str("lampodesk");
+        let allocated: Allocated<AnyObject> = objc2::msg_send![objc2::class!(NSToolbar), alloc];
+        let toolbar: Retained<AnyObject> = objc2::msg_send![allocated, initWithIdentifier: &*identifier];
+        // The style first: a toolbar put in before it is, for a moment, of the tall kind.
+        let _: () = objc2::msg_send![window, setToolbarStyle: TOOLBAR_UNIFIED_COMPACT];
+        // The window keeps the toolbar.
+        let _: () = objc2::msg_send![window, setToolbar: &*toolbar];
+        if let Some(wanted) = wanted {
+            let _: () = objc2::msg_send![window, setContentSize: wanted.size];
+        }
+    }
+
+    /// `-[NSWindowDelegate window:willUseFullScreenPresentationOptions:]` as it has to be typed.
+    type PresentationOptions =
+        extern "C-unwind" fn(*mut objc2::runtime::AnyObject, objc2::runtime::Sel, *mut objc2::runtime::AnyObject, usize) -> usize;
+
+    /// The window delegate's own answer to what full screen is to look like, from before it
+    /// was replaced, if it had one. Every window of a program has the same delegate class.
+    static ASKED_BEFORE: std::sync::OnceLock<Option<PresentationOptions>> = std::sync::OnceLock::new();
+
+    /// Adds "and the toolbar hides with the menu bar" to what full screen looks like. AppKit
+    /// takes that only together with full screen and a menu bar that hides.
+    fn with_hidden_toolbar(options: usize) -> usize {
+        if options & FULL_SCREEN != 0 && options & AUTO_HIDE_MENU_BAR != 0 {
+            options | AUTO_HIDE_TOOLBAR
+        } else {
+            options
+        }
+    }
+
+    extern "C-unwind" fn presentation_options(
+        this: *mut objc2::runtime::AnyObject,
+        selector: objc2::runtime::Sel,
+        window: *mut objc2::runtime::AnyObject,
+        proposed: usize,
+    ) -> usize {
+        let options = match ASKED_BEFORE.get().copied().flatten() {
+            Some(before) => before(this, selector, window, proposed),
+            None => proposed,
+        };
+        with_hidden_toolbar(options)
+    }
+
+    /// Has the class of `delegate` answer `window:willUseFullScreenPresentationOptions:` with
+    /// the toolbar hidden. The toolkit's delegate already answers; its answer is asked for
+    /// first and added to. Done once: the class is the same for every window.
+    ///
+    /// # Safety
+    /// `delegate` is a live object or null, and this is the main thread.
+    unsafe fn hide_toolbar_in_full_screen(delegate: *mut objc2::runtime::AnyObject) {
+        use objc2::runtime::{AnyClass, Imp};
+        if delegate.is_null() || ASKED_BEFORE.get().is_some() {
+            return;
+        }
+        let class = objc2::ffi::object_getClass(delegate.cast()) as *mut AnyClass;
+        let selector = objc2::sel!(window:willUseFullScreenPresentationOptions:);
+        let ours: Imp = std::mem::transmute(presentation_options as PresentationOptions);
+        let method = objc2::ffi::class_getInstanceMethod(class, selector);
+        if method.is_null() {
+            // An unsigned long from an object, a selector, an object and an unsigned long.
+            let _ = ASKED_BEFORE.set(None);
+            objc2::ffi::class_addMethod(class, selector, ours, c"Q@:@Q".as_ptr());
+        } else {
+            // The old answer is kept before the new one can be asked for it.
+            let before = objc2::ffi::method_getImplementation(method);
+            let _ = ASKED_BEFORE.set(before.map(|imp| std::mem::transmute::<Imp, PresentationOptions>(imp)));
+            objc2::ffi::method_setImplementation(method as *mut _, ours);
+        }
+    }
+
+    /// Said on standard error, where a program started by hand shows it and one started by the
+    /// system does not: no logger is up this early.
+    fn log_once(path: &str) {
+        if std::env::var_os("LAMPODESK_LOG").is_some() {
+            eprintln!("the icon of {path} could not be set; minimized windows show the system's");
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_toolbar_hides_in_full_screen_only_where_appkit_takes_that() {
+            // What macOS proposes for a window going full screen: the Dock and the menu bar
+            // hide on their own.
+            let proposed = FULL_SCREEN | AUTO_HIDE_MENU_BAR | (1 << 0);
+            assert_eq!(with_hidden_toolbar(proposed), proposed | AUTO_HIDE_TOOLBAR);
+            // Not full screen, or a menu bar that is hidden for good: left as it is, since
+            // AppKit refuses the toolbar's option without the other two.
+            assert_eq!(with_hidden_toolbar(0), 0);
+            assert_eq!(with_hidden_toolbar(AUTO_HIDE_MENU_BAR), AUTO_HIDE_MENU_BAR);
+            let games = FULL_SCREEN | (1 << 1) | (1 << 3);
+            assert_eq!(with_hidden_toolbar(games), games);
+        }
+
+        #[test]
+        fn a_program_in_a_bundle_is_told_from_a_bare_one() {
+            assert!(in_bundle(Path::new("/Applications/Lampodesk.app/Contents/MacOS/lampodesk")));
+            assert!(in_bundle(Path::new("/Users/someone/Applications/Lampodesk LAN.app/Contents/MacOS/lampodesk-viewer")));
+            assert!(!in_bundle(Path::new("/usr/local/bin/lampodesk")));
+            assert!(!in_bundle(Path::new("/Users/someone/dev/lampodesk/target/debug/lampodesk")));
+            // A folder that only looks like part of one.
+            assert!(!in_bundle(Path::new("/tmp/Contents/MacOS/lampodesk")));
+            assert!(!in_bundle(Path::new("/tmp/Lampodesk.app/MacOS/lampodesk")));
+            assert!(!in_bundle(Path::new("lampodesk")));
+        }
+
+        /// A file given the icon carries it in its attributes, with its contents untouched.
+        #[test]
+        fn a_file_takes_the_icon_beside_its_contents() {
+            let path = std::env::temp_dir().join(format!("ldk-file-icon-{}", std::process::id()));
+            std::fs::write(&path, b"not a program").unwrap();
+            let png = crate::png_in(&crate::Look::APP, 512, crate::MACOS_SHARE).unwrap();
+            let set = set_file_icon(path.to_str().unwrap(), &png);
+            let contents = std::fs::read(&path).unwrap();
+            let fork = std::fs::metadata(path.join("..namedfork/rsrc")).map(|m| m.len()).unwrap_or(0);
+            let _ = std::fs::remove_file(&path);
+            assert!(set, "the system took the icon");
+            assert_eq!(contents, b"not a program");
+            assert!(fork > 0, "the icon is in the file's resource fork");
+        }
+    }
+}
+
 #[cfg(feature = "build")]
 pub mod build {
     /// Gives the Windows executable being built the app's icon, which Explorer, shortcuts and a
@@ -192,23 +530,28 @@ pub mod build {
     /// A missing resource compiler leaves the executable without an icon and says so; the
     /// program is the same either way.
     pub fn windows_executable() {
+        windows_executable_as(&crate::Look::APP)
+    }
+
+    /// The same, with another of the icons: the viewer's executable has the viewer's.
+    pub fn windows_executable_as(look: &crate::Look) {
         println!("cargo:rerun-if-changed=build.rs");
         let for_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
         #[cfg(windows)]
         if for_windows {
-            if let Err(e) = embed() {
+            if let Err(e) = embed(look) {
                 println!("cargo:warning=the executable will have no icon: {e}");
             }
         }
         #[cfg(not(windows))]
-        let _ = for_windows;
+        let _ = (for_windows, look);
     }
 
     #[cfg(windows)]
-    fn embed() -> Result<(), Box<dyn std::error::Error>> {
+    fn embed(look: &crate::Look) -> Result<(), Box<dyn std::error::Error>> {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
         let path = out.join("lampodesk.ico");
-        std::fs::write(&path, crate::ico(&crate::Look::APP)?)?;
+        std::fs::write(&path, crate::ico(look)?)?;
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon(path.to_str().ok_or("OUT_DIR is not UTF-8")?);
         resource.compile()?;
@@ -230,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_icon_is_a_white_monitor_with_an_l_on_blue() {
+    fn the_app_icon_is_a_white_outline_of_a_monitor_with_a_white_l_on_blue() {
         let size = 64;
         let app = rgba(&Look::APP, size);
         assert_eq!(app.len(), (size * size * 4) as usize);
@@ -238,35 +581,119 @@ mod tests {
         assert_eq!(pixel(&app, size, 0, 0)[3], 0);
         assert_eq!(pixel(&app, size, 63, 63)[3], 0);
         assert_eq!(pixel(&app, size, 2, 32)[3], 255);
-        // The tile around the monitor is blue, and so is its empty screen.
+        // The tile around the monitor is blue, and so is its screen.
         assert_eq!(pixel(&app, size, 5, 32), opaque(BLUE));
-        assert_eq!(pixel(&app, size, 40, 28), opaque(BLUE));
-        // The monitor's left edge, its round right side and its stand are white.
-        assert_eq!(pixel(&app, size, 13, 28), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 51, 28), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 33, 52), opaque(WHITE));
-        // The L: its upright and its foot.
-        assert_eq!(pixel(&app, size, 21, 28), opaque(WHITE));
-        assert_eq!(pixel(&app, size, 28, 37), opaque(WHITE));
-        // The D's right corners are round: the box's corner itself is tile.
-        assert_eq!(pixel(&app, size, 54, 11), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 32, 7), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 44, 20), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 20, 36), opaque(BLUE));
+        // The monitor's outline on every side, and the stand under it, are white.
+        assert_eq!(pixel(&app, size, 10, 27), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 53, 27), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 32, 12), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 32, 42), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 32, 48), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 30, 53), opaque(WHITE));
+        // The L: its upright and its foot, white, and the screen in its crook.
+        assert_eq!(pixel(&app, size, 29, 26), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 34, 32), opaque(WHITE));
+        assert_eq!(pixel(&app, size, 35, 24), opaque(BLUE));
+        // The monitor's corners are round: the box's corner itself is tile.
+        assert_eq!(pixel(&app, size, 9, 11), opaque(BLUE));
+        assert_eq!(pixel(&app, size, 54, 43), opaque(BLUE));
     }
 
     #[test]
-    fn the_viewer_lights_the_screen_in_the_colour_of_its_connection() {
+    fn the_viewer_showing_a_screen_is_a_white_screen_with_a_blue_l_on_blue() {
+        let size = 64;
+        let lit = rgba(&Look::viewer(Link::Connected), size);
+        assert_eq!(pixel(&lit, size, 5, 32), opaque(BLUE));
+        // The screen is white from edge to edge, and so is the stand under it.
+        assert_eq!(pixel(&lit, size, 10, 27), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 53, 27), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 44, 20), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 32, 48), opaque(WHITE));
+        // The L: its upright and its foot, and the screen in its crook.
+        assert_eq!(pixel(&lit, size, 28, 24), opaque(BLUE));
+        assert_eq!(pixel(&lit, size, 36, 33), opaque(BLUE));
+        assert_eq!(pixel(&lit, size, 36, 24), opaque(WHITE));
+    }
+
+    #[test]
+    fn the_l_looks_centred_on_the_screen() {
+        // Centred by its box the L would sit low and left of where it looks centred; by its
+        // weight, high and right. Its box is a little up and right of the screen's centre.
+        let letter = Letter::on_screen();
+        let box_centre = ((letter.top.0 + letter.end.0) / 2.0, (letter.top.1 + letter.corner.1) / 2.0);
+        assert!(box_centre.0 > SCREEN_CENTRE.0 && box_centre.0 - SCREEN_CENTRE.0 < 2.0, "{box_centre:?}");
+        assert!(box_centre.1 < SCREEN_CENTRE.1 && SCREEN_CENTRE.1 - box_centre.1 < 2.0, "{box_centre:?}");
+        // Both sizes stay on the screen, the small one clear of the outline.
+        for (letter, inset) in [(Letter::on_screen(), 0.0), (Letter::in_outline(), OUTLINE)] {
+            let (left, right) = (letter.top.0 - letter.half_width, letter.end.0 + letter.half_width);
+            let (top, bottom) = (letter.top.1 - letter.half_width, letter.corner.1 + letter.half_width);
+            assert!(left > SCREEN_CENTRE.0 - SCREEN_HALF.0 + inset + 1.0 && right < SCREEN_CENTRE.0 + SCREEN_HALF.0 - inset - 1.0);
+            assert!(top > SCREEN_CENTRE.1 - SCREEN_HALF.1 + inset + 1.0 && bottom < SCREEN_CENTRE.1 + SCREEN_HALF.1 - inset - 1.0);
+        }
+    }
+
+    #[test]
+    fn the_viewer_shows_its_connection_in_the_colour_of_the_screen() {
         let size = 64;
         let looks = [Link::Connecting, Link::Connected, Link::Trouble].map(Look::viewer);
         for look in &looks {
             let pixels = rgba(look, size);
             assert_eq!(pixel(&pixels, size, 5, 32), opaque(BLUE), "the tile stays the app's");
-            assert_eq!(pixel(&pixels, size, 40, 28), opaque(look.screen.unwrap()), "the screen is lit");
-            assert_eq!(pixel(&pixels, size, 21, 28), opaque(look.letter.unwrap()), "the L stands out on it");
-            assert_eq!(pixel(&pixels, size, 13, 28), opaque(WHITE), "the monitor is the app's");
+            assert_eq!(pixel(&pixels, size, 44, 20), opaque(look.screen.unwrap()), "the screen has the colour");
+            assert_eq!(pixel(&pixels, size, 10, 27), opaque(look.screen.unwrap()), "to its edge");
+            assert_eq!(pixel(&pixels, size, 28, 24), opaque(look.letter.unwrap()), "the L stands out on it");
+            assert_eq!(pixel(&pixels, size, 32, 48), opaque(WHITE), "the stand is the app's");
         }
-        // Each state looks different, and none like the app.
+        // Each state looks different, and none like the app: the controller and a viewer sit
+        // side by side in the Dock and the taskbar.
         for (i, a) in looks.iter().enumerate() {
             assert_ne!(rgba(a, 16), rgba(&Look::APP, 16));
             for b in &looks[i + 1..] {
+                assert_ne!(rgba(a, 16), rgba(b, 16));
+            }
+        }
+    }
+
+    #[test]
+    fn the_tray_tells_four_things_apart_on_nothing() {
+        let size = 64;
+        let idle = rgba(&Look::TRAY, size);
+        let reaching = rgba(&Look::TRAY_CONNECTING, size);
+        let lit = rgba(&Look::TRAY_CONNECTED, size);
+        let stopped = rgba(&Look::TRAY_TROUBLE, size);
+        for pixels in [&idle, &reaching, &lit, &stopped] {
+            assert_eq!(pixel(pixels, size, 5, 32)[3], 0, "no tile");
+            assert_eq!(pixel(pixels, size, 32, 48), opaque(WHITE), "the stand");
+        }
+        for pixels in [&idle, &reaching, &lit] {
+            assert!(pixels.chunks_exact(4).filter(|p| p[3] > 0).all(|p| p[..3] == WHITE), "nothing but white");
+            assert_eq!(pixel(pixels, size, 10, 27), opaque(WHITE), "the monitor's edge");
+        }
+        // Idle: an outline, the L white inside it, the rest of the screen clear.
+        assert_eq!(pixel(&idle, size, 44, 20)[3], 0);
+        assert_eq!(pixel(&idle, size, 29, 26), opaque(WHITE));
+        // Reaching a remote screen: the outline, and three dots where the L was.
+        assert_eq!(pixel(&reaching, size, 44, 20)[3], 0);
+        for x in [22, 32, 41] {
+            assert_eq!(pixel(&reaching, size, x, 27), opaque(WHITE), "a dot at {x}");
+        }
+        assert_eq!(pixel(&reaching, size, 27, 27)[3], 0, "clear between the dots");
+        assert_eq!(pixel(&reaching, size, 29, 21)[3], 0, "no L");
+        // Showing a remote screen: filled, the L cut out.
+        assert_eq!(pixel(&lit, size, 44, 20), opaque(WHITE));
+        assert_eq!(pixel(&lit, size, 28, 24)[3], 0);
+        // Stopped: filled with the orange the viewer's screen has then, the L cut out.
+        assert_eq!(pixel(&stopped, size, 44, 20), opaque(TROUBLE));
+        assert_eq!(pixel(&stopped, size, 10, 27), opaque(TROUBLE));
+        assert_eq!(pixel(&stopped, size, 28, 24)[3], 0);
+        assert_eq!(Look::viewer(Link::Trouble).screen, Some(TROUBLE), "the same orange as the viewer's");
+        // No two of them look alike at the size a tray draws them.
+        let all = [&Look::TRAY, &Look::TRAY_CONNECTING, &Look::TRAY_CONNECTED, &Look::TRAY_TROUBLE];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
                 assert_ne!(rgba(a, 16), rgba(b, 16));
             }
         }
@@ -310,6 +737,10 @@ mod tests {
                 ("viewer-connecting", Look::viewer(Link::Connecting)),
                 ("viewer-connected", Look::viewer(Link::Connected)),
                 ("viewer-trouble", Look::viewer(Link::Trouble)),
+                ("tray", Look::TRAY),
+                ("tray-connecting", Look::TRAY_CONNECTING),
+                ("tray-connected", Look::TRAY_CONNECTED),
+                ("tray-trouble", Look::TRAY_TROUBLE),
             ] {
                 for size in [16, 32, 256] {
                     std::fs::write(dir.join(format!("{name}-{size}.png")), png(&look, size).unwrap()).unwrap();

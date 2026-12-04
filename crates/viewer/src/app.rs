@@ -534,6 +534,16 @@ impl App {
     }
 }
 
+/// The window's `NSView`.
+#[cfg(target_os = "macos")]
+fn ns_view(window: &Window) -> Option<*mut std::ffi::c_void> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
+        _ => None,
+    }
+}
+
 impl ApplicationHandler<UiEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -553,6 +563,11 @@ impl ApplicationHandler<UiEvent> for App {
                 return;
             }
         };
+        #[cfg(target_os = "macos")]
+        if let Some(view) = ns_view(&window) {
+            // SAFETY: the window's own view, on the thread the window was made on.
+            unsafe { lampodesk_icon::macos::roomy_title_bar(view) };
+        }
         let remembered = self.options.prefs_path.as_deref().map(prefs::load).unwrap_or_default();
         self.overlay = Some(OverlayUi::new(&window, remembered.handle_at));
         match Renderer::new(window.clone()) {

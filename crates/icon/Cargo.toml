@@ -11,7 +11,15 @@ png = "0.18"
 [features]
 # For build scripts: gives a Windows executable this icon. See `build`.
 build = ["dep:winresource"]
+# For programs with windows: what makes them look at home on macOS. See `macos`.
+macos-look = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 
 # The resource compiler is only there when building on Windows.
 [target.'cfg(windows)'.dependencies]
 winresource = { version = "0.1", optional = true }
+
+# What reaches macOS's own icon services.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSData", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSImage"] }
