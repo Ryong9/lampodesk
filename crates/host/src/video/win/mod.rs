@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use lampodesk_core::config::USUAL_FPS;
+use windows::core::PCWSTR;
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
 use self::capture::{AcquireError, Capturer};
@@ -63,10 +66,15 @@ struct Stage {
     encoder: Encoder,
     width: u32,
     height: u32,
+    /// Pictures a second the converter and the encoder were opened for: what was asked, or the
+    /// usual rate where the encoder refused more.
+    fps: u32,
+    /// The encoder has given a picture since it was opened.
+    encoded: bool,
 }
 
 impl Stage {
-    fn new(settings: &VideoSettings, control: &VideoControl, bitrate: u32) -> Result<Self> {
+    fn new(settings: &VideoSettings, fps: u32, control: &VideoControl, bitrate: u32) -> Result<Self> {
         let displays = d3d::enumerate_displays()?;
         let display = displays
             .get(settings.display)
@@ -75,34 +83,102 @@ impl Stage {
         let capturer = Capturer::new(&device, &display.output)?;
         // NV12 needs even dimensions; an odd display mode loses its last row/column.
         let (width, height) = (capturer.width & !1, capturer.height & !1);
-        let converter =
-            Converter::new(&device, &capturer.frame, capturer.width, capturer.height, width, height, settings.fps)?;
-        let encoder = Encoder::new(&device, width, height, settings.fps, bitrate)?;
+        let (encoder, fps) = open_encoder(&device, width, height, fps, bitrate)?;
+        let converter = Converter::new(&device, &capturer.frame, capturer.width, capturer.height, width, height, fps)?;
         control.set_display_rect(display.rect);
         log::info!(
-            "capturing display {} ({}x{} on {}), encoding with {}",
+            "capturing display {} ({}x{} on {}) at {fps} pictures a second, encoding with {}",
             settings.display,
             width,
             height,
             display.adapter_name,
             encoder.name()
         );
-        Ok(Self { device, capturer, converter, encoder, width, height })
+        Ok(Self { device, capturer, converter, encoder, width, height, fps, encoded: false })
+    }
+
+    /// The least time between two pictures.
+    fn frame_interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.fps.max(1) as f64)
+    }
+
+    fn config(&self) -> VideoEvent {
+        VideoEvent::Config {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            encoder: self.encoder.name().to_string(),
+        }
+    }
+
+    /// An error from the encoder, marked as [`RateRefused`] when it is the rate it would not take.
+    fn encoder_error(&self, e: anyhow::Error) -> anyhow::Error {
+        if lowers_the_rate(self.fps, self.encoded) {
+            e.context(RateRefused { width: self.width, height: self.height, fps: self.fps })
+        } else {
+            e
+        }
+    }
+}
+
+/// An encoder opened for more pictures a second than the usual rate that failed before giving one.
+#[derive(Debug)]
+struct RateRefused {
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+impl std::fmt::Display for RateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the encoder does not take {}x{} at {} pictures a second", self.width, self.height, self.fps)
+    }
+}
+
+/// Whether an encoder that failed is to be opened at the usual rate next: when it was opened for
+/// more and never gave a picture. One that worked and then failed did not fail over its rate.
+fn lowers_the_rate(fps: u32, encoded: bool) -> bool {
+    fps > USUAL_FPS && !encoded
+}
+
+/// Opens an encoder for `fps` pictures a second. One that refuses more than the usual rate is
+/// opened at the usual rate instead: a session with fewer pictures is better than none, and the
+/// machine may be one nobody is sitting at to change the setting back.
+fn open_encoder(device: &d3d::Device, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<(Encoder, u32)> {
+    match Encoder::new(device, width, height, fps, bitrate) {
+        Ok(encoder) => Ok((encoder, fps)),
+        Err(e) if fps > USUAL_FPS => {
+            log::warn!("the encoder does not take {width}x{height} at {fps} pictures a second ({e:#}); using {USUAL_FPS}");
+            Ok((Encoder::new(device, width, height, USUAL_FPS, bitrate)?, USUAL_FPS))
+        }
+        Err(e) => Err(e),
     }
 }
 
 pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl FnMut(VideoEvent)) -> Result<()> {
     let _timer = TimerResolution::new();
-    let frame_interval = Duration::from_secs_f64(1.0 / settings.fps.max(1) as f64);
+    let mut fps = settings.fps;
+    loop {
+        match capture(&settings, fps, &control, &mut sink) {
+            // An encoder can be opened for more pictures a second than it then takes. Opening it
+            // again at the same rate would fail the same way, so the session carries on at the
+            // usual rate for as long as it lasts.
+            Err(e) if e.downcast_ref::<RateRefused>().is_some() => {
+                log::warn!("{e:#}; using {USUAL_FPS}");
+                fps = USUAL_FPS;
+            }
+            result => return result,
+        }
+    }
+}
 
+/// Captures and encodes at `fps` pictures a second until stopped or an error that a new device
+/// and encoder do not fix.
+fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mut impl FnMut(VideoEvent)) -> Result<()> {
     let initial_bitrate = control.target_bitrate.load(Ordering::Relaxed).clamp(100_000, 200_000_000) as u32;
-    let mut stage = build_stage(&settings, &control, initial_bitrate)?;
-    sink(VideoEvent::Config {
-        width: stage.width,
-        height: stage.height,
-        fps: settings.fps,
-        encoder: stage.encoder.name().to_string(),
-    });
+    let mut stage = build_stage(settings, fps, control, initial_bitrate)?;
+    let mut frame_interval = stage.frame_interval();
+    sink(stage.config());
 
     // The frame in `capturer.frame` has not been encoded yet.
     let mut dirty = false;
@@ -127,13 +203,16 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
             was_paused = false;
             // Whatever the encoder still held belongs to before the pause; the viewer gets a
             // fresh keyframe instead (requested by `resume`).
-            while stage.encoder.poll_output()?.is_some() {}
+            while stage.encoder.poll_output().map_err(|e| stage.encoder_error(e))?.is_some() {
+                stage.encoded = true;
+            }
             dirty = false;
             refine_left = 0;
         }
 
         // Encoded output first: a finished frame should not wait behind the next capture.
-        while let Some(out) = stage.encoder.poll_output()? {
+        while let Some(out) = stage.encoder.poll_output().map_err(|e| stage.encoder_error(e))? {
+            stage.encoded = true;
             sink(VideoEvent::Frame(EncodedFrame {
                 data: out.data,
                 keyframe: out.keyframe,
@@ -173,14 +252,12 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
             Err(AcquireError::AccessLost) => {
                 log::info!("desktop duplication lost (mode change or secure desktop); rebuilding");
                 let bitrate = stage.encoder.bitrate();
+                let stage_fps = stage.fps;
                 drop(stage);
-                stage = build_stage(&settings, &control, bitrate)?;
-                sink(VideoEvent::Config {
-                    width: stage.width,
-                    height: stage.height,
-                    fps: settings.fps,
-                    encoder: stage.encoder.name().to_string(),
-                });
+                // At the rate the last encoder took: a mode change is no reason to try more again.
+                stage = build_stage(settings, stage_fps, control, bitrate)?;
+                frame_interval = stage.frame_interval();
+                sink(stage.config());
                 dirty = false;
                 force_keyframe = true;
                 continue;
@@ -188,7 +265,7 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
             Err(AcquireError::Other(e)) => return Err(e),
         }
 
-        if !stage.capturer.has_image() || !stage.encoder.wants_input()? {
+        if !stage.capturer.has_image() || !stage.encoder.wants_input().map_err(|e| stage.encoder_error(e))? {
             std::thread::sleep(IDLE_SLEEP);
             continue;
         }
@@ -211,7 +288,7 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
         }
 
         let texture = stage.converter.convert()?;
-        stage.encoder.encode(&texture, capture_us, force_keyframe)?;
+        stage.encoder.encode(&texture, capture_us, force_keyframe).map_err(|e| stage.encoder_error(e))?;
         dirty = false;
         force_keyframe = false;
         last_feed = Instant::now();
@@ -221,11 +298,11 @@ pub fn run(settings: VideoSettings, control: Arc<VideoControl>, mut sink: impl F
 
 /// Builds the capture stage, retrying for a while: right after a mode change, a UAC prompt or a
 /// session switch the desktop is briefly not duplicable.
-fn build_stage(settings: &VideoSettings, control: &VideoControl, bitrate: u32) -> Result<Stage> {
+fn build_stage(settings: &VideoSettings, fps: u32, control: &VideoControl, bitrate: u32) -> Result<Stage> {
     let started = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        match Stage::new(settings, control, bitrate) {
+        match Stage::new(settings, fps, control, bitrate) {
             Ok(stage) => return Ok(stage),
             Err(e) if started.elapsed() < Duration::from_secs(15) && !control.stopped() => {
                 log::debug!("capture not available yet: {e:#}");
@@ -237,10 +314,67 @@ fn build_stage(settings: &VideoSettings, control: &VideoControl, bitrate: u32) -
     }
 }
 
+/// How many times a second display `index` is refreshed in the mode it is in. `None` when the
+/// display is not there or the system gives its "hardware default" (0 or 1) instead of a rate.
+pub fn refresh_hz(index: usize) -> Option<u32> {
+    let displays = d3d::enumerate_displays().ok()?;
+    let display = displays.get(index)?;
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: the name is the NUL-terminated one DXGI gave for this monitor, and `mode` is a
+    // DEVMODEW whose size field says so, which the call fills in.
+    let found = unsafe { EnumDisplaySettingsW(PCWSTR(display.device_name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) };
+    if !found.as_bool() {
+        return None;
+    }
+    known_hz(mode.dmDisplayFrequency)
+}
+
+/// A refresh rate the system reported, or `None` for one that means "whatever the hardware does".
+fn known_hz(frequency: u32) -> Option<u32> {
+    (2..=1000).contains(&frequency).then_some(frequency)
+}
+
 pub fn display_rect(index: usize) -> Result<super::DisplayRect> {
     let displays = d3d::enumerate_displays()?;
     displays
         .get(index)
         .map(|d| d.rect)
         .ok_or_else(|| anyhow!("display {index} does not exist ({} attached)", displays.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_rate_above_the_usual_one_that_never_gave_a_picture_is_lowered() {
+        assert!(lowers_the_rate(120, false));
+        assert!(!lowers_the_rate(120, true), "an encoder that worked failed for another reason");
+        assert!(!lowers_the_rate(USUAL_FPS, false), "there is nothing lower to fall back to");
+        assert!(!lowers_the_rate(30, false));
+    }
+
+    #[test]
+    fn a_refused_rate_is_told_apart_from_other_encoder_errors() {
+        let mut stage_like = (120u32, false);
+        let marked = |(fps, encoded): (u32, bool)| {
+            let e = anyhow!("ProcessOutput failed");
+            if lowers_the_rate(fps, encoded) { e.context(RateRefused { width: 2560, height: 1600, fps }) } else { e }
+        };
+        assert!(marked(stage_like).downcast_ref::<RateRefused>().is_some());
+        stage_like.1 = true;
+        assert!(marked(stage_like).downcast_ref::<RateRefused>().is_none());
+        assert_eq!(
+            format!("{:#}", marked((120, false))),
+            "the encoder does not take 2560x1600 at 120 pictures a second: ProcessOutput failed"
+        );
+    }
+
+    #[test]
+    fn the_hardware_default_is_no_refresh_rate() {
+        assert_eq!(known_hz(0), None);
+        assert_eq!(known_hz(1), None);
+        assert_eq!(known_hz(59), Some(59));
+        assert_eq!(known_hz(120), Some(120));
+    }
 }

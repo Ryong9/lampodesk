@@ -23,6 +23,8 @@ pub struct Display {
     pub output: IDXGIOutput1,
     pub rect: DisplayRect,
     pub adapter_name: String,
+    /// The system's name for the monitor (`\\.\DISPLAY1`), NUL-terminated: what GDI knows it by.
+    pub device_name: [u16; 32],
 }
 
 fn wide_to_string(wide: &[u16]) -> String {
@@ -62,6 +64,7 @@ pub fn enumerate_displays() -> Result<Vec<Display>> {
                 output: output.cast().context("IDXGIOutput1")?,
                 rect: rect_of(&desc),
                 adapter_name: adapter_name.clone(),
+                device_name: desc.DeviceName,
             });
         }
     }
