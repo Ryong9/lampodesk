@@ -23,6 +23,8 @@ pub enum Command {
     AnswerConsent { session: String, allow: bool },
     /// Enter a connection code handed over by a signaling server's administrator.
     Enroll(String),
+    /// End the agent.
+    StopAgent,
 }
 
 /// What happened to the last thing the user asked for.
@@ -43,6 +45,8 @@ pub enum Done {
     Enrolled,
     /// The agent generated this password; it can be shown once.
     PasswordGenerated(String),
+    /// The agent agreed to end; it is going.
+    AgentStopped,
 }
 
 /// Everything the window shows about the agent.
@@ -197,6 +201,12 @@ async fn carry_out(client: &Client, command: Command) -> Result<Done, ControlErr
             // An agent from before connection codes says only that it does not know the request.
             if e.code == ControlError::UNKNOWN_REQUEST {
                 e.message = "the agent that is running is older than this window and knows no connection codes; restart it".into();
+            }
+            e
+        }),
+        Command::StopAgent => client.shutdown().await.map(|()| Done::AgentStopped).map_err(|mut e| {
+            if e.code == ControlError::UNKNOWN_REQUEST {
+                e.message = "the agent that is running is older than this window and cannot be ended from it; quit it, or restart this machine".into();
             }
             e
         }),

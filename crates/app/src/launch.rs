@@ -92,10 +92,18 @@ fn error_line(line: &str) -> Option<&str> {
     line.trim().strip_prefix("Error: ").map(str::trim).filter(|message| !message.is_empty())
 }
 
+/// Arguments for the agent this window starts, when it is not to be started as it is.
+static AGENT_ARGS: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+pub fn set_agent_args(args: Vec<std::ffi::OsString>) {
+    let _ = AGENT_ARGS.set(args);
+}
+
 /// Starts the agent in the background. It keeps running after the controller closes.
 pub fn start_agent() -> Result<()> {
     let program = sibling("lampodesk-agent");
     Command::new(&program)
+        .args(AGENT_ARGS.get().map(Vec::as_slice).unwrap_or_default())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

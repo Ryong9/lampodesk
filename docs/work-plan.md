@@ -219,7 +219,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 | 항목 | 내용 | 담당 | 브랜치 | 상태 |
 |---|---|---|---|---|
 | 서비스 모드 | SYSTEM 서비스와 사용자 세션 보조 프로세스(캡처·입력). 네임드 파이프 호출자 확인, 관리자 전용 설정과 비밀번호 변경 설계 문서 `docs/windows-service-design.md`를 먼저 작성 | Windows 구현, macOS 설계 검토 | `windows-service` | 진행 |
-| 자동 시작 | 사용자 모드 자동 시작. Windows는 HKCU Run 키, macOS는 LaunchAgent. 컨트롤러 설정에 스위치 | Windows, macOS | `autostart` | 대기 |
+| 자동 시작 | 사용자 모드 자동 시작. Windows는 HKCU Run 키, macOS는 LaunchAgent. 컨트롤러 설정에 스위치. 2026-12-02 macOS 세션이 컨트롤러의 에이전트 자동 시작·끄기·다시 시작과 함께 구현(`crates/app/src/autostart.rs`). Windows의 Run 키 등록과 로그인 후 실행은 Windows 확인 필요 | Windows, macOS | `agent-lifecycle` | 구현, Windows 확인 대기 |
 | 설치 프로그램과 갱신 | Windows 설치 프로그램, 갱신 시 에이전트 종료·교체·재시작. `scripts/install.ps1`을 대체 | Windows | `windows-installer` | 대기 |
 | 코드 서명 | 실행 파일과 설치 프로그램 서명 | Windows, 사용자 | `windows-installer` | 보류 |
 

@@ -198,6 +198,10 @@ pub enum Request {
     /// Takes a connection code handed over by a signaling server's administrator. Answers with
     /// the settings as they are afterwards.
     Enroll { code: String },
+    /// Ends the agent: it ends every session, answers, and exits. Whether this machine shares
+    /// its screen is kept for the next start. An agent from before this request answers
+    /// `unknown_request`.
+    Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +365,7 @@ mod tests {
             Request::SetPassword { password: Some("correct horse".into()) },
             Request::RecentLog,
             Request::Enroll { code: "LD1.abc".into() },
+            Request::Shutdown,
         ];
         for (i, request) in requests.iter().enumerate() {
             let (id, decoded) = decode_request(&encode_request(i as u64, request)).unwrap();
