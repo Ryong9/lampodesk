@@ -442,8 +442,34 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         let other = dir.join("한글 (1).txt");
         move_without_link(&part, &other).unwrap();
-        assert_eq!(std::fs::read(other).unwrap(), b"new");
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
         assert!(!part.exists());
+        // exFAT on macOS can enumerate Hangul in a different normalization from
+        // the names used to create the files. Clean up by their original paths.
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_volume_preserves_files_across_case_and_hangul_spellings() {
+        let dir = temp_dir("hangul");
+        let original = dir.join("한글-Report.txt");
+        std::fs::write(&original, b"original").unwrap();
+        let mut receiver = FileReceiver::new(dir.clone());
+        // The second name spells the same two syllables with separate Hangul jamo.
+        for name in ["한글-report.txt", "한글-Report.txt"] {
+            let aliases_original = dir.join(name).exists();
+            let result = receive(&mut receiver, 1, name, b"received");
+            assert!(result.ok, "{}", result.detail);
+            assert_eq!(result.detail != name, aliases_original);
+            let stored = dir.join(result.detail);
+            assert_eq!(std::fs::read(&original).unwrap(), b"original");
+            assert_eq!(std::fs::read(&stored).unwrap(), b"received");
+            std::fs::remove_file(stored).unwrap();
+        }
+        std::fs::remove_file(original).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

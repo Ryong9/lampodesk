@@ -25,7 +25,7 @@ use super::{DisplayRect, EncodedFrame, VideoControl, VideoEvent, VideoSettings};
 const MAX_LONG_SIDE: u32 = 3840;
 /// How long the loop sleeps when nothing arrives. A request for a keyframe or to stop is noticed
 /// within this time; a new picture wakes the loop at once.
-const IDLE_WAIT: Duration = Duration::from_millis(4);
+const IDLE_WAIT: Duration = Duration::from_millis(16);
 /// The same while nobody is watching.
 const PAUSE_WAIT: Duration = Duration::from_millis(20);
 /// Bitrate changes smaller than this fraction are not worth reprogramming the encoder for.
@@ -125,16 +125,29 @@ fn displays() -> Result<Vec<Display>> {
     Ok(displays)
 }
 
-fn display(index: usize) -> Result<Display> {
-    let displays = displays()?;
-    displays
-        .get(index)
-        .copied()
-        .ok_or_else(|| anyhow!("display {index} does not exist ({} attached)", displays.len()))
+#[derive(Clone, Copy)]
+enum DisplaySelection {
+    Index(usize),
+    Id(u32),
+}
+
+impl DisplaySelection {
+    fn current(self) -> Result<Display> {
+        self.resolve(&displays()?)
+    }
+
+    fn resolve(self, displays: &[Display]) -> Result<Display> {
+        match self {
+            Self::Index(index) => displays.get(index).copied()
+                .ok_or_else(|| anyhow!("display {index} does not exist ({} attached)", displays.len())),
+            Self::Id(id) => displays.iter().copied().find(|display| display.id == id)
+                .ok_or_else(|| anyhow!("the shared display {id} is no longer attached")),
+        }
+    }
 }
 
 pub fn display_rect(index: usize) -> Result<DisplayRect> {
-    Ok(display(index)?.rect)
+    Ok(DisplaySelection::Index(index).current()?.rect)
 }
 
 /// The size a display of `width` by `height` pixels is captured at: its own, made even for the
@@ -165,8 +178,7 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(settings: &VideoSettings, control: &VideoControl, bitrate: u32, pointer_in_picture: bool) -> Result<Self> {
-        let display = display(settings.display)?;
+    fn new(display: Display, settings: &VideoSettings, control: &VideoControl, bitrate: u32, pointer_in_picture: bool) -> Result<Self> {
         let (width, height) = capture_size(display.pixel_width, display.pixel_height);
         let encoder = Encoder::new(width, height, settings.fps, bitrate)?;
         let capture = Capture::start(display.id, width, height, settings.fps, pointer_in_picture)?;
@@ -247,7 +259,7 @@ impl<'a> Pipeline<'a> {
         if pointer.is_none() {
             log::info!("the pointer's shape cannot be read here; it is drawn into the picture");
         }
-        let stage = build_stage(settings, control, wanted_bitrate(control), pointer.is_none())?;
+        let stage = build_stage(DisplaySelection::Index(settings.display), settings, control, wanted_bitrate(control), pointer.is_none())?;
         sink(stage.config(settings));
         let now = Instant::now();
         Ok(Self {
@@ -274,7 +286,7 @@ impl<'a> Pipeline<'a> {
         let stage = self.stage.as_mut().context("the capture is gone")?;
 
         let mut wait = if paused { PAUSE_WAIT } else { IDLE_WAIT };
-        if self.settings.constant_rate && !paused {
+        if self.settings.constant_rate && !paused && self.newest.is_some() {
             // Up in time for the next picture that is owed, not up to a whole wait late.
             wait = wait.min(self.frame_interval.saturating_sub(self.last_feed.elapsed())).max(Duration::from_micros(200));
         }
@@ -297,7 +309,7 @@ impl<'a> Pipeline<'a> {
             self.last_geometry_check = Instant::now();
             // A display that is gone for the moment (lid closed, cable pulled) is for the restart
             // to wait out or give up on.
-            if display(self.settings.display).ok() != Some(stage.display) {
+            if DisplaySelection::Id(stage.display.id).current().ok() != Some(stage.display) {
                 restart = Some("the display changed".into());
             }
         }
@@ -316,6 +328,9 @@ impl<'a> Pipeline<'a> {
         // newest picture is still taken above, so that carrying on starts from the screen as it
         // is then.
         if paused {
+            // A viewer that returns needs a new decoding point even if it missed
+            // only part of the usual interval between keyframe requests.
+            self.last_keyframe_asked = None;
             return Ok(());
         }
 
@@ -400,10 +415,13 @@ impl<'a> Pipeline<'a> {
             bail!("screen capture was started {MAX_FRUITLESS_STARTS} times without giving a picture; the last time: {why}");
         }
         log::info!("{why}; starting screen capture again");
-        let bitrate = match self.stage.as_ref().map(|stage| stage.encoder.bitrate()) {
-            Some(bitrate) if bitrate > 0 => bitrate,
-            _ => wanted_bitrate(self.control),
+        let old = self.stage.as_ref().context("the capture is gone")?;
+        let selection = DisplaySelection::Id(old.display.id);
+        let bitrate = match old.encoder.bitrate() {
+            0 => wanted_bitrate(self.control),
+            bitrate => bitrate,
         };
+        self.control.set_display_rect(DisplayRect::default());
         // Out of the old capture's hands, and the old capture stopped, before the new one starts.
         self.newest = None;
         self.dirty = false;
@@ -418,7 +436,7 @@ impl<'a> Pipeline<'a> {
                 std::thread::sleep(PAUSE_WAIT);
             }
         }
-        let stage = build_stage(self.settings, self.control, bitrate, self.pointer.is_none())?;
+        let stage = build_stage(selection, self.settings, self.control, bitrate, self.pointer.is_none())?;
         sink(stage.config(self.settings));
         self.stage = Some(stage);
         self.force_keyframe = true;
@@ -435,6 +453,7 @@ fn wanted_bitrate(control: &VideoControl) -> u32 {
 /// Builds the capture stage, retrying for a while: right after a display was connected, woke up
 /// or changed its mode, it is briefly not there to be captured.
 fn build_stage(
+    mut selection: DisplaySelection,
     settings: &VideoSettings,
     control: &VideoControl,
     bitrate: u32,
@@ -443,7 +462,13 @@ fn build_stage(
     let started = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        match Stage::new(settings, control, bitrate, pointer_in_picture) {
+        let stage = selection.current().and_then(|display| {
+            // Even a failed first open has picked a physical display. A retry must
+            // never start sharing a different screen that moved into its slot.
+            selection = DisplaySelection::Id(display.id);
+            Stage::new(display, settings, control, bitrate, pointer_in_picture)
+        });
+        match stage {
             Ok(stage) => return Ok(stage),
             // Waiting does not grant a permission.
             Err(e) if !crate::permissions::screen_recording() => return Err(e).context("starting screen capture"),
@@ -486,6 +511,55 @@ mod tests {
         // Nothing becomes zero, whatever is asked.
         assert_eq!(capture_size(100_000, 1), (3840, 2));
         assert_eq!(capture_size(0, 0), (2, 2));
+    }
+
+    #[test]
+    #[ignore = "requires a live display, Screen Recording permission and the hardware encoder"]
+    fn capture_resumes_with_a_keyframe_and_the_new_bitrate() {
+        let settings = VideoSettings { fps: 30, display: 0, constant_rate: true };
+        let control = VideoControl::new(Arc::new(std::sync::atomic::AtomicU64::new(6_000_000)));
+        autoreleasepool(|_| {
+            let mut pipeline = Pipeline::start(&settings, &control, &mut |_| {}).unwrap();
+            let next_frame = |pipeline: &mut Pipeline<'_>| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut key = None;
+                while key.is_none() && Instant::now() < deadline {
+                    autoreleasepool(|_| pipeline.step(&mut |event| {
+                        if let VideoEvent::Frame(frame) = event {
+                            key = Some(frame.keyframe);
+                        }
+                    })).unwrap();
+                }
+                key.expect("capture produced a frame")
+            };
+            assert!(next_frame(&mut pipeline));
+            control.pause();
+            control.target_bitrate.store(2_000_000, Ordering::Relaxed);
+            let until = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < until {
+                autoreleasepool(|_| pipeline.step(&mut |event| {
+                    assert!(!matches!(event, VideoEvent::Frame(_)), "encoded while paused");
+                })).unwrap();
+            }
+            control.resume();
+            assert!(next_frame(&mut pipeline));
+            assert_eq!(pipeline.stage.as_ref().unwrap().encoder.bitrate(), 2_000_000);
+            control.pause();
+            pipeline.step(&mut |_| {}).unwrap();
+            control.resume();
+            assert!(next_frame(&mut pipeline), "short pause after a keyframe");
+        });
+    }
+
+    #[test]
+    fn capture_restarts_on_the_same_display_after_reordering() {
+        let original = Display { id: 5, rect: DisplayRect::default(), pixel_width: 1920, pixel_height: 1080 };
+        let other = Display { id: 8, ..original };
+        let first = DisplaySelection::Index(0).resolve(&[original, other]).unwrap();
+        let pinned = DisplaySelection::Id(first.id);
+        let resized = Display { pixel_width: 1280, ..original };
+        assert_eq!(pinned.resolve(&[other, resized]).unwrap(), resized);
+        assert!(pinned.resolve(&[other]).is_err());
     }
 
     #[test]
