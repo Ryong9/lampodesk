@@ -48,10 +48,18 @@ pub struct Refine {
 enum State {
     /// Nothing changed since the last refining ended.
     Done,
-    /// The screen changed at `last`; `sent` is what was encoded since it started changing.
-    Moving { last: Instant, sent: usize },
-    /// The screen has stood still since `since`.
-    Still { since: Instant, passes: u32, spent: usize, large: bool },
+    /// The screen changed at `last`; `sent` is what was encoded since it started changing, and
+    /// `owed` what is left of the refining of a large change that this one broke into.
+    Moving { last: Instant, sent: usize, owed: Option<Owed> },
+    /// The screen has stood still since `since`, after refining for `before` already.
+    Still { since: Instant, before: Duration, passes: u32, spent: usize, large: bool },
+}
+
+/// How far the refining of a large change had got when a small change broke into it.
+#[derive(Clone, Copy)]
+struct Owed {
+    spent: usize,
+    refined: Duration,
 }
 
 impl Refine {
@@ -59,13 +67,18 @@ impl Refine {
         Self { budget: (width as f64 * height as f64 * BYTES_PER_PIXEL) as usize, state: State::Done }
     }
 
-    /// The screen shows something new. Refining what was there before stops at once.
+    /// The screen shows something new. Refining what was there before stops at once, and what
+    /// was left of it is not forgotten: a scroll bar that fades, a caret that blinks or the last
+    /// pixel of a scroll that eases out leaves the rest of the screen as coarse as it was.
     pub fn changed(&mut self, now: Instant) {
-        let sent = match self.state {
-            State::Moving { sent, .. } => sent,
-            _ => 0,
+        let (sent, owed) = match self.state {
+            State::Moving { sent, owed, .. } => (sent, owed),
+            State::Still { since, before, spent, large: true, .. } => {
+                (0, Some(Owed { spent, refined: before + now.saturating_duration_since(since) }))
+            }
+            _ => (0, None),
         };
-        self.state = State::Moving { last: now, sent };
+        self.state = State::Moving { last: now, sent, owed };
     }
 
     /// The encoder gave `bytes`.
@@ -84,19 +97,26 @@ impl Refine {
 
     /// Whether the picture is to be encoded again now. `share` is one picture's share of the
     /// bitrate: a change that took less than [`LARGE_CHANGE`] of them was not squeezed, and gets
-    /// only a few passes.
+    /// only a few passes, or what was left of a large change it broke into.
     /// Call when a pass could be given (the encoder takes a picture, one is due); a pass that
     /// is then given is told with [`Refine::gave`].
     pub fn due(&mut self, now: Instant, share: usize) -> bool {
-        if let State::Moving { last, sent } = self.state {
+        if let State::Moving { last, sent, owed } = self.state {
             if now.saturating_duration_since(last) < STILL_AFTER {
                 return false;
             }
-            self.state = State::Still { since: now, passes: 0, spent: 0, large: sent >= LARGE_CHANGE * share };
+            let large = sent >= LARGE_CHANGE * share;
+            self.state = match owed {
+                // A small change after a large one: the large one's refining carries on.
+                Some(owed) if !large => {
+                    State::Still { since: now, before: owed.refined, passes: 0, spent: owed.spent, large: true }
+                }
+                _ => State::Still { since: now, before: Duration::ZERO, passes: 0, spent: 0, large },
+            };
         }
-        let State::Still { since, passes, spent, large } = self.state else { return false };
-        let wanted = passes < FEW_PASSES
-            || (large && spent < self.budget && now.saturating_duration_since(since) < LONGEST);
+        let State::Still { since, before, passes, spent, large } = self.state else { return false };
+        let refined = before + now.saturating_duration_since(since);
+        let wanted = passes < FEW_PASSES || (large && spent < self.budget && refined < LONGEST);
         if !wanted {
             self.state = State::Done;
         }
@@ -201,9 +221,70 @@ mod tests {
         let moved = start + STILL_AFTER + Duration::from_millis(16);
         refine.changed(moved);
         assert!(!refine.due(moved + Duration::from_millis(16), SHARE));
-        // And what that change sent decides what comes after it, not what was spent before.
+    }
+
+    #[test]
+    fn a_small_change_after_a_small_one_gets_a_few_passes_again() {
+        let mut refine = Refine::new(2560, 1600);
+        let start = Instant::now();
+        refine.changed(start);
+        refine.encoded(7_000);
+        assert!(refine.due(start + STILL_AFTER, SHARE));
+        refine.gave();
+        let moved = start + STILL_AFTER + Duration::from_millis(16);
+        refine.changed(moved);
         refine.encoded(200);
         assert_eq!(run(&mut refine, moved + STILL_AFTER, 200).0, FEW_PASSES);
+    }
+
+    #[test]
+    fn a_small_change_does_not_forget_what_a_large_one_is_owed() {
+        let mut refine = Refine::new(2560, 1600);
+        let start = Instant::now();
+        refine.changed(start);
+        refine.encoded(45_000);
+        // A second of refining, 500 kB of it.
+        let mut now = start + STILL_AFTER;
+        for _ in 0..50 {
+            assert!(refine.due(now, SHARE));
+            refine.gave();
+            refine.encoded(10_000);
+            now += Duration::from_millis(20);
+        }
+        // The scroll bar fades: a few hundred bytes.
+        refine.changed(now);
+        refine.encoded(400);
+        now += STILL_AFTER;
+        // What is left: the rest of the bytes, in the rest of the time.
+        let (passes, took) = run(&mut refine, now, 10_000);
+        assert_eq!(passes, 114, "1.6 MB less the 500 kB spent, in passes of 10 kB");
+        assert!(took < LONGEST - Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn a_caret_that_keeps_blinking_does_not_make_refining_endless() {
+        let mut refine = Refine::new(2560, 1600);
+        let start = Instant::now();
+        refine.changed(start);
+        refine.encoded(45_000);
+        let mut now = start;
+        let mut passes = 0;
+        // A blink every half second, and passes of almost nothing in between.
+        for _ in 0..40 {
+            now += STILL_AFTER;
+            let blink = now + Duration::from_millis(450);
+            while now < blink && refine.due(now, SHARE) {
+                refine.gave();
+                refine.encoded(152);
+                passes += 1;
+                now += Duration::from_millis(16);
+            }
+            now = blink;
+            refine.changed(now);
+            refine.encoded(7_000);
+        }
+        // Three seconds of refining, and then three passes for each blink.
+        assert!(passes < 188 + 40 * FEW_PASSES + 30, "{passes}");
     }
 
     #[test]
