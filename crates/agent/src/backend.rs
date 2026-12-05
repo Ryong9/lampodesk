@@ -20,6 +20,9 @@ pub enum BackendEvent {
     Reconnecting,
     /// The signaling server refused this host. Retrying will not help.
     Refused(String),
+    /// The signaling server gave this machine another id, and the backend has stopped for it
+    /// to be written down and started again.
+    IdAssigned(String),
     SessionStarted { session: String, address: String },
     SessionEnded { session: String, reason: String },
     AuthFailed { address: String, recent_failures: u32 },
@@ -146,6 +149,7 @@ impl HostBackend for LocalHost {
                 HostEvent::Registered => BackendEvent::Registered,
                 HostEvent::Reconnecting => BackendEvent::Reconnecting,
                 HostEvent::Refused(reason) => BackendEvent::Refused(reason),
+                HostEvent::IdAssigned(device_id) => BackendEvent::IdAssigned(device_id),
                 HostEvent::SessionStarted { session, address } => BackendEvent::SessionStarted { session, address },
                 HostEvent::SessionEnded { session, reason } => BackendEvent::SessionEnded { session, reason },
                 HostEvent::AuthFailed { address, recent_failures } => {

@@ -467,6 +467,7 @@ mod tests {
                 agent_version: "0.1.0".into(),
                 mode: Mode::User,
                 elevated: false,
+                id_changed_from: None,
             }),
             ..Snapshot::default()
         }

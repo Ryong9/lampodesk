@@ -37,6 +37,10 @@ pub enum HostEvent {
     Reconnecting,
     /// The signaling server refused this host. Retrying would not help, so the host gives up.
     Refused(String),
+    /// The id this host registered with is another machine's at the signaling server, which
+    /// gave it this one in its place. The host has stopped: whoever runs it writes the id into
+    /// the configuration and starts it again.
+    IdAssigned(String),
     /// A viewer proved the password and waits for [`Host::answer_consent`]. Only reported when
     /// the configuration asks for consent.
     ConsentRequested { session: String, address: String, timeout_secs: u32 },
@@ -210,7 +214,7 @@ mod tests {
                                 let _ = seen.send(Some(device_id));
                                 let answer = match reply {
                                     Reply::Refuse => SignalMsg::Error { reason: "device id is owned by another host".into() },
-                                    _ => SignalMsg::Registered,
+                                    _ => SignalMsg::Registered { device_id: None },
                                 };
                                 let _ = socket.send(Message::text(answer.to_json())).await;
                                 if matches!(reply, Reply::AcceptThenDrop) {

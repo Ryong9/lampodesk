@@ -32,9 +32,23 @@ pub mod channel {
 pub enum SignalMsg {
     /// host → server. `token` is a random secret created on first run; the server pins it to the
     /// device id so nobody else can register under the same id later.
-    Register { device_id: String, token: String },
-    /// server → host.
-    Registered,
+    ///
+    /// The id is one the host drew at random, and another machine may have drawn it first.
+    /// With `reassign` the host says it takes another id from the server in that case, in
+    /// place of being refused. A server from before this field ignores it and refuses.
+    Register {
+        device_id: String,
+        token: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reassign: bool,
+    },
+    /// server → host. `device_id` is there when the server gave the host another id than the
+    /// one it asked for, which was another machine's: that id is the host's from now on, tied
+    /// to the token it showed. Only a host that said `reassign` is sent one.
+    Registered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+    },
     /// viewer → server.
     Connect { device_id: String },
     /// server → host: a viewer wants in. The host answers with an SDP offer.
@@ -58,6 +72,10 @@ pub enum SignalMsg {
     Error { reason: String },
     Ping,
     Pong,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -403,6 +421,24 @@ impl From<Body> for Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_reads_the_same_to_apps_and_servers_from_before_ids_were_given() {
+        // What an app that asks for nothing writes is what it always wrote.
+        let plain = SignalMsg::Register { device_id: "123456789".into(), token: "t".into(), reassign: false };
+        assert_eq!(plain.to_json(), r#"{"t":"register","device_id":"123456789","token":"t"}"#);
+        assert_eq!(SignalMsg::from_json(r#"{"t":"register","device_id":"123456789","token":"t"}"#).unwrap(), plain);
+        let asking = SignalMsg::Register { device_id: "123456789".into(), token: "t".into(), reassign: true };
+        assert_eq!(asking.to_json(), r#"{"t":"register","device_id":"123456789","token":"t","reassign":true}"#);
+        assert_eq!(SignalMsg::from_json(&asking.to_json()).unwrap(), asking);
+
+        // And the answer without an id is the answer there always was.
+        assert_eq!(SignalMsg::Registered { device_id: None }.to_json(), r#"{"t":"registered"}"#);
+        assert_eq!(SignalMsg::from_json(r#"{"t":"registered"}"#).unwrap(), SignalMsg::Registered { device_id: None });
+        let given = SignalMsg::Registered { device_id: Some("987654321".into()) };
+        assert_eq!(given.to_json(), r#"{"t":"registered","device_id":"987654321"}"#);
+        assert_eq!(SignalMsg::from_json(&given.to_json()).unwrap(), given);
+    }
 
     #[test]
     fn signal_json_shape_is_stable() {

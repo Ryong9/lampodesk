@@ -44,6 +44,10 @@ const MAX_CONNECTIONS: usize = 512;
 /// rewrites the whole state file, so without a limit whoever may register could make both grow
 /// without end.
 const MAX_OWNERS: usize = 10_000;
+/// How often ids that no machine has used for long are looked for.
+const OWNER_SWEEP: Duration = Duration::from_secs(6 * 3600);
+/// Seconds in a day: ids are remembered by the day they were last used.
+const DAY: u64 = 24 * 3600;
 /// Files the server keeps open besides its connections: listeners, the key and state files,
 /// the log.
 const FILES_BESIDES_CONNECTIONS: usize = 64;
@@ -116,6 +120,11 @@ struct Cli {
     /// File that remembers which token owns which device id across restarts.
     #[arg(long)]
     state: Option<PathBuf>,
+    /// Forget a device id when its machine has not connected for this many days. The id is
+    /// then free: its machine registers it again if nobody took it meanwhile, and is given
+    /// another if somebody did. 0 forgets none.
+    #[arg(long, default_value_t = 180)]
+    forget_after_days: u64,
     /// The key file made by `init`. With it, only apps that show one of its keys are served.
     /// Without it, anybody is: that is for testing.
     #[arg(long)]
@@ -299,7 +308,27 @@ struct State {
     sessions: HashMap<String, Session>,
     /// Host ID → token hash (legacy) or the verified device key and token hash.
     owners: HashMap<String, String>,
+    /// device id → the day (since 1970) its host was last connected. Kept in a file of its own
+    /// beside the state file, so that the state file stays one an older server reads.
+    seen: HashMap<String, u64>,
+    /// An id whose host has not connected for this many days is forgotten. Zero keeps all.
+    forget_after_days: u64,
     state_file: Option<PathBuf>,
+}
+
+/// Days since 1970.
+fn today() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() / DAY)
+}
+
+/// An id no machine has: nine digits, as the apps draw them.
+fn free_device_id(owners: &HashMap<String, String>) -> String {
+    loop {
+        let id = (100_000_000 + rand::random::<u32>() % 900_000_000).to_string();
+        if !owners.contains_key(&id) {
+            return id;
+        }
+    }
 }
 
 impl State {
@@ -320,6 +349,72 @@ impl State {
         self.devices.as_ref().is_none_or(|(_, registry)| tx.device_public.as_deref().is_some_and(|k| registry.known(k)))
     }
 
+    /// Where the days ids were last used are kept.
+    fn seen_file(&self) -> Option<PathBuf> {
+        self.state_file.as_ref().map(|path| keys::beside(path, ".seen"))
+    }
+
+    fn persist_seen(&self) {
+        let Some(path) = self.seen_file() else { return };
+        match serde_json::to_vec_pretty(&self.seen) {
+            Ok(bytes) => {
+                let partial = keys::beside(&path, ".partial");
+                let written = tokio::task::block_in_place(|| std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, &path)));
+                if let Err(e) = written {
+                    log::warn!("could not persist {}: {e}", path.display());
+                }
+            }
+            Err(e) => log::warn!("could not serialise when ids were last used: {e}"),
+        }
+    }
+
+    /// Notes that the host of `device_id` is connected on `day`. True when that is news.
+    fn touch(&mut self, device_id: &str, day: u64) -> bool {
+        self.seen.insert(device_id.to_string(), day) != Some(day)
+    }
+
+    /// Forgets the ids whose hosts have not connected for longer than the server keeps them,
+    /// and returns how many. A host that is connected now is using its id, however long ago it
+    /// registered. An id that is forgotten is free again: its machine registers it anew if
+    /// nobody has taken it, and is given another if somebody has.
+    fn forget_unused(&mut self, day: u64) -> usize {
+        let online: Vec<String> = self.hosts.keys().cloned().collect();
+        let mut noted = false;
+        for id in online {
+            noted |= self.touch(&id, day);
+        }
+        // An id from before these days were kept counts from the day they began.
+        let unknown: Vec<String> = self.owners.keys().filter(|id| !self.seen.contains_key(*id)).cloned().collect();
+        for id in unknown {
+            noted |= self.touch(&id, day);
+        }
+        let mut forgotten = 0;
+        if self.forget_after_days > 0 {
+            let keep = self.forget_after_days;
+            let stale: Vec<String> =
+                self.seen.iter().filter(|(_, seen)| day.saturating_sub(**seen) > keep).map(|(id, _)| id.clone()).collect();
+            for id in stale {
+                self.seen.remove(&id);
+                if self.owners.remove(&id).is_some() {
+                    forgotten += 1;
+                }
+            }
+        }
+        // Days of ids the server no longer knows are of no use.
+        let before = self.seen.len();
+        let owners = &self.owners;
+        self.seen.retain(|id, _| owners.contains_key(id));
+        if forgotten > 0 {
+            if let Err(e) = self.persist_owners() {
+                log::warn!("could not persist the ids that are left: {e}");
+            }
+        }
+        if noted || forgotten > 0 || self.seen.len() != before {
+            self.persist_seen();
+        }
+        forgotten
+    }
+
     fn peer_of(&self, session: &str, me: ConnId) -> Option<ConnId> {
         let s = self.sessions.get(session)?;
         if s.host == me {
@@ -333,6 +428,16 @@ impl State {
 
     fn drop_conn(&mut self, id: ConnId) {
         self.conns.remove(&id);
+        // A host going away was using its id until now.
+        let gone: Vec<String> = self.hosts.iter().filter(|(_, c)| **c == id).map(|(device_id, _)| device_id.clone()).collect();
+        let day = today();
+        let mut noted = false;
+        for device_id in &gone {
+            noted |= self.touch(device_id, day);
+        }
+        if noted {
+            self.persist_seen();
+        }
         self.hosts.retain(|_, c| *c != id);
         let ended: Vec<String> = self
             .sessions
@@ -516,7 +621,7 @@ async fn main() -> Result<()> {
     if let (Some(keys), Some(state)) = (&cli.keys, &cli.state) {
         anyhow::ensure!(keys != state, "--keys and --state name the same file; they are two different files");
     }
-    let mut state = State { state_file: cli.state.clone(), ..Default::default() };
+    let mut state = State { state_file: cli.state.clone(), forget_after_days: cli.forget_after_days, ..Default::default() };
     let policy_path = cli.keys.as_ref().map(|keys| {
         cli.device_policy.clone().unwrap_or_else(|| keys::beside(keys, ".devices.json"))
     });
@@ -534,6 +639,18 @@ async fn main() -> Result<()> {
                 state.owners = serde_json::from_slice(&bytes)
                     .with_context(|| format!("{} is not a valid state file", path.display()))?;
                 log::info!("loaded {} device registrations", state.owners.len());
+                // When each was last used. No such file yet means a server from before they were
+                // kept: every id then counts from today.
+                if let Some(seen) = state.seen_file() {
+                    match std::fs::read(&seen) {
+                        Ok(bytes) => {
+                            state.seen = serde_json::from_slice(&bytes)
+                                .with_context(|| format!("{} is not a valid file of when ids were last used", seen.display()))?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e).with_context(|| format!("reading {}", seen.display())),
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // Any other failure is not "no registrations yet". Starting empty would let whoever
@@ -563,6 +680,27 @@ async fn main() -> Result<()> {
 
     let listener = TcpListener::bind(cli.listen).await.with_context(|| format!("bind {}", cli.listen))?;
     log::info!("listening on ws://{}", cli.listen);
+
+    // Ids no machine has used for long are forgotten: now, and a few times a day from here on.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(OWNER_SWEEP);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let mut state = state.lock().await;
+                let forgotten = state.forget_unused(today());
+                if forgotten > 0 {
+                    log::info!(
+                        "forgot {forgotten} device ids not used for more than {} days; {} are kept",
+                        state.forget_after_days,
+                        state.owners.len()
+                    );
+                }
+            }
+        });
+    }
 
     // Keys revoked while their apps are connected: the connection is ended, not left until it
     // happens to drop. A host keeps one open for days.
@@ -778,7 +916,7 @@ async fn handle(id: ConnId, addr: SocketAddr, msg: SignalMsg, state: &Arc<Mutex<
         SignalMsg::Ping => {
             tx.reply(SignalMsg::Pong);
         }
-        SignalMsg::Register { device_id, token } => {
+        SignalMsg::Register { device_id, token, reassign } => {
             if !st.verified_device(tx) {
                 tx.reply(SignalMsg::Error { reason: "device registration is no longer valid".into() });
                 return;
@@ -792,37 +930,59 @@ async fn handle(id: ConnId, addr: SocketAddr, msg: SignalMsg, state: &Arc<Mutex<
                 Some(key) => format!("v2:{key}:{hash}"),
                 None => hash.clone(),
             };
-            match st.owners.get(&device_id) {
-                Some(owner) if *owner != identity && *owner != hash => {
-                    log::warn!("{addr}: rejected registration for {device_id}: token mismatch");
-                    tx.reply(SignalMsg::Error { reason: "device id is owned by another host".into() });
-                    return;
-                }
-                Some(owner) if *owner == identity => {}
-                None if st.owners.len() >= MAX_OWNERS => {
-                    log::warn!("{addr}: rejected registration for {device_id}: {MAX_OWNERS} machines are registered already");
-                    tx.reply(SignalMsg::Error { reason: "this server has no room for another machine".into() });
-                    return;
-                }
-                // Claim a new ID, or bind a legacy owner's verified key after checking its token.
-                _ => {
-                    let previous = st.owners.insert(device_id.clone(), identity);
-                    if let Err(e) = st.persist_owners() {
-                        if let Some(old) = previous {
-                            st.owners.insert(device_id.clone(), old);
-                        } else {
-                            st.owners.remove(&device_id);
-                        }
-                        log::warn!("could not persist host identity: {e}");
-                        tx.reply(SignalMsg::Error { reason: "cannot store host registration".into() });
+            let no_room = |tx: &Tx| {
+                log::warn!("{addr}: rejected registration for {device_id}: {MAX_OWNERS} machines are registered already");
+                tx.reply(SignalMsg::Error { reason: "this server has no room for another machine".into() });
+            };
+            // The id to tie to this machine, if it is not tied to it yet: the one it asked for, or
+            // a free one when that one is another machine's and the host takes what it is given.
+            let mut assigned = None;
+            let claim = match st.owners.get(&device_id) {
+                Some(owner) if *owner == identity => None,
+                // Neither this device's key nor, from before devices had keys, its token alone.
+                Some(owner) if *owner != hash => {
+                    if !reassign {
+                        log::warn!("{addr}: rejected registration for {device_id}: it is another machine's");
+                        tx.reply(SignalMsg::Error { reason: "device id is owned by another host".into() });
                         return;
                     }
+                    if st.owners.len() >= MAX_OWNERS {
+                        no_room(tx);
+                        return;
+                    }
+                    let free = free_device_id(&st.owners);
+                    log::info!("{addr}: {device_id} is another machine's; this one is given {free}");
+                    assigned = Some(free.clone());
+                    Some(free)
                 }
+                None if st.owners.len() >= MAX_OWNERS => {
+                    no_room(tx);
+                    return;
+                }
+                // A new id, or the id of an owner from before devices had keys, whose token was
+                // just checked: its verified key is tied to it from here on.
+                _ => Some(device_id.clone()),
+            };
+            if let Some(claimed) = claim {
+                let previous = st.owners.insert(claimed.clone(), identity);
+                if let Err(e) = st.persist_owners() {
+                    match previous {
+                        Some(old) => st.owners.insert(claimed, old),
+                        None => st.owners.remove(&claimed),
+                    };
+                    log::warn!("could not persist host identity: {e}");
+                    tx.reply(SignalMsg::Error { reason: "cannot store host registration".into() });
+                    return;
+                }
+            }
+            let device_id = assigned.clone().unwrap_or(device_id);
+            if st.touch(&device_id, today()) {
+                st.persist_seen();
             }
             // A reconnecting host replaces its previous connection.
             st.hosts.insert(device_id.clone(), id);
             log::info!("{addr}: host {device_id} online");
-            tx.reply(SignalMsg::Registered);
+            tx.reply(SignalMsg::Registered { device_id: assigned });
         }
         SignalMsg::Connect { device_id } => {
             if !st.verified_device(tx) {
@@ -875,7 +1035,7 @@ async fn handle(id: ConnId, addr: SocketAddr, msg: SignalMsg, state: &Arc<Mutex<
             }
         }
         // Server-originated messages are never valid from a client.
-        SignalMsg::Registered
+        SignalMsg::Registered { .. }
         | SignalMsg::Incoming { .. }
         | SignalMsg::Accepted { .. }
         | SignalMsg::Error { .. }
@@ -941,6 +1101,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_machine_whose_id_is_anothers_is_given_a_free_one_when_it_takes_one() {
+        let (host, mut host_rx) = Tx::new();
+        let mut state = State::default();
+        state.owners.insert("123456789".into(), token_hash(&"a".repeat(16)));
+        let state = Arc::new(Mutex::new(state));
+        let register = |token: &str, reassign: bool| SignalMsg::Register { device_id: "123456789".into(), token: token.repeat(16), reassign };
+        let mut answer = || serde_json::from_str::<SignalMsg>(&host_rx.try_recv().unwrap()).unwrap();
+        let addr = "127.0.0.1:1".parse().unwrap();
+
+        // An app from before it could be given one, or that does not ask: refused, as ever.
+        handle(1, addr, register("b", false), &state, &host).await;
+        assert_eq!(answer(), SignalMsg::Error { reason: "device id is owned by another host".into() });
+        assert_eq!(state.lock().await.owners.len(), 1);
+
+        // One that takes what it is given: another id, tied to its token, and it is online.
+        handle(1, addr, register("b", true), &state, &host).await;
+        let SignalMsg::Registered { device_id: Some(given) } = answer() else { panic!("no id was given") };
+        assert_ne!(given, "123456789");
+        assert!(given.len() == 9 && given.bytes().all(|b| b.is_ascii_digit()) && !given.starts_with('0'), "{given}");
+        {
+            let st = state.lock().await;
+            assert_eq!(st.owners.get(&given), Some(&token_hash(&"b".repeat(16))));
+            assert_eq!(st.owners.get("123456789"), Some(&token_hash(&"a".repeat(16))), "the first machine keeps its id");
+            assert_eq!(st.hosts.get(&given), Some(&1));
+            assert!(!st.hosts.contains_key("123456789"));
+        }
+
+        // The owner of the id is told nothing new, asking or not, and so is the second machine
+        // under the id it was given.
+        handle(2, addr, register("a", true), &state, &host).await;
+        assert_eq!(answer(), SignalMsg::Registered { device_id: None });
+        let again = SignalMsg::Register { device_id: given.clone(), token: "b".repeat(16), reassign: true };
+        handle(1, addr, again, &state, &host).await;
+        assert_eq!(answer(), SignalMsg::Registered { device_id: None });
+        assert_eq!(state.lock().await.owners.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_forgotten_when_its_machine_has_not_connected_for_long() {
+        let mut state = State { forget_after_days: 180, ..Default::default() };
+        for id in ["100000001", "100000002", "100000003", "100000004"] {
+            state.owners.insert(id.into(), "someone".into());
+        }
+        // Used long ago, used lately, connected now since long ago, and from before the days
+        // were kept.
+        state.seen.insert("100000001".into(), 1_000);
+        state.seen.insert("100000002".into(), 1_100);
+        state.seen.insert("100000003".into(), 1_000);
+        state.hosts.insert("100000003".into(), 7);
+
+        assert_eq!(state.forget_unused(1_181), 1);
+        assert!(!state.owners.contains_key("100000001"), "181 days: forgotten");
+        assert!(state.owners.contains_key("100000002"), "81 days: kept");
+        assert!(state.owners.contains_key("100000003"), "connected now: in use, however long ago it came");
+        assert_eq!(state.seen.get("100000003"), Some(&1_181));
+        assert_eq!(state.seen.get("100000004"), Some(&1_181), "an id without a day counts from the day they are kept");
+        assert!(!state.seen.contains_key("100000001"));
+
+        // Exactly the limit is kept; the day after is not.
+        assert_eq!(state.forget_unused(1_280), 0);
+        state.hosts.clear();
+        assert_eq!(state.forget_unused(1_281), 1, "the one last used on day 1100");
+        assert!(!state.owners.contains_key("100000002"));
+
+        // The id is free again: whoever registers it first has it.
+        let state = Arc::new(Mutex::new(state));
+        let (host, mut host_rx) = Tx::new();
+        let register = SignalMsg::Register { device_id: "100000002".into(), token: "n".repeat(16), reassign: true };
+        handle(1, "127.0.0.1:1".parse().unwrap(), register, &state, &host).await;
+        assert_eq!(serde_json::from_str::<SignalMsg>(&host_rx.try_recv().unwrap()).unwrap(), SignalMsg::Registered { device_id: None });
+
+        // A server told to forget none keeps the oldest.
+        let mut keeper = State::default();
+        keeper.owners.insert("100000009".into(), "someone".into());
+        keeper.seen.insert("100000009".into(), 1);
+        assert_eq!(keeper.forget_unused(1_000_000), 0);
+        assert!(keeper.owners.contains_key("100000009"));
+    }
+
+    #[tokio::test]
     async fn a_full_server_takes_no_new_machine_but_still_its_known_ones() {
         let (host, mut host_rx) = Tx::new();
         let mut state = State::default();
@@ -951,13 +1191,13 @@ mod tests {
         state.owners.remove("100000000");
         assert_eq!(state.owners.len(), MAX_OWNERS);
         let state = Arc::new(Mutex::new(state));
-        let register = |device_id: &str| SignalMsg::Register { device_id: device_id.into(), token: "t".repeat(16) };
+        let register = |device_id: &str| SignalMsg::Register { device_id: device_id.into(), token: "t".repeat(16), reassign: false };
         let mut answer = || serde_json::from_str::<SignalMsg>(&host_rx.try_recv().unwrap()).unwrap();
 
         handle(1, "127.0.0.1:1".parse().unwrap(), register("987654321"), &state, &host).await;
         assert!(matches!(answer(), SignalMsg::Error { .. }));
         handle(1, "127.0.0.1:1".parse().unwrap(), register("123456789"), &state, &host).await;
-        assert!(matches!(answer(), SignalMsg::Registered));
+        assert!(matches!(answer(), SignalMsg::Registered { device_id: None }));
         assert_eq!(state.lock().await.owners.len(), MAX_OWNERS);
     }
 
@@ -1020,12 +1260,12 @@ mod tests {
     }
 
     async fn registers(client: &mut Client, device_id: &str) -> bool {
-        let register = SignalMsg::Register { device_id: device_id.into(), token: "t".repeat(32) };
+        let register = SignalMsg::Register { device_id: device_id.into(), token: "t".repeat(32), reassign: false };
         client.send(Message::text(register.to_json())).await.unwrap();
         loop {
             match client.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    return matches!(SignalMsg::from_json(text.as_str()).unwrap(), SignalMsg::Registered);
+                    return matches!(SignalMsg::from_json(text.as_str()).unwrap(), SignalMsg::Registered { .. });
                 }
                 Some(Ok(_)) => continue,
                 _ => return false,
@@ -1070,7 +1310,7 @@ mod tests {
             ..State::default()
         }));
         let (mut tx, mut rx) = Tx::new();
-        let register = |token: &str| SignalMsg::Register { device_id: id.into(), token: token.to_owned() };
+        let register = |token: &str| SignalMsg::Register { device_id: id.into(), token: token.to_owned(), reassign: false };
         let addr = "127.0.0.1:1".parse().unwrap();
         let mut answer = || SignalMsg::from_json(&rx.try_recv().unwrap()).unwrap();
         tx.device_public = Some(public);
@@ -1087,10 +1327,10 @@ mod tests {
             st.state_file = Some(file.clone());
         }
         handle(1, addr, register(&token), &state, &tx).await;
-        assert!(matches!(answer(), SignalMsg::Registered));
+        assert!(matches!(answer(), SignalMsg::Registered { device_id: None }));
         let reloaded = load_state();
         handle(2, addr, register(&token), &reloaded, &tx).await;
-        assert!(matches!(answer(), SignalMsg::Registered));
+        assert!(matches!(answer(), SignalMsg::Registered { device_id: None }));
         tx.device_public = Some(other);
         handle(3, addr, register(&token), &reloaded, &tx).await;
         assert!(matches!(answer(), SignalMsg::Error { .. }));

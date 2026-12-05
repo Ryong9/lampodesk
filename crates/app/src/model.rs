@@ -142,6 +142,20 @@ impl SettingsDraft {
     }
 }
 
+/// What to say when the signaling server gave this machine another id than the one it was
+/// known by: the old one no longer reaches it.
+pub fn id_change_note(from: &str, lang: Lang) -> String {
+    let from = format_device_id(from);
+    match lang {
+        Lang::Ko => format!(
+            "이 PC의 ID가 바뀌었습니다. 예전 ID {from}은 서버에서 다른 PC의 것이 되어 더는 이 PC로 연결되지 않습니다. 접속하는 사람에게 새 ID를 알려 주세요."
+        ),
+        Lang::En => format!(
+            "This machine's ID changed. The old one, {from}, is another machine's at the server now and no longer reaches this one. Give whoever connects the new ID."
+        ),
+    }
+}
+
 /// What to say under the frame rates when the display shows fewer pictures a second than the
 /// one chosen: the host then sends what the display shows.
 pub fn fps_note(fps: u32, display_hz: Option<u32>, lang: Lang) -> Option<String> {
@@ -585,6 +599,7 @@ mod tests {
             agent_version: "0.1.0".into(),
             mode: Mode::User,
             elevated: false,
+            id_changed_from: None,
         }
     }
 
@@ -648,6 +663,14 @@ mod tests {
             enrolled: false,
             fps: 60,
             display_hz: None,
+        }
+    }
+
+    #[test]
+    fn a_changed_id_is_said_with_the_old_one_as_it_was_shown() {
+        for lang in [Lang::Ko, Lang::En] {
+            let note = id_change_note("123456789", lang);
+            assert!(note.contains("123-456-789"), "{note}");
         }
     }
 

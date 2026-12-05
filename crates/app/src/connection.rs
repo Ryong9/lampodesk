@@ -123,6 +123,7 @@ mod tests {
             agent_version: String::new(),
             mode: lampodesk_control::Mode::User,
             elevated: false,
+            id_changed_from: None,
         }
     }
 

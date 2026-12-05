@@ -44,6 +44,12 @@ pub(crate) async fn run(shared: Arc<Shared>) -> Result<()> {
                 shared.events.send(HostEvent::Refused(reason.clone()));
                 bail!("the signaling server refused this host: {reason}");
             }
+            // This host runs on the id it was started with, down to what it tells a viewer.
+            // It stops, and is started again with the new one.
+            Ok(Disconnect::Reassigned(device_id)) => {
+                shared.events.send(HostEvent::IdAssigned(device_id));
+                return Ok(());
+            }
             Ok(Disconnect::Denied(reason)) => {
                 // Reported each time, so that whoever looks sees why this machine is not shared,
                 // and not followed by "reconnecting": it is not.
@@ -73,6 +79,8 @@ enum Disconnect {
     Lost,
     /// The server rejected the registration.
     Refused(String),
+    /// The id is another machine's at this server, which gave this host the one here instead.
+    Reassigned(String),
     /// The server would not take the connection at all: this app has no key for it, or the key
     /// is not good any more.
     Denied(String),
@@ -92,6 +100,8 @@ async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
     let _ = tx.send(SignalMsg::Register {
         device_id: config.host.device_id.clone(),
         token: config.host.token.clone(),
+        // The id was drawn at random, and another machine may have drawn it first.
+        reassign: true,
     });
 
     let mut registered = false;
@@ -110,7 +120,19 @@ async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
         };
         let Some(msg) = msg else { break };
         match msg {
-            SignalMsg::Registered => {
+            SignalMsg::Registered { device_id: Some(given) } if !registered => {
+                if !lampodesk_core::config::valid_device_id(&given) || given == config.host.device_id {
+                    return Ok(Disconnect::Refused("the signaling server gave this machine an id it cannot use".into()));
+                }
+                log::warn!(
+                    "{} is another machine's id at {}; this one is {} from now on",
+                    format_device_id(&config.host.device_id),
+                    config.signal_url,
+                    format_device_id(&given)
+                );
+                return Ok(Disconnect::Reassigned(given));
+            }
+            SignalMsg::Registered { .. } => {
                 registered = true;
                 log::info!("online as {} via {}", format_device_id(&config.host.device_id), config.signal_url);
                 shared.events.send(HostEvent::Registered);

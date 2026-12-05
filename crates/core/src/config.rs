@@ -50,6 +50,26 @@ pub struct IceServer {
     pub from_code: bool,
 }
 
+/// An id this machine was known by and no longer has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdChange {
+    pub from: String,
+    pub day: u64,
+}
+
+/// Days since 1970, by this machine's clock.
+pub fn today() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() / 86_400)
+}
+
+/// How long a controller is told that this machine's id changed.
+pub const ID_CHANGE_SHOWN_DAYS: u64 = 7;
+
+/// Whether `id` can be a device id: what a server may hand out and a viewer may dial.
+pub fn valid_device_id(id: &str) -> bool {
+    (6..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
@@ -57,6 +77,15 @@ pub struct HostConfig {
     pub device_id: String,
     /// Secret that proves ownership of `device_id` to the signaling server.
     pub token: String,
+    /// The signaling server that last took `device_id` as this machine's. Empty until one has.
+    /// An id that a server took and now gives away was this machine's known id, and losing it
+    /// is something to say; one no server took yet was only drawn, and is swapped quietly.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub registered_with: String,
+    /// The id this machine was known by until the server gave it another, and the day (since
+    /// 1970) that happened: what a controller tells the person at this machine for a while.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_changed: Option<IdChange>,
     /// Access password. Never leaves this machine: viewers prove knowledge of it with a PAKE.
     pub password: String,
     /// Whether the agent should be sharing this machine. Kept here so that the choice survives a
@@ -137,6 +166,8 @@ impl Default for HostConfig {
         Self {
             device_id: String::new(),
             token: String::new(),
+            registered_with: String::new(),
+            id_changed: None,
             password: String::new(),
             sharing: true,
             fps: USUAL_FPS,
@@ -267,6 +298,42 @@ impl Config {
 
     /// Fills in the host identity on first run. Returns true if anything was generated, in which
     /// case the caller should save the config.
+    /// Notes that the signaling server took this machine's id. True when that is news and the
+    /// configuration is to be saved.
+    pub fn note_registered(&mut self) -> bool {
+        if self.host.registered_with == self.signal_url {
+            return false;
+        }
+        self.host.registered_with = self.signal_url.clone();
+        true
+    }
+
+    /// Takes the id the signaling server gave this machine in place of its own, which was
+    /// another machine's there. `None` when it is no id, or the one this machine has.
+    ///
+    /// `Some(true)` when the id that is given up was one this server had taken as this
+    /// machine's before: people may know this machine by it, and are to be told. `Some(false)`
+    /// when it had only been drawn and never registered: nobody knows it, and nothing is lost.
+    pub fn take_assigned_id(&mut self, id: &str, day: u64) -> Option<bool> {
+        if !valid_device_id(id) || id == self.host.device_id {
+            return None;
+        }
+        let known = !self.host.registered_with.is_empty() && self.host.registered_with == self.signal_url;
+        let old = std::mem::replace(&mut self.host.device_id, id.to_string());
+        if known {
+            self.host.id_changed = Some(IdChange { from: old, day });
+        }
+        // The server tied the new id to this machine's token as it gave it.
+        self.host.registered_with = self.signal_url.clone();
+        Some(known)
+    }
+
+    /// The id this machine was known by until lately, for as long as that is told.
+    pub fn recent_id_change(&self, day: u64) -> Option<&str> {
+        let change = self.host.id_changed.as_ref()?;
+        (day.saturating_sub(change.day) < ID_CHANGE_SHOWN_DAYS).then_some(change.from.as_str())
+    }
+
     pub fn ensure_host_identity(&mut self) -> bool {
         let mut changed = false;
         if self.host.device_id.is_empty() {
@@ -543,6 +610,50 @@ mod tests {
         let partial: Config = toml::from_str("signal_url = \"wss://example.test\"").unwrap();
         assert_eq!(partial.signal_url, "wss://example.test");
         assert_eq!(partial.host.fps, 60);
+    }
+
+    #[test]
+    fn an_id_given_by_the_server_is_taken_and_a_known_one_given_up_is_remembered() {
+        let mut config = Config { signal_url: "wss://one.example".into(), ..Default::default() };
+        config.host.device_id = "111111111".into();
+        // Drawn and never registered: swapped, and nothing to tell.
+        assert_eq!(config.take_assigned_id("222222222", 100), Some(false));
+        assert_eq!(config.host.device_id, "222222222");
+        assert_eq!(config.host.id_changed, None);
+        assert_eq!(config.recent_id_change(100), None);
+        // The server tied the new id to this machine as it gave it.
+        assert_eq!(config.host.registered_with, "wss://one.example");
+        assert!(!config.note_registered(), "already noted");
+
+        // Known at this server, and given away: remembered, and told for a week.
+        assert_eq!(config.take_assigned_id("333333333", 200), Some(true));
+        assert_eq!(config.host.device_id, "333333333");
+        assert_eq!(config.recent_id_change(200), Some("222222222"));
+        assert_eq!(config.recent_id_change(206), Some("222222222"));
+        assert_eq!(config.recent_id_change(207), None);
+
+        // At another server the id is new again: one given there in its place is no loss.
+        config.signal_url = "wss://two.example".into();
+        assert_eq!(config.take_assigned_id("444444444", 300), Some(false));
+        assert_eq!(config.host.id_changed.as_ref().map(|c| c.from.as_str()), Some("222222222"), "the older change is kept");
+        // And a server that takes the id as it is makes it known there.
+        config.signal_url = "wss://three.example".into();
+        assert!(config.note_registered());
+        assert_eq!(config.host.registered_with, "wss://three.example");
+
+        // No id, or the one it has: left alone.
+        for bad in ["", "12345", "has space", "444444444", &"9".repeat(33)] {
+            assert_eq!(config.take_assigned_id(bad, 400), None, "{bad:?}");
+        }
+        assert_eq!(config.host.device_id, "444444444");
+
+        // What is new in the file is left out of it until there is something to say.
+        let fresh = toml::to_string(&Config::default()).unwrap();
+        assert!(!fresh.contains("registered_with") && !fresh.contains("id_changed"), "{fresh}");
+        let text = toml::to_string(&config).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.host.id_changed, config.host.id_changed);
+        assert_eq!(back.host.registered_with, "wss://three.example");
     }
 
     #[test]
