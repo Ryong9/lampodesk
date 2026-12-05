@@ -167,7 +167,7 @@ impl Agent {
         Status {
             state: inner.state,
             detail: inner.detail.clone(),
-            device_id: inner.config.host.device_id.clone(),
+            device_id: inner.config.registered_device_id().unwrap_or_default().to_string(),
             signal_url: inner.config.signal_url.clone(),
             sharing: inner.state != AgentState::Off,
             host_supported: self.backend.supported(),
@@ -176,7 +176,6 @@ impl Agent {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             mode: self.mode,
             elevated: self.elevated,
-            id_changed_from: inner.config.recent_id_change(lampodesk_core::config::today()).map(str::to_string),
         }
     }
 
@@ -199,7 +198,7 @@ impl Agent {
     fn emit_state(&self, inner: &Inner) {
         let _ = self.events.send(Event::State {
             state: inner.state,
-            device_id: inner.config.host.device_id.clone(),
+            device_id: inner.config.registered_device_id().unwrap_or_default().to_string(),
             detail: inner.detail.clone(),
         });
     }
@@ -265,7 +264,7 @@ impl Agent {
             return;
         }
         let mut known = None;
-        let written = self.update_config(|config| known = config.take_assigned_id(&device_id, lampodesk_core::config::today()));
+        let written = self.update_config(|config| known = config.take_assigned_id(&device_id));
         match (written, known) {
             (Ok(()), Some(known)) => {
                 if known {
@@ -304,7 +303,7 @@ impl Agent {
                 inner.registered = true;
                 inner.state = if inner.sessions.is_empty() { AgentState::Waiting } else { AgentState::InSession };
                 inner.detail = None;
-                // The server took this id as this machine's: from now on, losing it is news.
+                // The server took this id as this machine's: from now on it is shown.
                 if inner.config.note_registered() {
                     if let Err(e) = inner.config.save(&self.config_path) {
                         log::warn!("could not note that the id is registered: {e:#}");
@@ -1216,31 +1215,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_id_the_server_gives_is_written_down_and_the_host_started_again_under_it() {
+    async fn an_id_is_shown_once_the_server_has_taken_it_and_one_it_gives_is_written_down() {
         let path = seeded("assigned", true);
         let fake = Fake::default();
         let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
-        let drawn = agent.status().device_id;
-        assert_eq!(agent.status().id_changed_from, None);
+        let drawn = Config::load(&path).unwrap().host.device_id;
+        // Only drawn: the server may give another, so a controller is shown none.
+        assert_eq!(agent.status().device_id, "");
 
-        // The id this machine drew is another's at the server: it is given one, before it was
-        // ever registered. Nobody knew the old one, so nothing is said.
+        // It is another machine's at the server, which gives this one in its place: written
+        // down, and the host started again under it. It is this machine's from here on.
         fake.send(BackendEvent::IdAssigned("222333444".into()));
         settled(&agent, |status| status.device_id == "222333444").await;
+        assert_ne!(drawn, "222333444");
         assert_eq!(Config::load(&path).unwrap().host.device_id, "222333444");
         assert_eq!(fake.0.lock().unwrap().starts.len(), 2, "started again under the new id");
-        assert_eq!(agent.status().id_changed_from, None, "{drawn} was never known");
-
-        // Registered under it: from here on it is the id people know this machine by.
         fake.send(BackendEvent::Registered);
         settled(&agent, |status| status.state == AgentState::Waiting).await;
-        assert!(!Config::load(&path).unwrap().host.registered_with.is_empty());
+        assert_eq!(agent.status().device_id, "222333444");
 
         // The server gives it away all the same (its record was lost, or the id lay unused
-        // too long and went to another machine): taken, and said.
+        // too long and went to another machine): the new one is taken and shown.
         fake.send(BackendEvent::IdAssigned("555666777".into()));
         settled(&agent, |status| status.device_id == "555666777").await;
-        assert_eq!(agent.status().id_changed_from.as_deref(), Some("222333444"));
         assert_eq!(fake.0.lock().unwrap().starts.len(), 3);
 
         // Something that is no id stops the host with the reason, and the id stays.
@@ -1248,6 +1245,30 @@ mod tests {
         settled(&agent, |status| status.state == AgentState::Error).await;
         assert_eq!(agent.status().device_id, "555666777");
         assert_eq!(fake.0.lock().unwrap().starts.len(), 3);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn an_id_the_server_takes_as_it_is_shows_from_then_on() {
+        let path = seeded("taken", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let drawn = Config::load(&path).unwrap().host.device_id;
+        assert_eq!(agent.status().device_id, "", "not before the server has taken it");
+        fake.send(BackendEvent::Registered);
+        settled(&agent, |status| status.device_id == drawn).await;
+        // Losing the server does not hide it again: it is this machine's.
+        fake.send(BackendEvent::Reconnecting);
+        settled(&agent, |status| status.state == AgentState::Connecting).await;
+        assert_eq!(agent.status().device_id, drawn);
+        // An agent started later knows it without asking the server first.
+        drop(agent);
+        let again = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        assert_eq!(again.status().device_id, drawn);
+        // At another server it is only drawn again.
+        let elsewhere = SettingsPatch { signal_url: Some("wss://elsewhere.example".into()), ..Default::default() };
+        again.handle(Request::SetSettings { settings: elsewhere }).await.unwrap();
+        assert_eq!(again.status().device_id, "");
         cleanup(&path);
     }
 

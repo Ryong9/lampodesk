@@ -166,8 +166,6 @@ pub struct Controller {
     /// Who was connected at the last look, to tell when somebody new is. `None` until the agent
     /// has been heard from.
     known_sessions: Option<HashSet<String>>,
-    /// The change of this machine's ID that has been said outside the window, as "old>new".
-    id_change_said: Option<String>,
     /// The tray icon, where there is one. With it, closing the window only hides it.
     tray: Option<Tray>,
     /// Set once the user has chosen to quit, so that the window may really close.
@@ -253,7 +251,6 @@ impl Controller {
             consent_showing: None,
             consent_note: None,
             known_sessions: None,
-            id_change_said: None,
             tray: None,
             quitting: false,
             copied: None,
@@ -439,15 +436,6 @@ impl Controller {
             }
             let (title, body) = model::session_notice(&session, self.lang);
             notify::show(title, &body);
-        }
-        // And, once, that this machine's ID is not the one people know it by any more.
-        let changed = snapshot.status.as_ref().and_then(|status| status.id_changed_from.as_ref().map(|from| (from, &status.device_id)));
-        if let Some((from, now)) = changed {
-            let key = format!("{from}>{now}");
-            if self.id_change_said.as_deref() != Some(key.as_str()) {
-                self.id_change_said = Some(key);
-                notify::show("lampodesk", &model::id_change_note(from, self.lang));
-            }
         }
     }
 
@@ -1220,14 +1208,21 @@ impl Controller {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     muted(ui, self.t("이 PC의 ID", "This machine's ID"));
-                    let id = model::format_device_id(&status.device_id);
-                    ui.label(RichText::new(&id).monospace().size(34.0));
+                    // The agent tells the ID once the server has taken it. Until then there is
+                    // none to show or to copy: one that is shown is one somebody writes down.
+                    let id = (!status.device_id.is_empty()).then(|| model::format_device_id(&status.device_id));
+                    match &id {
+                        Some(id) => ui.label(RichText::new(id).monospace().size(34.0)),
+                        None => ui.label(RichText::new(model::id_pending_note(status.sharing, self.lang)).size(17.0).color(MUTED)),
+                    };
                     ui.horizontal(|ui| {
                         pill(ui, label, fill, ink);
                         if status.elevated {
                             pill(ui, self.t("관리자 권한", "Administrator"), ACCENT_TINT, ACCENT_DEEP);
                         }
-                        self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), &id);
+                        if let Some(id) = &id {
+                            self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), id);
+                        }
                     });
                     ui.label(RichText::new(detail).color(MUTED));
                 });
@@ -1251,11 +1246,6 @@ impl Controller {
                     });
                 });
             });
-            // Under both columns: beside the switch it would push the switch off the card.
-            if let Some(from) = &status.id_changed_from {
-                ui.add_space(4.0);
-                ui.label(RichText::new(model::id_change_note(from, self.lang)).color(ACCENT_DEEP));
-            }
             show_note(ui, &self.home_note);
         });
     }
@@ -2124,7 +2114,6 @@ mod tests {
                 agent_version: "0.1.0".into(),
                 mode: Mode::User,
                 elevated: false,
-                id_changed_from: None,
             }),
             settings: None,
             log,

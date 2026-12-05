@@ -142,17 +142,13 @@ impl SettingsDraft {
     }
 }
 
-/// What to say when the signaling server gave this machine another id than the one it was
-/// known by: the old one no longer reaches it.
-pub fn id_change_note(from: &str, lang: Lang) -> String {
-    let from = format_device_id(from);
-    match lang {
-        Lang::Ko => format!(
-            "이 PC의 ID가 바뀌었습니다. 예전 ID {from}은 서버에서 다른 PC의 것이 되어 더는 이 PC로 연결되지 않습니다. 접속하는 사람에게 새 ID를 알려 주세요."
-        ),
-        Lang::En => format!(
-            "This machine's ID changed. The old one, {from}, is another machine's at the server now and no longer reaches this one. Give whoever connects the new ID."
-        ),
+/// What stands in the place of this machine's ID while it has none to show: the agent tells
+/// the ID once the signaling server has taken it, since one it only drew may still be changed.
+pub fn id_pending_note(sharing: bool, lang: Lang) -> &'static str {
+    if sharing {
+        lang.pick("서버에 연결하면 ID가 표시됩니다.", "The ID shows once the server is reached.")
+    } else {
+        lang.pick("원격 접속 받기를 켜면 ID가 정해집니다.", "Turn on accepting connections to get an ID.")
     }
 }
 
@@ -599,7 +595,6 @@ mod tests {
             agent_version: "0.1.0".into(),
             mode: Mode::User,
             elevated: false,
-            id_changed_from: None,
         }
     }
 
@@ -667,11 +662,11 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_id_is_said_with_the_old_one_as_it_was_shown() {
+    fn a_machine_without_an_id_yet_is_told_how_it_gets_one() {
         for lang in [Lang::Ko, Lang::En] {
-            let note = id_change_note("123456789", lang);
-            assert!(note.contains("123-456-789"), "{note}");
+            assert_ne!(id_pending_note(true, lang), id_pending_note(false, lang));
         }
+        assert!(id_pending_note(false, Lang::Ko).contains("원격 접속 받기"));
     }
 
     #[test]

@@ -192,7 +192,7 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
             let given = news.lock().unwrap().0.take();
             let Some(given) = given else { return result };
             drop(host);
-            let Some(known) = config.take_assigned_id(&given, lampodesk_core::config::today()) else {
+            let Some(known) = config.take_assigned_id(&given) else {
                 return result;
             };
             save_identity(&config, &config_path);

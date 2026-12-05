@@ -63,6 +63,8 @@ pub struct Status {
     pub state: AgentState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// This machine's id, once the signaling server has taken it. Empty until then: an id the
+    /// machine only drew may still be changed by the server, and is not shown.
     pub device_id: String,
     pub signal_url: String,
     /// Whether sharing is switched on, which is what survives a restart. `state` says how far
@@ -82,10 +84,6 @@ pub struct Status {
     /// settings, the password or the server then takes a client with those rights as well.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub elevated: bool,
-    /// The id this machine was known by until the signaling server gave it `device_id` in its
-    /// place, said for a week after: whoever connects to this machine needs the new one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id_changed_from: Option<String>,
 }
 
 /// The settings a controller may read. Secrets (the access password, the signaling token, TURN

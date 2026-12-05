@@ -378,7 +378,10 @@ async fn run(config_path: PathBuf, endpoint: PathBuf, args: RunArgs) -> Result<(
         }
     }
     let status = agent.status();
-    log::info!("agent for {} ({})", format_device_id(&status.device_id), config_path.display());
+    match status.device_id.as_str() {
+        "" => log::info!("agent with an id the signaling server has yet to take ({})", config_path.display()),
+        id => log::info!("agent for {} ({})", format_device_id(id), config_path.display()),
+    }
     if !status.host_supported {
         log::warn!("this build cannot share this machine's screen; the agent only answers controllers");
     }
@@ -533,7 +536,12 @@ fn state_text(state: AgentState) -> &'static str {
 }
 
 fn print_status(status: &Status) {
-    println!("ID:       {}", format_device_id(&status.device_id));
+    if status.device_id.is_empty() {
+        // An id the server has not taken may still be changed by it, and is not shown.
+        println!("ID:       (shown once the signaling server has taken it)");
+    } else {
+        println!("ID:       {}", format_device_id(&status.device_id));
+    }
     match &status.detail {
         Some(detail) => println!("State:    {} ({detail})", state_text(status.state)),
         None => println!("State:    {}", state_text(status.state)),
