@@ -80,7 +80,13 @@ pub struct Encoder {
     output_id: u32,
     provides_samples: bool,
     fps: u32,
+    /// The bitrate last asked for.
     bitrate: u32,
+    /// The bitrate the encoder was opened at. Some encoders keep to it whatever they are asked
+    /// later (see [`Encoder::opened_bitrate`]).
+    opened_bitrate: u32,
+    /// Pictures given and not given back yet.
+    in_flight: u32,
     /// How many `METransformNeedInput` events are waiting to be satisfied.
     need_input: u32,
     /// How many `METransformHaveOutput` events are waiting to be collected.
@@ -225,6 +231,8 @@ impl Encoder {
             provides_samples,
             fps,
             bitrate,
+            opened_bitrate: bitrate,
+            in_flight: 0,
             need_input: 0,
             have_output: 0,
             sequence_header: Vec::new(),
@@ -243,7 +251,20 @@ impl Encoder {
         self.bitrate
     }
 
-    /// Changes the target bitrate on the fly, without a keyframe.
+    /// The bitrate the encoder was opened at. Asking a running encoder for another one is not
+    /// enough everywhere: Intel Quick Sync takes the request, says it did, and keeps to the
+    /// bitrate it was opened at (measured with `a_bitrate_changed_while_running`, also by ending
+    /// and beginning the stream around the request, or flushing it). Only a new encoder changes it.
+    pub fn opened_bitrate(&self) -> u32 {
+        self.opened_bitrate
+    }
+
+    /// Whether every picture given has come back.
+    pub fn idle(&self) -> bool {
+        self.in_flight == 0
+    }
+
+    /// Changes the target bitrate on the fly, without a keyframe, on encoders that take it.
     pub fn set_bitrate(&mut self, bitrate: u32) {
         if bitrate == self.bitrate {
             return;
@@ -314,6 +335,7 @@ impl Encoder {
         };
         unsafe { self.transform.ProcessInput(self.input_id, &sample, 0) }.context("ProcessInput")?;
         self.need_input -= 1;
+        self.in_flight += 1;
         Ok(())
     }
 
@@ -352,6 +374,7 @@ impl Encoder {
             Err(e) => return Err(e).context("ProcessOutput"),
         }
         self.have_output -= 1;
+        self.in_flight = self.in_flight.saturating_sub(1);
 
         let sample = sample.ok_or_else(|| anyhow!("{} produced an empty output", self.name))?;
         let keyframe = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
@@ -684,5 +707,88 @@ mod tests {
             }
         }
         println!("largest {largest} bytes; off by 5 or less after {under_5:?}, by 3 or less after {under_3:?} (passes, bytes)");
+    }
+
+    /// Whether the encoder takes a new bitrate while it runs, and by which means. A screen of
+    /// grain that changes every picture is encoded at one bitrate, then at another; what each
+    /// picture takes says which bitrate the encoder keeps to. Run with `--ignored --nocapture`.
+    ///
+    /// `LAMPODESK_RATE` names "fps,from,to,how": `how` is "set" (the mean bitrate, as the host
+    /// sets it), "all" (the mean, the peak and the buffer), "restream" (the mean, between ending
+    /// the stream and beginning it again) or "new" (a new encoder).
+    #[test]
+    #[ignore = "a measurement, not a check: prints which bitrate the encoder keeps to"]
+    fn a_bitrate_changed_while_running() {
+        use windows::Win32::Media::MediaFoundation::{CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate};
+        let wanted = std::env::var("LAMPODESK_RATE").unwrap_or_else(|_| "60,5400000,20000000,set".into());
+        let parts: Vec<&str> = wanted.split(',').collect();
+        let (fps, from, to, how) = (parts[0].parse::<u32>().unwrap(), parts[1].parse::<u32>().unwrap(), parts[2].parse::<u32>().unwrap(), parts[3]);
+        let (width, height) = (2560usize, 1600usize);
+        let display = d3d::enumerate_displays().unwrap().into_iter().next().unwrap();
+        let device = d3d::create_device(&display.adapter).unwrap();
+        let pages: Vec<ID3D11Texture2D> = (0..6usize)
+            .map(|page| {
+                painted(&device, width, height, move |x, y| {
+                    let mix = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503) ^ page.wrapping_mul(97_531)).wrapping_mul(2_246_822_519) >> 9;
+                    (60 + (x + y + page * 37) % 120 + mix % 40) as u8
+                })
+            })
+            .collect();
+        let mut encoder = Encoder::new(&device, width as u32, height as u32, fps, from).unwrap();
+        println!("{}: {fps} pictures a second, {} kbit/s, then {} kbit/s by \"{how}\"", encoder.name(), from / 1000, to / 1000);
+        let interval = 1_000_000 / fps as u64;
+        let mut stamp = 1_000u64;
+        let mut run = |encoder: &mut Encoder, what: &str, first_key: bool| {
+            let mut sizes = Vec::new();
+            for n in 0..(fps as usize * 2) {
+                stamp += interval;
+                let out = pass(encoder, &pages[n % pages.len()], stamp, first_key && n == 0);
+                sizes.push(out.data.len());
+            }
+            let tail = &sizes[sizes.len() / 2..];
+            println!(
+                "{what:7}: first {:7} bytes, then {:7} bytes a picture on average over the last second ({} kbit/s); a picture's share is {}",
+                sizes[0],
+                tail.iter().sum::<usize>() / tail.len(),
+                tail.iter().sum::<usize>() * 8 * fps as usize / tail.len() / 1000,
+                encoder.bitrate() / 8 / fps
+            );
+        };
+        run(&mut encoder, "before", true);
+        let started = Instant::now();
+        let set = |encoder: &Encoder, key: &GUID, value: u32| unsafe { encoder.codec.SetValue(key, &VARIANT::from(value)) }.map_err(|e| e.to_string());
+        match how {
+            "set" => encoder.set_bitrate(to),
+            "all" => {
+                println!(
+                    "  mean {:?}, peak {:?}, buffer {:?}",
+                    set(&encoder, &CODECAPI_AVEncCommonMeanBitRate, to),
+                    set(&encoder, &CODECAPI_AVEncCommonMaxBitRate, to),
+                    set(&encoder, &CODECAPI_AVEncCommonBufferSize, to / fps)
+                );
+                encoder.bitrate = to;
+            }
+            "restream" => unsafe {
+                let t = &encoder.transform;
+                println!("  end {:?}", t.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0).map_err(|e| e.to_string()));
+                println!("  mean {:?}", set(&encoder, &CODECAPI_AVEncCommonMeanBitRate, to));
+                println!("  begin {:?}", t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(|e| e.to_string()));
+                encoder.bitrate = to;
+            },
+            "flush" => unsafe {
+                let t = &encoder.transform;
+                println!("  flush {:?}", t.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0).map_err(|e| e.to_string()));
+                println!("  mean {:?}", set(&encoder, &CODECAPI_AVEncCommonMeanBitRate, to));
+                println!("  start {:?}", t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(|e| e.to_string()));
+                encoder.bitrate = to;
+            },
+            "new" => {
+                drop(encoder);
+                encoder = Encoder::new(&device, width as u32, height as u32, fps, to).unwrap();
+            }
+            other => panic!("no such way: {other}"),
+        }
+        println!("  took {} ms", started.elapsed().as_millis());
+        run(&mut encoder, "after", how == "new");
     }
 }

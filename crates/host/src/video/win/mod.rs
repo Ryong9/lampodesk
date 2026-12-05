@@ -19,7 +19,7 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use self::capture::{AcquireError, Capturer};
 use self::convert::Converter;
 use self::encoder::Encoder;
-use self::refine::Refine;
+use self::refine::{Refine, STILL_AFTER};
 use super::{EncodedFrame, VideoControl, VideoEvent, VideoSettings};
 
 /// The desktop is polled, never waited on: `AcquireNextFrame` holds the device lock for the whole
@@ -33,6 +33,22 @@ const IDLE_SLEEP: Duration = Duration::from_millis(1);
 /// Bitrate changes smaller than this fraction are not worth reprogramming the encoder for.
 const BITRATE_STEP: f64 = 0.08;
 const BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// A bitrate this many times the one the encoder was opened at, or this many times smaller, is
+/// worth a new encoder (see [`Reopen`]).
+const REOPEN_RATIO: f64 = 1.5;
+/// The least time between two new encoders for a lower bitrate: the link is losing what it
+/// carries, and the keyframe a new encoder starts with is small at a low bitrate (56 kB at
+/// 5.4 Mbit/s on a screen of grain, measured on Quick Sync).
+const REOPEN_LOWER_AFTER: Duration = Duration::from_secs(2);
+/// The least time between two new encoders for a higher bitrate. Its keyframe is large (1.8 MB at
+/// 20 Mbit/s on the same screen), so it is not made more often than this.
+const REOPEN_HIGHER_AFTER: Duration = Duration::from_secs(10);
+/// How long a higher bitrate waits for the screen to stand still, where the keyframe holds up
+/// nothing that moves, before the encoder is opened again anyway.
+const REOPEN_HIGHER_WAITS: Duration = Duration::from_secs(5);
+/// The longest a new encoder waits for the old one to give back what it was given.
+const REOPEN_DRAIN: Duration = Duration::from_millis(200);
+
 /// How often a paused loop looks whether it may carry on. Short enough that resuming feels
 /// immediate, long enough that a paused capture costs no measurable CPU.
 const PAUSE_SLEEP: Duration = Duration::from_millis(20);
@@ -186,6 +202,10 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
     // spent enough on it to make up for what it could not afford while the screen moved.
     let mut refine = Refine::new(stage.width, stage.height);
     let mut last_bitrate_change = Instant::now();
+    let mut reopen = Reopen::new(Instant::now());
+    // Since when a new encoder has been waiting for the old one to give back its pictures.
+    let mut draining: Option<Instant> = None;
+    let mut last_change = Instant::now();
     let mut was_paused = false;
 
     while !control.stopped() {
@@ -231,6 +251,33 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             stage.encoder.set_bitrate(target);
             last_bitrate_change = Instant::now();
         }
+        let still = !dirty && last_change.elapsed() >= STILL_AFTER;
+        if reopen.due(Instant::now(), stage.encoder.opened_bitrate(), target, still) {
+            let waited = *draining.get_or_insert_with(Instant::now);
+            if stage.encoder.idle() || waited.elapsed() >= REOPEN_DRAIN {
+                draining = None;
+                let (from, started) = (stage.encoder.opened_bitrate(), Instant::now());
+                match Encoder::new(&stage.device, stage.width, stage.height, stage.fps, target) {
+                    Ok(encoder) => {
+                        stage.encoder = encoder;
+                        log::info!(
+                            "encoder opened again for {} kbit/s instead of {} kbit/s: {} ms",
+                            target / 1000,
+                            from / 1000,
+                            started.elapsed().as_millis()
+                        );
+                        // A new encoder starts with a keyframe: the whole picture again, and
+                        // as coarse as the new bitrate makes it.
+                        force_keyframe = true;
+                        refine.changed(Instant::now());
+                    }
+                    Err(e) => log::warn!("the encoder could not be opened again for {} kbit/s: {e:#}", target / 1000),
+                }
+                reopen.reopened(Instant::now());
+            }
+        } else {
+            draining = None;
+        }
 
         match stage.capturer.acquire(&stage.device, ACQUIRE_TIMEOUT_MS) {
             Ok(acquired) => {
@@ -244,7 +291,8 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                 if acquired.image_changed || synthetic {
                     dirty = true;
                     capture_us = lampodesk_core::clock::now_us();
-                    refine.changed(Instant::now());
+                    last_change = Instant::now();
+                    refine.changed(last_change);
                 }
             }
             Err(AcquireError::AccessLost) => {
@@ -256,6 +304,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                 stage = build_stage(settings, stage_fps, control, bitrate)?;
                 frame_interval = stage.frame_interval();
                 refine = Refine::new(stage.width, stage.height);
+                reopen.reopened(Instant::now());
                 sink(stage.config());
                 dirty = false;
                 force_keyframe = true;
@@ -274,7 +323,10 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
         // the still picture is to be refined. Refining goes at the capture rate: the encoder
         // spends one picture's share of the bitrate on each pass, so it is never more than what
         // a moving screen takes.
-        let share = (stage.encoder.bitrate() / 8 / stage.fps.max(1)) as usize;
+        // Which of the two the encoder keeps to is not known; the smaller share counts more
+        // changes as large ones.
+        let bitrate = stage.encoder.bitrate().min(stage.encoder.opened_bitrate());
+        let share = (bitrate / 8 / stage.fps.max(1)) as usize;
         let refining = !dirty && due && refine.due(Instant::now(), share);
         if !(dirty && due) && !force_keyframe && !refining {
             std::thread::sleep(IDLE_SLEEP);
@@ -294,6 +346,47 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
         last_feed = Instant::now();
     }
     Ok(())
+}
+
+/// When the encoder is opened again for the bitrate the link is given now. A running encoder is
+/// asked for every change, and one that takes that has it at once. Not every encoder does (Quick
+/// Sync keeps to the bitrate it was opened at, see [`Encoder::opened_bitrate`]), and which do is
+/// known only by measuring, so whatever the encoder, one that runs at a bitrate far from the
+/// link's is opened again. That costs a keyframe and about a fifth of a second, so it is done for
+/// large changes only, a lower bitrate soon and a higher one rarely, when the screen stands still
+/// if it does.
+struct Reopen {
+    /// When the encoder was last opened.
+    last: Instant,
+    /// Since when the link has been given a bitrate far above the encoder's.
+    higher_since: Option<Instant>,
+}
+
+impl Reopen {
+    fn new(now: Instant) -> Self {
+        Self { last: now, higher_since: None }
+    }
+
+    /// Whether the encoder, opened at `opened`, is to be opened again for `target`; `still` says
+    /// the screen stands still.
+    fn due(&mut self, now: Instant, opened: u32, target: u32, still: bool) -> bool {
+        let since = now.saturating_duration_since(self.last);
+        if target as f64 * REOPEN_RATIO <= opened as f64 {
+            self.higher_since = None;
+            return since >= REOPEN_LOWER_AFTER;
+        }
+        if target as f64 >= opened as f64 * REOPEN_RATIO {
+            let higher_for = now.saturating_duration_since(*self.higher_since.get_or_insert(now));
+            return since >= REOPEN_HIGHER_AFTER && (still || higher_for >= REOPEN_HIGHER_WAITS);
+        }
+        self.higher_since = None;
+        false
+    }
+
+    /// The encoder was opened again, or that was tried.
+    fn reopened(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
 }
 
 /// Builds the capture stage, retrying for a while: right after a mode change, a UAC prompt or a
@@ -345,6 +438,97 @@ pub fn display_rect(index: usize) -> Result<super::DisplayRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// The capture loop on the real screen while the link's bitrate goes from 5.4 to 20 Mbit/s
+    /// and back: when the encoder is opened again, and how large its keyframes are. Prints a
+    /// table; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement on the real screen, not a check"]
+    fn the_encoder_follows_the_links_bitrate() {
+        use std::sync::atomic::AtomicU64;
+        let target = Arc::new(AtomicU64::new(5_400_000));
+        let control = VideoControl::new(target.clone());
+        let started = Instant::now();
+        let driver = {
+            let (control, target) = (control.clone(), target.clone());
+            std::thread::spawn(move || {
+                for (at, bitrate) in [(1_000, 20_000_000), (13_000, 5_400_000), (17_000, 0)] {
+                    std::thread::sleep(MS(at).saturating_sub(started.elapsed()));
+                    if bitrate == 0 {
+                        control.stop();
+                    } else {
+                        target.store(bitrate, Ordering::Relaxed);
+                        println!("{:6} ms: the link is given {} kbit/s", started.elapsed().as_millis(), bitrate / 1000);
+                    }
+                }
+            })
+        };
+        let (mut second, mut bytes, mut frames) = (0u128, 0usize, 0usize);
+        let settings = VideoSettings { fps: 60, display: 0, constant_rate: false };
+        run(settings, control, |event| {
+            if let VideoEvent::Frame(frame) = event {
+                let at = started.elapsed().as_millis();
+                if frame.keyframe {
+                    println!("{at:6} ms: keyframe of {} bytes", frame.data.len());
+                }
+                if at / 1000 != second {
+                    if frames > 0 {
+                        println!("{:6} ms: {frames} pictures, {bytes} bytes in the second before", second * 1000);
+                    }
+                    (second, bytes, frames) = (at / 1000, 0, 0);
+                }
+                bytes += frame.data.len();
+                frames += 1;
+            }
+        })
+        .unwrap();
+        driver.join().unwrap();
+    }
+
+    #[test]
+    fn a_bitrate_close_to_the_encoders_keeps_it() {
+        let start = Instant::now();
+        let mut reopen = Reopen::new(start);
+        let later = start + MS(60_000);
+        assert!(!reopen.due(later, 6_000_000, 8_000_000, true));
+        assert!(!reopen.due(later, 6_000_000, 4_500_000, true));
+    }
+
+    #[test]
+    fn a_much_lower_bitrate_opens_the_encoder_again_soon() {
+        let start = Instant::now();
+        let mut reopen = Reopen::new(start);
+        assert!(!reopen.due(start + MS(1_000), 20_000_000, 6_000_000, false));
+        assert!(reopen.due(start + REOPEN_LOWER_AFTER, 20_000_000, 6_000_000, false), "moving or not");
+    }
+
+    #[test]
+    fn a_much_higher_bitrate_waits_for_a_still_screen_for_a_while() {
+        let start = Instant::now();
+        let mut reopen = Reopen::new(start);
+        let after = start + REOPEN_HIGHER_AFTER;
+        assert!(!reopen.due(after - MS(1), 5_400_000, 20_000_000, true), "not that soon after the last");
+        assert!(!reopen.due(after, 5_400_000, 20_000_000, false), "the screen moves");
+        assert!(reopen.due(after + MS(100), 5_400_000, 20_000_000, true), "it stands still");
+        // The wait counts from when the higher bitrate was first seen.
+        let seen = after - MS(1);
+        assert!(!reopen.due(seen + REOPEN_HIGHER_WAITS - MS(1), 5_400_000, 20_000_000, false));
+        assert!(reopen.due(seen + REOPEN_HIGHER_WAITS, 5_400_000, 20_000_000, false), "it never stands still");
+        reopen.reopened(seen + REOPEN_HIGHER_WAITS);
+        assert!(!reopen.due(seen + REOPEN_HIGHER_WAITS + MS(100), 5_400_000, 20_000_000, true));
+    }
+
+    #[test]
+    fn a_higher_bitrate_that_comes_and_goes_starts_its_wait_over() {
+        let start = Instant::now();
+        let mut reopen = Reopen::new(start);
+        let after = start + REOPEN_HIGHER_AFTER;
+        assert!(!reopen.due(after, 5_400_000, 20_000_000, false));
+        assert!(!reopen.due(after + MS(1_000), 5_400_000, 6_000_000, false));
+        assert!(!reopen.due(after + REOPEN_HIGHER_WAITS, 5_400_000, 20_000_000, false));
+    }
 
     #[test]
     fn only_a_rate_above_the_usual_one_that_never_gave_a_picture_is_lowered() {
