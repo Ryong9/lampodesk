@@ -356,15 +356,41 @@ impl Encoder {
     }
 
     /// Holds the encoder to a quantizer no coarser than `qp` (0 is finest, 51 coarsest), or
-    /// lets it choose again with `None`. Returns whether the encoder took it.
+    /// lets it choose again with `None`. Returns whether the encoder took it: one that did not
+    /// take being let go is still held, and makes of a screen that moves pictures far larger
+    /// than the rate allows, so the caller asks again.
+    ///
+    /// Letting go is setting the coarsest quantizer there is, which holds the encoder to
+    /// nothing. Taking the setting away (a null value, which the framework says restores the
+    /// default) is refused by the hardware encoder with -50, and the encoder stays held
+    /// (an M5 Pro, macOS 26.7: held to 24 and then given a moving screen, each picture was
+    /// 177 kB either way).
     ///
     /// The key is named by its text and not by the framework's constant: the constant came
     /// with macOS 12, and a program that names it does not start on macOS 11.
     pub fn set_max_qp(&mut self, qp: Option<u32>) -> bool {
+        self.set_quantizer(c"MaxAllowedFrameQP", qp.unwrap_or(51).min(51), "coarsest quantizer")
+    }
+
+    /// Keeps the pictures that follow no finer than `qp`, or with `None` lets the encoder
+    /// choose again. Returns whether the encoder took it. The key came with macOS 13.
+    ///
+    /// For the first picture of a screen that moves after it was held to a quantizer. The
+    /// encoder goes on from the quantizer of its last picture and comes back to what the rate
+    /// asks only over several: after passes down to 24, the first of a row of wholly new
+    /// pictures was 125 kB, then 78, 43, 21 and 8, where it is 9 kB after a screen left alone
+    /// (an M5 Pro, 1280x720 at 1.2 Mbit/s, in real time). Kept no finer than 40 for that one
+    /// picture it was 22 kB, and 8 after it. A typed letter is then drawn a little coarser for
+    /// two or three letters (off by 12 where it is 8 to 10), and finer than ever after that.
+    pub fn set_floor(&mut self, qp: Option<u32>) -> bool {
+        self.set_quantizer(c"MinAllowedFrameQP", qp.unwrap_or(0).min(51), "finest quantizer")
+    }
+
+    fn set_quantizer(&self, key: &std::ffi::CStr, qp: u32, what: &str) -> bool {
         const UTF8: u32 = 0x0800_0100;
         unsafe {
-            let key = Owned(CFStringCreateWithCString(ptr::null(), c"MaxAllowedFrameQP".as_ptr(), UTF8).cast_mut());
-            !key.0.is_null() && self.set_number(key.0.cast_const(), qp.unwrap_or(51).min(51) as i32, "coarsest quantizer")
+            let key = Owned(CFStringCreateWithCString(ptr::null(), key.as_ptr(), UTF8).cast_mut());
+            !key.0.is_null() && self.set_number(key.0.cast_const(), qp as i32, what)
         }
     }
 
@@ -644,8 +670,8 @@ mod tests {
     }
 
     /// What is left of a still picture's coarseness after `passes` more of the same picture,
-    /// 33 ms apart, the encoder held to the quantizers of `ladder` one after another or, with
-    /// an empty ladder, left to itself.
+    /// 33 ms apart in real time, the encoder held to the quantizers of `ladder` one after
+    /// another or, with an empty ladder, left to itself.
     fn still_picture_after(passes: usize, ladder: &[u32]) -> f64 {
         const WIDTH: usize = 1280;
         const HEIGHT: usize = 720;
@@ -655,13 +681,15 @@ mod tests {
         let mut stamp = 1_000u64;
         // A first page until it has settled, then another, once.
         let first = PixelBuffer::painted(WIDTH, HEIGHT, photo_page(WIDTH, 0));
+        let second = PixelBuffer::painted(WIDTH, HEIGHT, photo_page(WIDTH, 1));
+        let begun = Instant::now();
         for pass in 0..30 {
+            in_real_time(begun, stamp);
             if let Some(encoded) = encoder.encode(&first, stamp, pass == 0).unwrap() {
                 decoder.decode(&encoded.data, stamp).unwrap();
             }
             stamp += 33_000;
         }
-        let second = PixelBuffer::painted(WIDTH, HEIGHT, photo_page(WIDTH, 1));
         let mut off = f64::MAX;
         let mut step = 0;
         for pass in 0..=passes {
@@ -671,6 +699,7 @@ mod tests {
                     assert!(encoder.set_max_qp(Some(*quantizer)), "the encoder takes a quantizer to keep to");
                 }
             }
+            in_real_time(begun, stamp);
             if let Some(encoded) = encoder.encode(&second, stamp, false).unwrap() {
                 let shown = decoder.decode(&encoded.data, stamp).unwrap();
                 off = off_by(&shown[0], WIDTH, HEIGHT, 1);
@@ -684,26 +713,175 @@ mod tests {
     }
 
     /// The reason a host holds the encoder to a quantizer over a screen that stands still:
-    /// given the same picture again and nothing else, the encoder leaves it nearly as coarse as
-    /// the change made it; held to finer and finer quantizers, it makes it clean.
+    /// given the same picture again and nothing else, the encoder makes it finer only slowly;
+    /// held to finer and finer quantizers, it has it clean in the same number of pictures.
     #[test]
-    fn a_still_picture_gets_clean_only_when_the_encoder_is_held_to_a_quantizer() {
+    fn a_still_picture_gets_clean_sooner_when_the_encoder_is_held_to_a_quantizer() {
+        // Not every encoder takes a quantizer to keep to (none before macOS 12), and a host
+        // with one that does not refines nothing: there is nothing to check here then.
+        let mut encoder = Encoder::new(640, 480, 60, 1_000_000).unwrap();
+        if !encoder.set_max_qp(Some(24)) {
+            println!("{} takes no quantizer to keep to: not checked", encoder.name());
+            return;
+        }
         let left_alone = still_picture_after(24, &[]);
         let held = still_picture_after(24, &[40, 38, 36, 34, 32, 30, 28, 26, 24, 24]);
+        // How coarse and how clean differs from one Mac's encoder to another's. That held is
+        // cleaner after as many pictures is the point.
         println!("left alone: off by {left_alone:.2}; held: off by {held:.2}");
-        assert!(left_alone > 4.0, "the change leaves the picture coarse: off by {left_alone:.2}");
-        assert!(held < left_alone * 0.6, "held to a quantizer it is far cleaner: {held:.2} against {left_alone:.2}");
+        assert!(held < left_alone, "held to a quantizer the picture is cleaner: {held:.2} against {left_alone:.2}");
         // And the encoder is let go again: a picture after that is made as the rate asks.
-        let mut encoder = Encoder::new(640, 480, 60, 1_000_000).unwrap();
-        assert!(encoder.set_max_qp(Some(24)));
         assert!(encoder.set_max_qp(None));
+        // Where the encoder takes a floor (from macOS 13), it also gives it up again.
+        if encoder.set_floor(Some(40)) {
+            assert!(encoder.set_floor(None));
+        }
         let picture = PixelBuffer::painted(640, 480, photo_page(640, 3));
         assert!(encoder.encode(&picture, 1, true).unwrap().is_some());
     }
 
+    /// Sleeps until the clock is `stamp_us` past `begun`: the measurements below give the
+    /// encoder its pictures when their stamps say, as a host does.
+    ///
+    /// The encoder's rate control goes by the clock and not by the stamps. Given two seconds
+    /// of pictures in a few milliseconds it takes the rate to be far overspent: after the
+    /// passes over a still screen it then left out all but 3 to 15 of the next 120 pictures,
+    /// and went on doing so for as long as it was fed that way. In real time it leaves none
+    /// out. A measurement that does not wait measures something a host never does.
+    fn in_real_time(begun: Instant, stamp_us: u64) {
+        if let Some(left) = std::time::Duration::from_micros(stamp_us).checked_sub(begun.elapsed()) {
+            std::thread::sleep(left);
+        }
+    }
+
+    /// A screen that moves again after it stood still: what the encoder makes of the first
+    /// pictures when the still screen was left alone, when it was made finer the way the host
+    /// does it, and when the first picture after that is kept no finer than the quantizer
+    /// before the first pass that cost more than 33 ms of the rate, as the host does. In real
+    /// time; prints a table, and takes a minute. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check: prints what the encoder does with a screen that moves after a still one"]
+    fn a_screen_that_moves_after_a_still_one() {
+        const WIDTH: usize = 1280;
+        const HEIGHT: usize = 720;
+        const BITRATE: u32 = 1_200_000;
+        const LETTER: (usize, usize) = (16, 24);
+        // `page` with `typed` letters on it: blocks of other ink, in a row.
+        let screen = |page: usize, typed: usize| {
+            let (base, other) = (photo_page(WIDTH, page), photo_page(WIDTH, 9));
+            move |x: usize, y: usize| {
+                let letter = (300..300 + LETTER.1).contains(&y) && (10..10 + typed).contains(&(x / LETTER.0));
+                if letter { 255 - other(x, y) } else { base(x, y) }
+            }
+        };
+        // Painted ahead: painting one takes longer than the time between two.
+        let settled = PixelBuffer::painted(WIDTH, HEIGHT, screen(0, 0));
+        let still = PixelBuffer::painted(WIDTH, HEIGHT, screen(1, 0));
+        let letters: Vec<PixelBuffer> = (1..=20).map(|typed| PixelBuffer::painted(WIDTH, HEIGHT, screen(1, typed))).collect();
+        let pages: Vec<PixelBuffer> = (2..=121).map(|page| PixelBuffer::painted(WIDTH, HEIGHT, screen(page, 0))).collect();
+
+        for moves in ["new pictures", "typing"] {
+            for (before, floor) in [("left alone", false), ("made finer", false), ("made finer, floor", true)] {
+                let mut encoder = Encoder::new(WIDTH as u32, HEIGHT as u32, 60, BITRATE).unwrap();
+                let mut decoder = crate::Decoder::new();
+                let begun = Instant::now();
+                let mut stamp = 0u64;
+                let mut give = |picture: &PixelBuffer, stamp: u64, keyframe: bool, encoder: &mut Encoder| {
+                    in_real_time(begun, stamp);
+                    let encoded = encoder.encode(picture, stamp, keyframe).unwrap()?;
+                    let mut shown = decoder.decode(&encoded.data, stamp).unwrap();
+                    Some((encoded.data.len(), shown.remove(0)))
+                };
+                // A screen that has settled, another one once, and that one standing still.
+                for pass in 0..180 {
+                    give(&settled, stamp, pass == 0, &mut encoder);
+                    stamp += 16_667;
+                }
+                while give(&still, stamp, false, &mut encoder).is_none() {
+                    stamp += 16_667;
+                }
+                stamp += 100_000;
+                let mut refined = 0;
+                let mut eased = None;
+                if before == "left alone" {
+                    stamp += 2_000_000;
+                } else {
+                    let ladder = [40, 38, 36, 34, 32, 30, 28, 26, 24, 24];
+                    for (step, quantizer) in ladder.into_iter().enumerate() {
+                        assert!(encoder.set_max_qp(Some(quantizer)), "the encoder takes a quantizer to keep to");
+                        for _ in 0..100 {
+                            match give(&still, stamp, false, &mut encoder) {
+                                Some((bytes, _)) => {
+                                    refined += bytes;
+                                    if bytes as u64 * 8 * 1_000_000 / BITRATE as u64 > 33_000 {
+                                        eased.get_or_insert(ladder[step.saturating_sub(1)]);
+                                    }
+                                    stamp += (bytes as u64 * 8 * 1_000_000 / BITRATE as u64).max(33_000);
+                                    break;
+                                }
+                                None => stamp += 50_000,
+                            }
+                        }
+                    }
+                    assert!(encoder.set_max_qp(None));
+                    if floor {
+                        assert!(encoder.set_floor(eased), "the encoder takes a floor");
+                    }
+                }
+                // Two seconds: something new in every picture, or a letter every tenth of a
+                // second, given again until the encoder keeps it.
+                let (mut kept, mut bytes, mut firsts, mut owed) = (0usize, 0usize, Vec::new(), false);
+                for frame in 1..=120usize {
+                    let typed = frame.div_ceil(6);
+                    let (due, picture) = match moves {
+                        "typing" => ((frame - 1) % 6 == 0, &letters[typed - 1]),
+                        _ => (true, &pages[frame - 1]),
+                    };
+                    if due || owed {
+                        match give(picture, stamp, false, &mut encoder) {
+                            Some((size, shown)) => {
+                                kept += 1;
+                                owed = false;
+                                bytes += size;
+                                if floor && kept == 1 {
+                                    assert!(encoder.set_floor(None));
+                                }
+                                // How far the newest letter is from the one typed.
+                                let off = (moves == "typing").then(|| {
+                                    let truth = screen(1, typed);
+                                    let (left, top) = ((10 + typed - 1) * LETTER.0, 300);
+                                    let total: u64 = (top..top + LETTER.1)
+                                        .flat_map(|y| (left..left + LETTER.0).map(move |x| (x, y)))
+                                        .map(|(x, y)| (shown.y[y * WIDTH + x] as i64 - truth(x, y) as i64).unsigned_abs())
+                                        .sum();
+                                    format!(" (off by {:.0})", total as f64 / (LETTER.0 * LETTER.1) as f64)
+                                });
+                                if firsts.len() < 6 {
+                                    firsts.push(format!("{size}{}", off.unwrap_or_default()));
+                                }
+                            }
+                            None => owed = true,
+                        }
+                    }
+                    stamp += 16_667;
+                }
+                let before = match (floor, eased) {
+                    (true, Some(quantizer)) => format!("{before} {quantizer}"),
+                    _ => before.to_string(),
+                };
+                println!(
+                    "{moves:12} after a still screen {before:20} ({:3} kB of passes): {kept:3} kept, {:4} kbit/s, first {}",
+                    refined / 1000,
+                    bytes * 8 / 2 / 1000,
+                    firsts.join(", ")
+                );
+            }
+        }
+    }
+
     /// A screen that shows one thing, then another, then stands still: what the encoder does
     /// with the same picture given again, how large each pass is and how far what the decoder
-    /// shows is from the screen. Prints a table; run with `--ignored --nocapture`.
+    /// shows is from the screen. In real time. Prints a table; run with `--ignored --nocapture`.
     /// `LAMPODESK_STILL` names "width,height,fps,bitrate,changes": `changes` is how many
     /// pictures in a row show something new before the screen stands still (1 is a window
     /// opening, 30 is half a second of video at 60).
@@ -712,17 +890,21 @@ mod tests {
     fn a_still_screen_given_again_and_again() {
         let wanted = std::env::var("LAMPODESK_STILL").unwrap_or_else(|_| "2560,1600,60,5400000,1".into());
         let numbers: Vec<usize> = wanted.split(',').map(|n| n.trim().parse().unwrap()).collect();
-        let (width, height, fps, bitrate, changes) = (numbers[0], numbers[1], numbers[2] as u32, numbers[3] as u32, numbers[4]);
+        let (width, height, fps, bitrate, changes) = (numbers[0], numbers[1], numbers[2] as u32, numbers[3] as u32, numbers[4].max(1));
         let screen = |page: usize| photo_page(width, page);
         let mut encoder = Encoder::new(width as u32, height as u32, fps, bitrate).unwrap();
         let mut decoder = crate::Decoder::new();
         let interval = 1_000_000 / fps as u64;
-        let mut stamp = 1_000u64;
         let off = |shown: &crate::Picture, page: usize| off_by(shown, width, height, page);
         println!("{width}x{height} at {fps} pictures a second, {} kbit/s: {} bytes a picture", bitrate / 1000, bitrate / 8 / fps);
-        // A first page until it is as good as it gets.
+        // Painted ahead: painting one takes longer than the time between two.
         let first = PixelBuffer::painted(width, height, screen(0));
+        let new_pages: Vec<PixelBuffer> = (1..=changes).map(|page| PixelBuffer::painted(width, height, screen(page))).collect();
+        let begun = Instant::now();
+        let mut stamp = 1_000u64;
+        // A first page until it is as good as it gets.
         for pass in 0..90 {
+            in_real_time(begun, stamp);
             if let Some(encoded) = encoder.encode(&first, stamp, pass == 0).unwrap() {
                 let shown = decoder.decode(&encoded.data, stamp).unwrap();
                 if pass == 89 {
@@ -736,8 +918,8 @@ mod tests {
         for change in 1..=changes {
             page = change;
             stamp += interval;
-            let picture = PixelBuffer::painted(width, height, screen(page));
-            match encoder.encode(&picture, stamp, false).unwrap() {
+            in_real_time(begun, stamp);
+            match encoder.encode(&new_pages[change - 1], stamp, false).unwrap() {
                 Some(encoded) => {
                     let shown = decoder.decode(&encoded.data, stamp).unwrap();
                     if change == changes || change % 10 == 0 {
@@ -751,7 +933,7 @@ mod tests {
         // spend on it: "qp=N" holds it to that quantizer, "rate=N" gives it N times the
         // bitrate, "ladder=A,B,C" holds it to one quantizer after another, a pass each. A pass
         // follows the one before by the time its bytes take at the bitrate, 33 ms at least.
-        let still = PixelBuffer::painted(width, height, screen(page));
+        let still = &new_pages[page - 1];
         let how = std::env::var("LAMPODESK_REFINE").unwrap_or_default();
         let mut ladder: Vec<u32> = Vec::new();
         if let Some(qp) = how.strip_prefix("qp=") {
@@ -774,7 +956,8 @@ mod tests {
             }
             stamp += 33_000;
             took_us += 33_000;
-            let Some(encoded) = encoder.encode(&still, stamp, false).unwrap() else {
+            in_real_time(begun, stamp);
+            let Some(encoded) = encoder.encode(still, stamp, false).unwrap() else {
                 if pass <= 12 || !ladder.is_empty() {
                     println!("still  {pass:3}{held}: left out");
                 }
