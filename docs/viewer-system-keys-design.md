@@ -131,9 +131,10 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
   - 창이 맨 앞이 아니면 키보드는 이미 다른 곳에 있으므로, 일찍 떼어도 큐에 남은 키의 뜻이 바뀌지 않는다.
   - 창이 맨 앞인 채로 뗌만 사라지는 경우는 이 방식으로 잡지 못한다. 그런 경로는 찾지 못했다.
 
-맥 호스트 쪽에도 의심 지점이 있다. 화살표·F키 같은 키를 보낸 뒤 수정 키 상태를 되돌릴 때 시스템에 묻는
-값(`crates/host/src/input/mac.rs`의 `restore_flags`)이 방금 보낸 Command를 아직 반영하지 않았을 수 있다.
-맥 세션이 macOS에서 확인한다.
+맥 호스트 쪽 원인도 재현해 고쳤다. 시스템에 묻는 수정 키 상태가 방금 보낸 Command를 아직 반영하지 않아,
+화살표·F키 뒤에 되돌리는 값(`crates/host/src/input/mac.rs`의 `restore_flags`)과 Command를 뗀 직후에 보내는
+마우스 이동이 Command를 다시 눌린 상태로 만들거나 풀었다. 측정값과 고친 방식은
+[macos-host-design.md](macos-host-design.md)의 "입력 주입"과 "늦게 반영되는 수정 키 상태"에 있다.
 
 ## macOS 뷰어
 
@@ -162,7 +163,7 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
 | Windows 뷰어: UAC 프롬프트 | 확인 못 함 |
 | 접속 없이(파일 재생) 뷰어 창이 맨 앞일 때 넣은 Alt+Tab, Windows 키를 훅이 삼키고 창이 바뀌지 않음 | 확인 |
 | Windows 뷰어 → Windows 호스트: Alt+Tab이 원격 PC의 창을 바꾸는지, Windows 키가 원격 시작 메뉴를 여는지 | 확인 못 함. 접속할 다른 Windows 호스트가 없었음 |
-| macOS 빌드 | 뷰어 빌드 경고 없음, 단위 테스트 통과(이전부터 실패하던 `media_keys_land_on_the_consumer_page` 제외). 파일 재생(`play`)으로 뷰어 창 실행 확인. 접속한 세션에서의 확인은 하지 않음 |
+| macOS 빌드 | 뷰어 빌드 경고 없음, 단위 테스트 통과(이전부터 실패하던 `media_keys_land_on_the_consumer_page` 제외). 파일 재생(`play`)으로 뷰어 창 실행 확인. 접속한 세션에서의 확인은 하지 않음. "눌린 채 남는 키"의 뷰어 변경(d6e01db)도 macOS에서 빌드와 단위 테스트 통과(Windows 전용 동작은 macOS에서 꺼져 있음) |
 
 ## 구현 현황
 
@@ -171,7 +172,7 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
 | 수정 키 자리 맞춤 | 구현. macOS와 Windows에서 단위 테스트 통과. Windows 뷰어 → 맥 호스트 사용자 확인 |
 | 시스템 키 가로채기 (Windows 뷰어) | 구현(`crates/viewer/src/system_keys.rs`). 기본은 전체 화면에서만. 맥 호스트로 사용자 확인. Windows 호스트로는 확인 못 함 |
 | 눌린 채 남는 키 (Windows 뷰어) | 구현. 창이 키보드를 얻을 때의 가짜 눌림은 보내지 않음. 창이 맨 앞이 아니게 되면 모두 뗌. 단위 테스트 통과. 맥 호스트로 들어올 때의 키와 반복 입력은 확인, 보안 화면은 확인 못 함 |
-| 눌린 채 남는 키 (맥 호스트 `restore_flags`) | 맥 세션 확인 전 |
+| 눌린 채 남는 키 (맥 호스트) | 재현 후 수정(`crates/host/src/input/mac.rs`의 `LetGo`, `restored`). macOS에서 수정 전후 측정, Windows 뷰어 → 맥 호스트 사용자 확인 |
 | macOS 뷰어 | 범위 밖 |
 
 ## 관련 문서
