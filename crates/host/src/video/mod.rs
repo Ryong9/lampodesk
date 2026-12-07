@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod mac;
-// The rule both hosts refine a still screen by. Only the macOS host follows it yet.
+// The rule the macOS host refines a still screen by. The Windows host has its own (`win::refine`):
+// Quick Sync takes no quantizer while it runs.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod refine;
 #[cfg(windows)]

@@ -252,7 +252,8 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             last_bitrate_change = Instant::now();
         }
         let still = !dirty && last_change.elapsed() >= STILL_AFTER;
-        if reopen.due(Instant::now(), stage.encoder.opened_bitrate(), target, still) {
+        let keeps = stage.encoder.keeps_opened_bitrate();
+        if keeps && reopen.due(Instant::now(), stage.encoder.opened_bitrate(), target, still) {
             let waited = *draining.get_or_insert_with(Instant::now);
             if stage.encoder.idle() || waited.elapsed() >= REOPEN_DRAIN {
                 draining = None;
@@ -267,9 +268,8 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                             started.elapsed().as_millis()
                         );
                         // A new encoder starts with a keyframe: the whole picture again, and
-                        // as coarse as the new bitrate makes it.
+                        // as coarse as the new bitrate makes it. It is refined as any keyframe.
                         force_keyframe = true;
-                        refine.changed(Instant::now());
                     }
                     Err(e) => log::warn!("the encoder could not be opened again for {} kbit/s: {e:#}", target / 1000),
                 }
@@ -318,15 +318,19 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             continue;
         }
 
+        // While a new encoder waits to take over, the old one is given nothing more, so that it
+        // can give back what it has.
+        if draining.is_some() {
+            std::thread::sleep(IDLE_SLEEP);
+            continue;
+        }
+
         let due = last_feed.elapsed() >= frame_interval.mul_f64(0.9);
         // With nothing new on screen, a frame is still worth sending when a keyframe is owed or
         // the still picture is to be refined. Refining goes at the capture rate: the encoder
         // spends one picture's share of the bitrate on each pass, so it is never more than what
         // a moving screen takes.
-        // Which of the two the encoder keeps to is not known; the smaller share counts more
-        // changes as large ones.
-        let bitrate = stage.encoder.bitrate().min(stage.encoder.opened_bitrate());
-        let share = (bitrate / 8 / stage.fps.max(1)) as usize;
+        let share = (stage.encoder.kept_bitrate() / 8 / stage.fps.max(1)) as usize;
         let refining = !dirty && due && refine.due(Instant::now(), share);
         if !(dirty && due) && !force_keyframe && !refining {
             std::thread::sleep(IDLE_SLEEP);
@@ -339,6 +343,9 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             }
         }
 
+        if force_keyframe {
+            refine.keyframe(Instant::now());
+        }
         let texture = stage.converter.convert()?;
         stage.encoder.encode(&texture, capture_us, force_keyframe).map_err(|e| stage.encoder_error(e))?;
         dirty = false;
@@ -349,12 +356,12 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
 }
 
 /// When the encoder is opened again for the bitrate the link is given now. A running encoder is
-/// asked for every change, and one that takes that has it at once. Not every encoder does (Quick
-/// Sync keeps to the bitrate it was opened at, see [`Encoder::opened_bitrate`]), and which do is
-/// known only by measuring, so whatever the encoder, one that runs at a bitrate far from the
-/// link's is opened again. That costs a keyframe and about a fifth of a second, so it is done for
-/// large changes only, a lower bitrate soon and a higher one rarely, when the screen stands still
-/// if it does.
+/// asked for every change, and one that takes that has it at once. Quick Sync does not (it keeps
+/// to the bitrate it was opened at, see [`Encoder::opened_bitrate`]), so Intel's encoder, and
+/// only it ([`Encoder::keeps_opened_bitrate`]), is opened again when it runs at a bitrate far from
+/// the link's. That costs a keyframe and about a fifth of a second, so it is done for large
+/// changes only, a lower bitrate soon and a higher one rarely, when the screen stands still if it
+/// does.
 struct Reopen {
     /// When the encoder was last opened.
     last: Instant,

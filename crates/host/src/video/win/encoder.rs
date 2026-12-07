@@ -19,7 +19,7 @@ use windows::Win32::Media::MediaFoundation::{
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, MFSTARTUP_FULL,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
@@ -85,6 +85,8 @@ pub struct Encoder {
     /// The bitrate the encoder was opened at. Some encoders keep to it whatever they are asked
     /// later (see [`Encoder::opened_bitrate`]).
     opened_bitrate: u32,
+    /// Whether this encoder is one of those (see [`Encoder::keeps_opened_bitrate`]).
+    keeps_opened_bitrate: bool,
     /// Pictures given and not given back yet.
     in_flight: u32,
     /// How many `METransformNeedInput` events are waiting to be satisfied.
@@ -220,6 +222,7 @@ impl Encoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).context("START_OF_STREAM")?;
         }
 
+        let keeps_opened_bitrate = keeps_opened_bitrate(&vendor_id(activate), &name);
         let mut encoder = Self {
             transform,
             events,
@@ -232,6 +235,7 @@ impl Encoder {
             fps,
             bitrate,
             opened_bitrate: bitrate,
+            keeps_opened_bitrate,
             in_flight: 0,
             need_input: 0,
             have_output: 0,
@@ -257,6 +261,23 @@ impl Encoder {
     /// and beginning the stream around the request, or flushing it). Only a new encoder changes it.
     pub fn opened_bitrate(&self) -> u32 {
         self.opened_bitrate
+    }
+
+    /// Whether this encoder keeps to the bitrate it was opened at, so that only a new encoder
+    /// changes it: Intel's. NVIDIA's and AMD's are documented to take a new bitrate while they
+    /// run, and opening one again costs a keyframe and about a fifth of a second of capture.
+    /// (Neither was at hand to measure.)
+    pub fn keeps_opened_bitrate(&self) -> bool {
+        self.keeps_opened_bitrate
+    }
+
+    /// The bitrate the encoder keeps to: the one it was opened at, or the one last asked for.
+    pub fn kept_bitrate(&self) -> u32 {
+        if self.keeps_opened_bitrate {
+            self.opened_bitrate
+        } else {
+            self.bitrate
+        }
     }
 
     /// Whether every picture given has come back.
@@ -452,6 +473,22 @@ fn enumerate_hardware_encoders() -> Result<Vec<IMFActivate>> {
     Ok(encoders)
 }
 
+/// The hardware vendor of the encoder as Media Foundation lists it, such as `VEN_8086`.
+fn vendor_id(activate: &IMFActivate) -> String {
+    let mut buffer = [0u16; 64];
+    let mut len = 0u32;
+    match unsafe { activate.GetString(&MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &mut buffer, Some(&mut len)) } {
+        Ok(()) => String::from_utf16_lossy(&buffer[..(len as usize).min(buffer.len())]),
+        Err(_) => String::new(),
+    }
+}
+
+/// Whether the encoder is Intel's (Quick Sync), by its vendor (`VEN_8086`) or else its name.
+fn keeps_opened_bitrate(vendor_id: &str, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    vendor_id.eq_ignore_ascii_case("VEN_8086") || name.contains("intel") || name.contains("quick sync")
+}
+
 fn friendly_name(activate: &IMFActivate) -> String {
     let mut buffer = [0u16; 256];
     let mut len = 0u32;
@@ -464,6 +501,24 @@ fn friendly_name(activate: &IMFActivate) -> String {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "needs this PC's encoder: prints which it is and whether it is opened again"]
+    fn the_encoder_here_is_told_apart() {
+        let display = super::super::d3d::enumerate_displays().unwrap().into_iter().next().unwrap();
+        let device = super::super::d3d::create_device(&display.adapter).unwrap();
+        let encoder = super::Encoder::new(&device, 1280, 720, 60, 5_000_000).unwrap();
+        println!("{}: keeps the bitrate it was opened at: {}", encoder.name(), encoder.keeps_opened_bitrate());
+    }
+
+    #[test]
+    fn only_intels_encoder_is_opened_again_for_a_new_bitrate() {
+        use super::keeps_opened_bitrate;
+        assert!(keeps_opened_bitrate("VEN_8086", "hardware H.264 encoder"));
+        assert!(keeps_opened_bitrate("", "Intel® Quick Sync Video H.264 Encoder MFT"));
+        assert!(!keeps_opened_bitrate("VEN_10DE", "NVIDIA H.264 Encoder MFT"));
+        assert!(!keeps_opened_bitrate("VEN_1002", "AMDh264Encoder"));
+    }
 
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,

@@ -49,8 +49,9 @@ enum State {
     /// Nothing changed since the last refining ended.
     Done,
     /// The screen changed at `last`; `sent` is what was encoded since it started changing, and
-    /// `owed` what is left of the refining of a large change that this one broke into.
-    Moving { last: Instant, sent: usize, owed: Option<Owed> },
+    /// `owed` what is left of the refining of a large change that this one broke into. `whole`:
+    /// the whole picture went again as a keyframe, which is refined as a large change.
+    Moving { last: Instant, sent: usize, owed: Option<Owed>, whole: bool },
     /// The screen has stood still since `since`, after refining for `before` already.
     Still { since: Instant, before: Duration, passes: u32, spent: usize, large: bool },
 }
@@ -71,14 +72,23 @@ impl Refine {
     /// was left of it is not forgotten: a scroll bar that fades, a caret that blinks or the last
     /// pixel of a scroll that eases out leaves the rest of the screen as coarse as it was.
     pub fn changed(&mut self, now: Instant) {
-        let (sent, owed) = match self.state {
-            State::Moving { sent, owed, .. } => (sent, owed),
+        let (sent, owed, whole) = match self.state {
+            State::Moving { sent, owed, whole, .. } => (sent, owed, whole),
             State::Still { since, before, spent, large: true, .. } => {
-                (0, Some(Owed { spent, refined: before + now.saturating_duration_since(since) }))
+                (0, Some(Owed { spent, refined: before + now.saturating_duration_since(since) }), false)
             }
-            _ => (0, None),
+            _ => (0, None, false),
         };
-        self.state = State::Moving { last: now, sent, owed };
+        self.state = State::Moving { last: now, sent, owed, whole };
+    }
+
+    /// The whole picture is sent again as a keyframe: one the viewer asked for after a loss, the
+    /// first after a pause, or a new encoder's. It is as coarse as the bitrate makes a whole
+    /// picture, whatever was refined before, and is refined in full as a large change. Without
+    /// this, a keyframe on a still screen that had been refined stayed coarse until the screen
+    /// changed, and one in the middle of refining spent the rest of its bytes.
+    pub fn keyframe(&mut self, now: Instant) {
+        self.state = State::Moving { last: now, sent: 0, owed: None, whole: true };
     }
 
     /// The encoder gave `bytes`.
@@ -101,11 +111,11 @@ impl Refine {
     /// Call when a pass could be given (the encoder takes a picture, one is due); a pass that
     /// is then given is told with [`Refine::gave`].
     pub fn due(&mut self, now: Instant, share: usize) -> bool {
-        if let State::Moving { last, sent, owed } = self.state {
+        if let State::Moving { last, sent, owed, whole } = self.state {
             if now.saturating_duration_since(last) < STILL_AFTER {
                 return false;
             }
-            let large = sent >= LARGE_CHANGE * share;
+            let large = whole || sent >= LARGE_CHANGE * share;
             self.state = match owed {
                 // A small change after a large one: the large one's refining carries on.
                 Some(owed) if !large => {
@@ -186,6 +196,30 @@ mod tests {
         refine.encoded(45_000);
         // 1.6 MB in passes of 20 kB.
         assert_eq!(run(&mut refine, start + STILL_AFTER, 20_000).0, 82);
+    }
+
+    #[test]
+    fn a_keyframe_on_a_still_screen_is_refined_in_full() {
+        let mut refine = Refine::new(2560, 1600);
+        let start = Instant::now();
+        refine.changed(start);
+        refine.encoded(7_312);
+        let (_, took) = run(&mut refine, start + STILL_AFTER, 300);
+        // Done refining a small change, the viewer asks for a keyframe; then, halfway through
+        // refining that, another.
+        let asked = start + STILL_AFTER + took + Duration::from_secs(1);
+        refine.keyframe(asked);
+        refine.encoded(15_000);
+        assert!(refine.due(asked + STILL_AFTER, SHARE));
+        for _ in 0..40 {
+            refine.gave();
+            refine.encoded(20_000);
+        }
+        let again = asked + Duration::from_secs(1);
+        refine.keyframe(again);
+        refine.encoded(900_000);
+        // 1.6 MB in passes of 20 kB, the keyframe's own bytes not counted.
+        assert_eq!(run(&mut refine, again + STILL_AFTER, 20_000).0, 82);
     }
 
     #[test]
