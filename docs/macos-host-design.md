@@ -208,7 +208,8 @@ Core Graphics의 이벤트 주입(`CGEventPost`)을 쓴다. C API라 직접 선�
 - 가상 키 코드로 주입하면 맥의 입력 소스(한글 입력기 포함)가 해석한다. Windows 호스트가 스캔 코드로 주입하는
   것과 같은 방식이다.
 - 수정 키(Shift, Control, Option, Command)는 누름 상태를 기억해 두고 각 이벤트의 플래그에 넣는다. Windows
-  키는 Command, Alt는 Option에 대응한다.
+  키는 Command, Alt는 Option에 대응한다. PC 키보드를 쓰는 뷰어는 맥 호스트에 보낼 때 이 둘을 서로 바꿔
+  보내서, 스페이스 바 옆의 Alt가 Command가 된다([viewer-system-keys-design.md](viewer-system-keys-design.md)).
 - 화살표, 기능 키, 숫자 키패드는 하드웨어가 붙이는 플래그(기능, 숫자 키패드)를 같이 넣는다.
   이 플래그는 그 이벤트에만 붙어야 하므로, 보낸 뒤 플래그 변경 이벤트로 시스템의 상태에서 지운다.
 - 한/영 키(USB의 LANG1)는 맥 키보드에 자리가 없다. 맥 사용자가 입력 소스를 바꿀 때 쓰는 시스템 단축키를
