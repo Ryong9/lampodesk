@@ -19,6 +19,7 @@ use objc2::rc::autoreleasepool;
 
 use self::capture::{Capture, Frame, Wake};
 use self::cursor::Pointer;
+use super::refine::Refine;
 use super::{DisplayRect, EncodedFrame, VideoControl, VideoEvent, VideoSettings};
 
 /// The hardware H.264 encoder takes pictures up to about this size. A larger display (5K, 6K) is
@@ -320,6 +321,10 @@ struct Pipeline<'a> {
     newest: Option<Frame>,
     /// `newest` has not reached the viewer yet.
     dirty: bool,
+    /// When the screen last changed.
+    last_change: Instant,
+    /// The passes that bring a screen that stands still to full quality.
+    refine: Refine,
     force_keyframe: bool,
     last_feed: Instant,
     last_keyframe_asked: Option<Instant>,
@@ -358,6 +363,8 @@ impl<'a> Pipeline<'a> {
             pointer,
             newest: None,
             dirty: false,
+            last_change: now,
+            refine: Refine::idle(),
             force_keyframe: true,
             last_feed: now,
             last_keyframe_asked: None,
@@ -378,6 +385,10 @@ impl<'a> Pipeline<'a> {
             // Up in time for the next picture that is owed, not up to a whole wait late.
             wait = wait.min(self.frame_interval.saturating_sub(self.last_feed.elapsed())).max(Duration::from_micros(200));
         }
+        if let (false, Some(until)) = (paused, self.refine.wait(self.last_change.elapsed(), self.last_feed.elapsed())) {
+            // And in time for the next pass over a still screen.
+            wait = wait.min(until).max(Duration::from_micros(200));
+        }
         let mut restart = None;
         let mut fresh = false;
         match stage.capture.wait(wait) {
@@ -385,6 +396,10 @@ impl<'a> Pipeline<'a> {
                 self.newest = Some(frame);
                 self.dirty = true;
                 fresh = true;
+                // What was being refined is gone; this picture is owed its passes when the
+                // screen stands still again.
+                self.last_change = Instant::now();
+                self.refine.screen_changed();
             }
             Wake::Quiet => {}
             Wake::Ended(ended) if ended.by_user => {
@@ -419,6 +434,10 @@ impl<'a> Pipeline<'a> {
             // A viewer that returns needs a new decoding point even if it missed
             // only part of the usual interval between keyframe requests.
             self.last_keyframe_asked = None;
+            self.refine.stop();
+            if self.refine.let_go() {
+                stage.encoder.set_max_qp(None);
+            }
             return Ok(());
         }
 
@@ -450,7 +469,11 @@ impl<'a> Pipeline<'a> {
         let keyframe = self.force_keyframe && self.last_keyframe_asked.is_none_or(|at| at.elapsed() >= KEYFRAME_MIN_INTERVAL);
         // For measuring only: the same picture again, as if the screen had changed.
         let synthetic = self.settings.constant_rate && !self.dirty;
-        if !self.dirty && !keyframe && !synthetic {
+        // The screen stands still: the picture the viewer has is made finer, a pass at a time.
+        let pass = (!self.dirty && !keyframe && !synthetic)
+            .then(|| self.refine.due(self.last_change.elapsed(), since_feed))
+            .flatten();
+        if !self.dirty && !keyframe && !synthetic && pass.is_none() {
             return Ok(());
         }
         // A picture that did not arrive just now is not given to the encoder again sooner than
@@ -463,11 +486,29 @@ impl<'a> Pipeline<'a> {
             // An old picture sent now shows the screen as it is now.
             frame.capture_us = lampodesk_core::clock::now_us();
         }
+        match pass {
+            // Held to a quantizer for this pass. An encoder that does not take one makes of
+            // the pass what it will, which is little, and the passes run out.
+            Some(quantizer) => {
+                if stage.encoder.set_max_qp(Some(quantizer)) {
+                    self.refine.held();
+                }
+            }
+            // A picture of a screen that changed, or a keyframe: as coarse as the rate asks.
+            None => {
+                if self.refine.let_go() {
+                    stage.encoder.set_max_qp(None);
+                }
+            }
+        }
         // Counted from before the encoder's work, so that the pace does not depend on how long
         // that takes.
         self.last_feed = Instant::now();
         if keyframe {
             self.last_keyframe_asked = Some(self.last_feed);
+            // A keyframe is the whole picture again at the rate's quality: its passes start over.
+            self.last_change = self.last_feed;
+            self.refine.screen_changed();
         }
 
         match stage.encoder.encode(&frame.picture, frame.capture_us, keyframe) {
@@ -475,6 +516,13 @@ impl<'a> Pipeline<'a> {
                 stage.encoded = true;
                 self.dirty = false;
                 self.fruitless_starts = 0;
+                if let Some(quantizer) = pass {
+                    log::debug!("a still screen, held to quantizer {quantizer}: {} bytes", encoded.data.len());
+                    self.refine.passed(Some(encoded.data.len()), stage.encoder.bitrate());
+                    if self.refine.finished() && self.refine.let_go() {
+                        stage.encoder.set_max_qp(None);
+                    }
+                }
                 if encoded.keyframe {
                     self.force_keyframe = false;
                 }
@@ -490,6 +538,9 @@ impl<'a> Pipeline<'a> {
             // again a frame later. A keyframe that was owed is still owed.
             Ok(None) => {
                 log::debug!("the encoder left a frame out");
+                if pass.is_some() {
+                    self.refine.passed(None, stage.encoder.bitrate());
+                }
                 Ok(())
             }
             // An encoder can stop working while the machine carries on (after sleep, or when the
@@ -531,6 +582,8 @@ impl<'a> Pipeline<'a> {
         self.newest = None;
         self.dirty = false;
         self.stage = None;
+        // The new encoder is held to nothing, and its first picture is a keyframe.
+        self.refine = Refine::idle();
         // The first restart is at once: a display changed its mode, and a new capture is all it
         // takes. One that follows without a picture in between is something that keeps going
         // wrong, and is not worth the machine's whole attention.

@@ -54,6 +54,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Decodes what the encoder makes in its measurement test.
+[target.'cfg(windows)'.dev-dependencies]
+openh264 = "0.9"
+
 # Screen capture (ScreenCaptureKit) is an Objective-C interface. The encoder, the display list and
 # the permission checks are C interfaces and are declared by hand, in lampodesk-vt and in this crate.
 [target.'cfg(target_os = "macos")'.dependencies]
