@@ -59,6 +59,15 @@ impl ClipboardSync {
     /// Starts watching the local clipboard. `on_local_change` runs on the watcher thread whenever
     /// the user copies new text.
     pub fn start(on_local_change: impl Fn(String) + Send + 'static) -> anyhow::Result<Self> {
+        Self::start_while(on_local_change, || true)
+    }
+
+    /// Like [`Self::start`], but the clipboard is read and set only while `open` says so. What
+    /// arrives from the peer meanwhile is dropped, not kept for later.
+    pub fn start_while(
+        on_local_change: impl Fn(String) + Send + 'static,
+        open: impl Fn() -> bool + Send + 'static,
+    ) -> anyhow::Result<Self> {
         let (to_thread, from_owner) = mpsc::channel::<String>();
         // Open the clipboard here so a failure is reported to the caller, then hand it over.
         let mut clipboard = arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("opening the clipboard: {e}"))?;
@@ -73,6 +82,10 @@ impl ClipboardSync {
                         while let Ok(newer) = from_owner.try_recv() {
                             remote = newer;
                         }
+                        if !open() {
+                            log::debug!("a clip from the peer was dropped: the clipboard is closed now");
+                            continue;
+                        }
                         if let Some(text) = state.accept_remote(&remote) {
                             if let Err(e) = clipboard.set_text(text) {
                                 log::debug!("could not set the clipboard: {e}");
@@ -80,6 +93,9 @@ impl ClipboardSync {
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        if !open() {
+                            continue;
+                        }
                         // Non-text content (images, files) reads as an error; nothing to sync.
                         if let Ok(current) = clipboard.get_text() {
                             if let Some(text) = state.observe_local(&current) {

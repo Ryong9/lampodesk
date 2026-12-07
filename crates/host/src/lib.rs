@@ -5,6 +5,7 @@
 
 #[cfg(windows)]
 mod desktop;
+mod files;
 pub mod input;
 pub mod permissions;
 pub mod video;
@@ -13,6 +14,8 @@ pub mod video;
 mod power;
 mod service;
 mod session;
+#[cfg(windows)]
+mod user;
 
 use std::sync::{Arc, Mutex};
 

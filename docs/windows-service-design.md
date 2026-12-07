@@ -299,7 +299,8 @@ SCM 조회는 두 토큰 모두 성공했다. 서비스 생성 권한 검사는 
 | 자체 설치·제거(`lampodesk-agent service install/uninstall/status`) | 구현. 아래 "설치 기능" 참고. 실제 PC 시험 전 |
 | 서비스 제어 통로 `\\.\pipe\lampodesk-agent` | 구현(`crates/control/src/local.rs`). 소유자 SYSTEM, 대화형 사용자(`IU`)는 읽기·쓰기만(인스턴스 생성 불가). 컨트롤러는 소유자가 SYSTEM인지 확인한다. 요청별 권한은 기존 관리자 권한 에이전트 규칙 그대로(접속을 정하는 설정·비밀번호·서버는 권한 상승한 클라이언트만) |
 | 컨트롤러: 서비스가 있으면 그 에이전트에 연결, "Windows 서비스" 카드(설치·제거 버튼) | 구현(`crates/app/src/link.rs`, `launch.rs`, `ui.rs`) |
-| 서비스 모드 파일·클립보드(사용자 권한) | 미구현. 그때까지 서비스 에이전트는 파일 받기(관리자 권한 에이전트 규칙)와 클립보드를 끈다 |
+| 서비스 모드 파일 받기(사용자 권한) | 구현(`crates/host/src/files.rs`, `user.rs`). SYSTEM으로 도는 호스트는 콘솔 세션에 로그인한 사용자의 토큰(`WTSQueryUserToken`)으로 그 사용자의 다운로드 폴더(`SHGetKnownFolderPath`)를 찾고, 파일을 만들고 쓰고 지우는 일을 그 사용자로 가장해(`ImpersonateLoggedOnUser`) 한다. 다운로드를 SYSTEM만 쓰는 곳으로 돌려 두어도 그곳에 쓰이지 않고 거절된다. 로그인한 사용자가 없으면 "nobody is signed in at this host"로 거절한다. 사용자 모드의 관리자 권한 에이전트는 예전처럼 끈다. 실제 PC 시험 전 |
+| 서비스 모드 클립보드 | 구현(`ClipboardSync::start_while`, `desktop::input_is_ordinary`). 입력 데스크톱이 `Default`일 때만 읽고 쓴다. 잠금·로그인·UAC 화면(Winlogon)이나 로그인 전에는 읽지 않고, 뷰어가 보낸 것은 버린다. 사용자 모드에서도 같은 판정을 쓴다(잠금 중에는 어차피 열 수 없다). 실제 PC 시험 전 |
 | 분리 구조(낮은 권한 네트워크 프로세스) | 미구현 |
 
 ## 설치 기능 (자체 설치, 2026-12-07)
@@ -323,6 +324,8 @@ SCM 조회는 두 토큰 모두 성공했다. 서비스 생성 권한 검사는 
 - 로그인 때의 `lampodesk --start-agent`는 아무것도 하지 않는다. 컨트롤러는 사용자 에이전트를 띄우지 않고 서비스 에이전트에 연결하며, 연결할 때마다 서비스가 있는지 다시 보므로 설치·제거를 따라간다.
 - `lampodesk-agent ctl`은 서비스 에이전트와 대화한다.
 - 서비스 에이전트의 기록과 로그는 `%ProgramData%\lampodesk\logs`(`lampodesk-agent.log`, `agent-output.log`, `lampodesk-service.log`, `service-output.log`, `install.log`)에 있다.
+
+서비스 모드에서는 "뷰어에게 허용할 것"이 모두 된다: 파일은 로그인한 사용자 권한으로 그 사용자의 다운로드 폴더에, 클립보드는 일반 바탕 화면에서만(위 "구현 현황").
 
 알려진 한계: 다른 관리자 계정으로 권한 상승하면(표준 사용자 PC) 기본 설정 경로가 그 관리자의 것이 되어 ID를 옮기지 못한다. 컨트롤러가 사용자 설정 경로를 넘기게 하는 것은 후속 작업이다. 서비스 모드에서는 비밀번호·서버·허용 항목을 권한 상승한 클라이언트에서만 바꿀 수 있어 컨트롤러 창에서는 바꿀 수 없다(관리자 프롬프트의 `lampodesk-agent ctl set-password` 등).
 

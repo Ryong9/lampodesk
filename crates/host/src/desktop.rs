@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::GENERIC_ALL;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
-    DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK, UOI_NAME,
+    DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
@@ -64,6 +64,18 @@ pub fn follow_input() -> bool {
     }
 }
 
+/// Whether the desktop that takes input is the ordinary one of whoever is signed in, not the lock
+/// or sign-in screen or a UAC prompt. False when this process may not open it, which for a
+/// process of the user means a secure desktop too.
+pub fn input_is_ordinary() -> bool {
+    let Ok(input) = (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }) else {
+        return false;
+    };
+    let ordinary = name(input).is_some_and(|name| name.eq_ignore_ascii_case("Default"));
+    let _ = unsafe { CloseDesktop(input) };
+    ordinary
+}
+
 fn name(desktop: HDESK) -> Option<String> {
     let mut buffer = [0u16; 256];
     let mut needed = 0u32;
@@ -89,5 +101,6 @@ mod tests {
     fn the_ordinary_desktop_is_followed_without_a_move() {
         assert!(super::follow_input());
         assert!(super::follow_input());
+        assert!(super::input_is_ordinary());
     }
 }

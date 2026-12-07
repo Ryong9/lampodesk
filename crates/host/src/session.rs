@@ -13,7 +13,6 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use lampodesk_core::auth::{HostAuth, Transcript};
 use lampodesk_core::clipboard::ClipboardSync;
-use lampodesk_core::transfer::FileReceiver;
 use lampodesk_core::config::Config;
 use lampodesk_core::peer::{self, Bitrates, Peer};
 use lampodesk_proto::{self as proto, channel, Body, Envelope, SdpKind, SignalMsg};
@@ -30,6 +29,7 @@ use webrtc::peer_connection::{
     PeerConnectionEventHandler, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
 };
 
+use crate::files::Files;
 use crate::input::{self, Injector};
 use crate::video::{self, VideoControl, VideoEvent, VideoSettings};
 use crate::{ConsentOutcome, Events, HostEvent};
@@ -574,7 +574,9 @@ pub(crate) async fn run(
     // Encoded frames and stream events of the running capture, straight from its bounded queue.
     let mut frames: Option<mpsc::Receiver<VideoEvent>> = None;
     let mut clipboard: Option<ClipboardSync> = None;
-    let mut files: Option<FileReceiver> = None;
+    let mut files: Option<Files> = None;
+    // What an offered file is refused with while there is no receiver.
+    let mut files_off = String::from("file transfer is disabled on this host");
     let mut takeover: Option<InputOwner<'_>> = None;
     let mut signaling_open = true;
     let deadline = tokio::time::sleep(AUTH_TIMEOUT);
@@ -759,7 +761,7 @@ pub(crate) async fn run(
                                     (None, Body::FileOffer(offer)) => Some(Body::FileResult(proto::FileResult {
                                         id: offer.id,
                                         ok: false,
-                                        detail: "file transfer is disabled on this host".to_string(),
+                                        detail: files_off.clone(),
                                     })),
                                     (None, _) => None,
                                 };
@@ -806,18 +808,27 @@ pub(crate) async fn run(
 
                         if config.host.allow_clipboard {
                             let to_session = events_tx.clone();
-                            match ClipboardSync::start(move |text| {
+                            // Only on the ordinary desktop: not the lock or sign-in screen, which
+                            // a host running as SYSTEM sees too, and not before anybody signs in.
+                            #[cfg(windows)]
+                            let open = crate::desktop::input_is_ordinary;
+                            #[cfg(not(windows))]
+                            let open = || true;
+                            match ClipboardSync::start_while(move |text| {
                                 let _ = to_session.send(Event::LocalClipboard(text));
-                            }) {
+                            }, open) {
                                 Ok(sync) => clipboard = Some(sync),
                                 Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
                             }
                         }
                         if config.host.allow_file_transfer {
                             let (shared, session) = (shared.clone(), session.clone());
-                            files = Some(FileReceiver::recording(Config::download_dir(&config.host.download_dir), move |file| {
+                            match Files::open(&config.host.download_dir, move |file| {
                                 shared.events.send(HostEvent::FileReceived { session: session.clone(), file });
-                            }));
+                            }) {
+                                Ok(receiver) => files = Some(receiver),
+                                Err(reason) => files_off = reason,
+                            }
                         }
                         let negotiated = sender
                             .get_parameters()

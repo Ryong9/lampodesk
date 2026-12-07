@@ -179,21 +179,18 @@ impl Agent {
         }
     }
 
-    /// The configuration the host is started with. An elevated agent receives no files: it
-    /// would write them with administrator rights into a folder that the configuration, and
-    /// the user's own settings for where Downloads is, name. Programs without those rights can
-    /// change both, and would choose where.
+    /// The configuration the host is started with. An elevated agent of the user receives no
+    /// files: it would write them with administrator rights into a folder that the
+    /// configuration, and the user's own settings for where Downloads is, name. Programs
+    /// without those rights can change both, and would choose where. The service's agent runs as
+    /// SYSTEM, and its host writes them with the signed-in user's rights instead
+    /// (lampodesk_host's `user` module). Its host also shares the clipboard only on the ordinary
+    /// desktop, not on the lock or sign-in screen.
     fn host_config(&self, config: &Config) -> Config {
         let mut config = config.clone();
-        if self.elevated && config.host.allow_file_transfer {
+        if self.elevated && self.mode != Mode::Service && config.host.allow_file_transfer {
             log::info!("receiving files is off while the agent runs with administrator rights");
             config.host.allow_file_transfer = false;
-        }
-        // As SYSTEM the clipboard would be read and written on the lock screen too, and before
-        // anybody has signed in. It waits until it is limited to the signed-in user's desktop.
-        if self.mode == Mode::Service && config.host.allow_clipboard {
-            log::info!("the clipboard is off in the service for now");
-            config.host.allow_clipboard = false;
         }
         config
     }
