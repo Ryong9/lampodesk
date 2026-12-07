@@ -1,7 +1,9 @@
-//! The connection log: who connected to this machine, who tried and failed, and for how long.
+//! The connection log: who connected to this machine, who tried and failed, for how long, and
+//! which files they sent.
 //!
 //! It is kept in a file beside the configuration so that it survives the agent, and holds
-//! addresses and times only. Old entries are dropped after [`KEEP_FOR_SECS`], whether or not
+//! addresses and times only; of a file, its size, its kind and the SHA-256 of its contents, and
+//! never its name. Old entries are dropped after [`KEEP_FOR_SECS`], whether or not
 //! anything new is recorded: the agent looks every hour and before showing the log. When there
 //! are too many, failed attempts go first, so that someone hammering the password cannot push
 //! the record of real sessions out.
@@ -9,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use lampodesk_control::{LogEntry, LogKind, LogReply};
+use lampodesk_core::transfer::Received;
 
 /// How long an entry is kept: 30 days.
 pub const KEEP_FOR_SECS: u64 = 30 * 24 * 60 * 60;
@@ -72,8 +75,39 @@ impl History {
                 ended_unix: None,
                 reason: None,
                 recent_failures: None,
+                bytes: None,
+                file_kind: None,
+                sha256: None,
             },
             session: Some(session.to_string()),
+        });
+        self.changed(now);
+    }
+
+    /// A file the viewer of `session` sent: what became of it, without its name.
+    pub fn file_received(&mut self, session: &str, file: &Received, now: u64) {
+        // The address is the session's: the file came over the connection that is recorded.
+        let address = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.session.as_deref() == Some(session))
+            .map(|r| r.entry.address.clone())
+            .unwrap_or_default();
+        self.records.push(Record {
+            entry: LogEntry {
+                kind: LogKind::FileReceived,
+                at_unix: now,
+                address,
+                ongoing: false,
+                ended_unix: None,
+                reason: file.failed.as_deref().map(shortened),
+                recent_failures: None,
+                bytes: Some(file.bytes),
+                file_kind: Some(file.kind.chars().take(LogReply::MAX_KIND_CHARS).collect()),
+                sha256: file.sha256.map(|digest| digest.iter().map(|byte| format!("{byte:02x}")).collect()),
+            },
+            session: None,
         });
         self.changed(now);
     }
@@ -117,6 +151,9 @@ impl History {
                 ended_unix: None,
                 reason: None,
                 recent_failures,
+                bytes: None,
+                file_kind: None,
+                sha256: None,
             },
             session: None,
         });
@@ -153,8 +190,10 @@ impl History {
         if excess == 0 {
             return self.records.len() != before;
         }
+        // Attempts that came to nothing first: sessions and the files that came with them are
+        // what the log is for.
         self.records.retain(|r| {
-            let drop = excess > 0 && r.entry.kind != LogKind::Session;
+            let drop = excess > 0 && !matches!(r.entry.kind, LogKind::Session | LogKind::FileReceived);
             excess -= drop as usize;
             !drop
         });
@@ -235,6 +274,50 @@ mod tests {
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_is_recorded_with_its_sessions_address_and_without_a_name() {
+        let path = path("file");
+        let mut history = History::load(path.clone(), 1_000);
+        history.session_started("s1", "203.0.113.24", 1_000);
+        let whole = Received { bytes: 3_565_158, kind: "pdf".into(), sha256: Some([0xab; 32]), failed: None };
+        history.file_received("s1", &whole, 1_100);
+        let cut = Received { bytes: 512, kind: "x".repeat(40), sha256: None, failed: Some("cancelled".into()) };
+        history.file_received("s1", &cut, 1_200);
+        // A session the log does not know: the file is recorded, from nowhere it can name.
+        history.file_received("gone", &whole, 1_300);
+
+        let entries = history.recent().entries;
+        assert_eq!(entries.len(), 4);
+        let (unknown, failed, arrived) = (&entries[0], &entries[1], &entries[2]);
+        assert_eq!((arrived.kind, arrived.address.as_str(), arrived.at_unix), (LogKind::FileReceived, "203.0.113.24", 1_100));
+        assert_eq!((arrived.bytes, arrived.file_kind.as_deref(), arrived.reason.as_deref()), (Some(3_565_158), Some("pdf"), None));
+        assert_eq!(arrived.sha256.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!((failed.bytes, failed.sha256.as_deref(), failed.reason.as_deref()), (Some(512), None, Some("cancelled")));
+        assert_eq!(failed.file_kind.as_deref().map(str::len), Some(LogReply::MAX_KIND_CHARS), "no room for a name in the kind");
+        assert_eq!(unknown.address, "");
+        // The session it came with is still shown connected, and both outlive the agent.
+        assert!(entries[3].ongoing);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("file_received") && text.contains(&"ab".repeat(32)));
+        let again = History::load(path.clone(), 1_400);
+        assert_eq!(again.recent().entries[2], *arrived);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn files_are_kept_like_sessions_when_there_are_too_many_entries() {
+        let path = path("file-prune");
+        let mut history = History::load(path.clone(), 0);
+        history.session_started("s1", "203.0.113.24", 1);
+        history.file_received("s1", &Received { bytes: 1, kind: "txt".into(), sha256: Some([1; 32]), failed: None }, 2);
+        for i in 0..(MAX_ENTRIES as u64 * 2) {
+            history.auth_failed("198.51.100.7", 5, 3 + i);
+        }
+        assert_eq!(history.records.len(), MAX_ENTRIES);
+        assert!(history.records.iter().any(|r| r.entry.kind == LogKind::FileReceived), "failed attempts go first");
+        cleanup(&path);
     }
 
     #[test]

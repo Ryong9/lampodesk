@@ -43,7 +43,7 @@ fn main() -> eframe::Result {
     // executable's own icon is what the Dock draws on its minimized window.
     #[cfg(target_os = "macos")]
     lampodesk_icon::macos::mark_executable(&lampodesk_icon::Look::APP);
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    lampodesk_logging::init("lampodesk", None);
 
     // `--start-agent` (what Windows runs at login, see `autostart`) starts the agent out of sight
     // and ends without opening a window. With normal rights: nobody is there to answer Windows'
@@ -96,7 +96,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 540.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    // Kept in the record if the window could not be opened or went down with an error.
+    lampodesk_logging::ended(eframe::run_native(
         "lampodesk",
         options,
         Box::new(move |cc| {
@@ -110,5 +111,5 @@ fn main() -> eframe::Result {
             controller.install_tray(&cc.egui_ctx);
             Ok(Box::new(controller))
         }),
-    )
+    ))
 }

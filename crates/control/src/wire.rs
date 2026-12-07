@@ -173,6 +173,8 @@ pub enum LogKind {
     ConsentDeclined,
     /// A viewer proved the password and nobody answered in time, or the viewer left first.
     ConsentUnanswered,
+    /// A viewer that was connected sent a file to this machine, or tried to.
+    FileReceived,
     /// Something a newer agent records and this build does not know.
     #[serde(other)]
     Other,
@@ -193,12 +195,22 @@ pub struct LogEntry {
     /// recorded because the agent stopped first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_unix: Option<u64>,
-    /// Why a session ended.
+    /// Why a session ended, or why a file did not arrive whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// For a failed attempt: how many this address has failed recently, this one included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_failures: Option<u32>,
+    /// For a file: the bytes that arrived, which is all of it unless `reason` says why not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// For a file: the extension of its name, without the name. Empty when it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_kind: Option<String>,
+    /// For a file that arrived whole: the SHA-256 of its contents, in hex. The file's name is
+    /// never recorded; with this, a file can later be told to be the one that came or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Reply to `recent_log`.
@@ -212,10 +224,15 @@ pub struct LogReply {
 }
 
 impl LogReply {
-    /// Most entries one reply carries, so that it fits in a line with room to spare.
-    pub const MAX_ENTRIES: usize = 200;
+    /// Most entries one reply carries, so that it fits in a line with room to spare. It was
+    /// 200 before an entry could be a file, which made the longest entry longer.
+    pub const MAX_ENTRIES: usize = 140;
     /// Longest address or reason an entry carries.
     pub const MAX_TEXT_CHARS: usize = 80;
+    /// Longest kind of a file an entry carries: an extension.
+    pub const MAX_KIND_CHARS: usize = 10;
+    /// The length of a SHA-256 in hex.
+    pub const SHA256_CHARS: usize = 64;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,11 +508,33 @@ mod tests {
             ended_unix: None,
             reason: None,
             recent_failures: Some(3),
+            bytes: None,
+            file_kind: None,
+            sha256: None,
         };
         assert_eq!(
             serde_json::to_value(&failed).unwrap(),
             json!({ "kind": "auth_failed", "at_unix": 1_795_000_000u64, "address": "198.51.100.7", "recent_failures": 3 })
         );
+
+        // A file: what it was, never what it was called.
+        let file = LogEntry {
+            kind: LogKind::FileReceived,
+            recent_failures: None,
+            bytes: Some(3_565_158),
+            file_kind: Some("pdf".into()),
+            sha256: Some("ab".repeat(32)),
+            ..failed.clone()
+        };
+        let sent = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            sent,
+            json!({
+                "kind": "file_received", "at_unix": 1_795_000_000u64, "address": "198.51.100.7",
+                "bytes": 3_565_158, "file_kind": "pdf", "sha256": "ab".repeat(32),
+            })
+        );
+        assert_eq!(serde_json::from_value::<LogEntry>(sent).unwrap(), file);
 
         let reply: LogReply = serde_json::from_value(json!({
             "entries": [
@@ -518,8 +557,11 @@ mod tests {
             address: longest.clone(),
             ongoing: true,
             ended_unix: Some(u64::MAX),
-            reason: Some(longest),
+            reason: Some(longest.clone()),
             recent_failures: Some(u32::MAX),
+            bytes: Some(u64::MAX),
+            file_kind: Some("x".repeat(LogReply::MAX_KIND_CHARS)),
+            sha256: Some("x".repeat(LogReply::SHA256_CHARS)),
         };
         let reply = LogReply { entries: vec![entry; LogReply::MAX_ENTRIES], older: u32::MAX };
         let line = encode_response(u64::MAX, &Ok(serde_json::to_value(reply).unwrap()));

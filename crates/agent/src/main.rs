@@ -89,7 +89,7 @@ struct RunArgs {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    lampodesk_core::logging::init(None);
+    lampodesk_core::logging::init("lampodesk-agent", None);
     let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     match cli.command.unwrap_or(Command::Run(RunArgs::default())) {
@@ -97,7 +97,8 @@ fn main() -> Result<()> {
             // With the host inside it, it holds what capturing and encoding a screen takes.
             lampodesk_guard::watch("lampodesk-agent", 3072);
             let config_path = cli.config.unwrap_or_else(Config::default_path);
-            runtime.block_on(run(config_path, endpoint, args))
+            // Kept in the record if this is how the agent ends: nothing else says why it is gone.
+            lampodesk_core::logging::ended(runtime.block_on(run(config_path, endpoint, args)))
         }
         Command::Ctl { action } => {
             let config_path = cli.config.unwrap_or_else(Config::default_path);
@@ -466,6 +467,12 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
                     },
                     LogKind::ConsentDeclined => "right password, turned away at this machine".to_string(),
                     LogKind::ConsentUnanswered => "right password, nobody answered".to_string(),
+                    LogKind::FileReceived => {
+                        let kind = entry.file_kind.as_deref().filter(|kind| !kind.is_empty()).unwrap_or("no extension");
+                        let outcome = if entry.reason.is_some() { "file not received" } else { "file received" };
+                        let sha256 = entry.sha256.as_deref().map(|hash| format!(", sha256 {hash}")).unwrap_or_default();
+                        format!("{outcome}: {} bytes, {kind}{sha256}", entry.bytes.unwrap_or(0))
+                    }
                     LogKind::Other => "other".to_string(),
                 };
                 let reason = entry.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();

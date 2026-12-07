@@ -814,7 +814,10 @@ pub(crate) async fn run(
                             }
                         }
                         if config.host.allow_file_transfer {
-                            files = Some(FileReceiver::new(Config::download_dir(&config.host.download_dir)));
+                            let (shared, session) = (shared.clone(), session.clone());
+                            files = Some(FileReceiver::recording(Config::download_dir(&config.host.download_dir), move |file| {
+                                shared.events.send(HostEvent::FileReceived { session: session.clone(), file });
+                            }));
                         }
                         let negotiated = sender
                             .get_parameters()

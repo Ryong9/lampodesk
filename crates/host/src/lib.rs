@@ -41,6 +41,8 @@ pub enum HostEvent {
     SessionEnded { session: String, reason: String },
     /// A viewer started authenticating and did not prove the password.
     AuthFailed { address: String, recent_failures: u32 },
+    /// The viewer of a session sent a file, or tried to: what became of it, without its name.
+    FileReceived { session: String, file: lampodesk_core::transfer::Received },
 }
 
 /// How a request for consent ended.

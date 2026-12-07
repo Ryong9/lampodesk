@@ -15,6 +15,7 @@ members = [
     "crates/enroll",
     "crates/relay",
     "crates/service-ipc",
+    "crates/logging",
 ]
 
 [workspace.package]
@@ -31,6 +32,7 @@ lampodesk-host = { path = "crates/host" }
 lampodesk-guard = { path = "crates/guard" }
 lampodesk-icon = { path = "crates/icon" }
 lampodesk-enroll = { path = "crates/enroll" }
+lampodesk-logging = { path = "crates/logging" }
 
 anyhow = "1"
 async-trait = "0.1"

@@ -91,13 +91,13 @@ fn main() -> Result<()> {
     // executable's own icon is what the Dock draws on its minimized window.
     #[cfg(target_os = "macos")]
     lampodesk_icon::macos::mark_executable(&lampodesk_icon::Look::viewer(lampodesk_icon::Link::Connected));
-    lampodesk_core::logging::init(None);
+    lampodesk_core::logging::init("lampodesk-viewer", None);
     // A viewer showing a 4K screen uses well under a gigabyte.
     lampodesk_guard::watch("lampodesk-viewer", 3072);
     match cli.command {
         Command::Connect { id, view_only, test_pointer, test_send_file } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
-            connect(
+            lampodesk_core::logging::ended(connect(
                 config_path,
                 id,
                 view_only,
@@ -107,7 +107,7 @@ fn main() -> Result<()> {
                 cli.snapshot,
                 cli.exit_after,
                 cli.test_minimize_after,
-            )
+            ))
         }
         Command::Play { file, fps } => {
             play(file, fps, cli.software_decoder, cli.snapshot, cli.exit_after, cli.test_minimize_after)

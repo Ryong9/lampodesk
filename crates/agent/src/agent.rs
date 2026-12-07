@@ -14,6 +14,7 @@ use lampodesk_control::{
     SessionInfo, Settings, SettingsPatch, Status, PROTOCOL,
 };
 use lampodesk_core::config::{random_password, Config, MIN_PASSWORD_LEN};
+use lampodesk_core::logging;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
@@ -68,6 +69,21 @@ fn internal(e: anyhow::Error) -> ControlError {
 
 fn invalid(message: impl Into<String>) -> ControlError {
     ControlError::new(ControlError::INVALID, message)
+}
+
+/// The settings in a change that decide who may connect to this machine or what they may do,
+/// by name, for the record: that they were changed, not to what.
+fn access_settings(patch: &SettingsPatch) -> Vec<&'static str> {
+    [
+        (patch.signal_url.is_some(), "the signaling server"),
+        (patch.allow_input.is_some(), "keyboard and mouse control"),
+        (patch.allow_clipboard.is_some(), "clipboard sharing"),
+        (patch.allow_file_transfer.is_some(), "file transfer"),
+        (patch.require_consent.is_some(), "asking before a viewer is let in"),
+    ]
+    .into_iter()
+    .filter_map(|(changed, name)| changed.then_some(name))
+    .collect()
 }
 
 fn reply<T: serde::Serialize>(value: T) -> Result<Value, ControlError> {
@@ -274,6 +290,8 @@ impl Agent {
                 let _ = self.events.send(Event::AuthFailed { address, recent_failures });
                 return;
             }
+            // Nothing about the state changed, but controllers look at the log again.
+            BackendEvent::FileReceived { session, file } => inner.history.file_received(&session, &file, unix_now()),
             BackendEvent::ConsentRequested { session, address, timeout_secs } => {
                 let expires_unix = unix_now() + u64::from(timeout_secs);
                 inner.consents.push(ConsentInfo { session: session.clone(), address: address.clone(), expires_unix });
@@ -487,11 +505,32 @@ impl Handler for Agent {
     async fn handle(&self, request: Request) -> Result<Value, ControlError> {
         match request {
             Request::Status => reply(self.status()),
-            Request::SetSharing { on } => self.set_sharing(on).map(|()| json!({})),
+            // What decides who may connect, and what they may do, is kept in the record when it
+            // is changed: that it was, never to what.
+            Request::SetSharing { on } => {
+                self.set_sharing(on)?;
+                logging::note(if on { "sharing was switched on" } else { "sharing was switched off" });
+                Ok(json!({}))
+            }
             Request::GetSettings => reply(self.settings()),
-            Request::SetSettings { settings } => reply(self.set_settings(settings)?),
-            Request::Enroll { code } => reply(self.enroll(code)?),
-            Request::SetPassword { password } => reply(self.set_password(password)?),
+            Request::SetSettings { settings } => {
+                let changed = access_settings(&settings);
+                let applied = self.set_settings(settings)?;
+                if !changed.is_empty() {
+                    logging::note(&format!("settings were changed: {}", changed.join(", ")));
+                }
+                reply(applied)
+            }
+            Request::Enroll { code } => {
+                let enrolled = self.enroll(code)?;
+                logging::note("this machine was enrolled with a signaling server");
+                reply(enrolled)
+            }
+            Request::SetPassword { password } => {
+                let set = self.set_password(password)?;
+                logging::note("the access password was changed");
+                reply(set)
+            }
             Request::DisconnectSession { session } => {
                 self.backend.disconnect(Some(&session));
                 Ok(json!({}))

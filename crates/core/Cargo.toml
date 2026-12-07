@@ -7,11 +7,11 @@ license.workspace = true
 [dependencies]
 lampodesk-proto.workspace = true
 lampodesk-enroll.workspace = true
+lampodesk-logging.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 dirs.workspace = true
-env_logger.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 log.workspace = true

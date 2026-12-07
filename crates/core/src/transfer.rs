@@ -187,6 +187,32 @@ struct Incoming {
     expected: u64,
     received: u64,
     hasher: Sha256,
+    kind: String,
+}
+
+/// What became of a file a receiver was offered, for whoever keeps a record of files. The
+/// file's name is not in it, nor where it was put: a record that outlives the file must not say
+/// what it was called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// The bytes that arrived: all of the file's when it arrived whole.
+    pub bytes: u64,
+    /// The extension of the file's name, lower case and without the dot; empty when it has
+    /// none worth the name. It says what kind of file it was.
+    pub kind: String,
+    /// The SHA-256 of the contents, of a file that arrived whole: with it, a file that turns up
+    /// later can be told to be this one or not.
+    pub sha256: Option<[u8; 32]>,
+    /// Why it did not arrive whole; `None` when it did.
+    pub failed: Option<String>,
+}
+
+/// The kind of a file by its (already cleaned) name: see [`Received::kind`].
+fn kind_of(name: &str) -> String {
+    let extension = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    // What is not a plain, short extension is part of a name.
+    let plain = !extension.is_empty() && extension.len() <= 10 && extension.bytes().all(|b| b.is_ascii_alphanumeric());
+    if plain { extension } else { String::new() }
 }
 
 /// Receives files into a directory. Feed it every message from the file channel; it returns the
@@ -194,19 +220,42 @@ struct Incoming {
 pub struct FileReceiver {
     dir: PathBuf,
     incoming: HashMap<u64, Incoming>,
+    /// Told what became of each file, if anybody keeps a record.
+    record: Option<Box<dyn FnMut(Received) + Send>>,
 }
 
 impl FileReceiver {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, incoming: HashMap::new() }
+        Self { dir, incoming: HashMap::new(), record: None }
+    }
+
+    /// A receiver that tells `record` what became of every file it was offered: one that
+    /// arrived, one that did not, and one still on its way when the receiver goes.
+    pub fn recording(dir: PathBuf, record: impl FnMut(Received) + Send + 'static) -> Self {
+        Self { dir, incoming: HashMap::new(), record: Some(Box::new(record)) }
+    }
+
+    fn tell(&mut self, received: Received) {
+        if let Some(record) = self.record.as_mut() {
+            record(received);
+        }
     }
 
     fn fail(&mut self, id: u64, detail: impl Into<String>) -> Option<Body> {
+        let detail = detail.into();
         if let Some(incoming) = self.incoming.remove(&id) {
             drop(incoming.file);
             let _ = std::fs::remove_file(&incoming.part);
+            self.tell(Received { bytes: incoming.received, kind: incoming.kind, sha256: None, failed: Some(detail.clone()) });
         }
-        Some(Body::FileResult(proto::FileResult { id, ok: false, detail: detail.into() }))
+        Some(Body::FileResult(proto::FileResult { id, ok: false, detail }))
+    }
+
+    /// Turns an offer away before anything of it is kept.
+    fn refuse(&mut self, offer: &proto::FileOffer, detail: impl Into<String>) -> Option<Body> {
+        let detail = detail.into();
+        self.tell(Received { bytes: 0, kind: kind_of(&sanitize_file_name(&offer.name)), sha256: None, failed: Some(detail.clone()) });
+        Some(Body::FileResult(proto::FileResult { id: offer.id, ok: false, detail }))
     }
 
     /// Handles one message. Messages that are not for a receiver are ignored.
@@ -218,10 +267,10 @@ impl FileReceiver {
                     return self.fail(id, "duplicate transfer id");
                 }
                 if self.incoming.len() >= MAX_CONCURRENT {
-                    return self.fail(id, "too many transfers in progress");
+                    return self.refuse(&offer, "too many transfers in progress");
                 }
                 if offer.size > MAX_FILE_BYTES {
-                    return self.fail(id, "file is too large");
+                    return self.refuse(&offer, "file is too large");
                 }
                 let name = sanitize_file_name(&offer.name);
                 let opened = std::fs::create_dir_all(&self.dir).and_then(|()| {
@@ -233,13 +282,12 @@ impl FileReceiver {
                 match opened {
                     Ok((final_path, part, file)) => {
                         log::info!("receiving '{}' ({} bytes) into {}", name, offer.size, final_path.display());
-                        self.incoming.insert(
-                            id,
-                            Incoming { final_path, part, file, expected: offer.size, received: 0, hasher: Sha256::new() },
-                        );
+                        let incoming =
+                            Incoming { final_path, part, file, expected: offer.size, received: 0, hasher: Sha256::new(), kind: kind_of(&name) };
+                        self.incoming.insert(id, incoming);
                         Some(Body::FileAccept(proto::FileAccept { id }))
                     }
-                    Err(e) => self.fail(id, format!("cannot create the file: {e}")),
+                    Err(e) => self.refuse(&offer, format!("cannot create the file: {e}")),
                 }
             }
             Body::FileChunk(chunk) => {
@@ -258,7 +306,7 @@ impl FileReceiver {
             Body::FileEnd(end) => {
                 let id = end.id;
                 let incoming = self.incoming.remove(&id)?;
-                let Incoming { final_path, part, mut file, expected, received, hasher } = incoming;
+                let Incoming { final_path, part, mut file, expected, received, hasher, kind } = incoming;
                 let flushed = file.flush().and_then(|()| file.sync_all());
                 drop(file);
                 let digest = hasher.finalize();
@@ -271,6 +319,13 @@ impl FileReceiver {
                 } else {
                     move_into_place(&part, &final_path).map_err(|e| format!("cannot finish the file: {e}"))
                 };
+                let sha256: [u8; 32] = digest.into();
+                self.tell(Received {
+                    bytes: received,
+                    kind,
+                    sha256: finished.is_ok().then_some(sha256),
+                    failed: finished.as_ref().err().cloned(),
+                });
                 Some(Body::FileResult(match finished {
                     Err(detail) => {
                         let _ = std::fs::remove_file(&part);
@@ -310,9 +365,12 @@ pub fn receive_or_refuse(receiver: Option<&mut FileReceiver>, body: Body, reason
 impl Drop for FileReceiver {
     /// A session that ends mid-transfer must not leave partial files behind.
     fn drop(&mut self) {
-        for (_, incoming) in self.incoming.drain() {
+        let unfinished: Vec<Incoming> = self.incoming.drain().map(|(_, incoming)| incoming).collect();
+        for incoming in unfinished {
             drop(incoming.file);
             let _ = std::fs::remove_file(&incoming.part);
+            let failed = Some("the session ended before the file was whole".to_string());
+            self.tell(Received { bytes: incoming.received, kind: incoming.kind, sha256: None, failed });
         }
     }
 }
@@ -367,6 +425,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_receiver_tells_what_became_of_each_file_and_never_its_name() {
+        use std::sync::{Arc, Mutex};
+        let dir = temp_dir("record");
+        let told: Arc<Mutex<Vec<Received>>> = Arc::default();
+        let sink = told.clone();
+        let mut receiver = FileReceiver::recording(dir.clone(), move |received| sink.lock().unwrap().push(received));
+        let offer = |id, name: &str, size| Body::FileOffer(proto::FileOffer { id, name: name.to_string(), size });
+        let chunk = |id, data: &[u8]| Body::FileChunk(proto::FileChunk { id, data: data.to_vec() });
+
+        // One that arrives whole.
+        receiver.handle(offer(1, "Quarterly Report.PDF", 3));
+        receiver.handle(chunk(1, b"abc"));
+        receiver.handle(Body::FileEnd(proto::FileEnd { id: 1, sha256: Sha256::digest(b"abc").to_vec() }));
+        // One that is cancelled part of the way, and one whose contents are not what was promised.
+        receiver.handle(offer(2, "notes", 10));
+        receiver.handle(chunk(2, b"abcd"));
+        receiver.handle(Body::FileCancel(proto::FileCancel { id: 2, reason: String::new() }));
+        receiver.handle(offer(3, "archive.tar.gz", 3));
+        receiver.handle(chunk(3, b"abc"));
+        receiver.handle(Body::FileEnd(proto::FileEnd { id: 3, sha256: vec![0; 32] }));
+        // One that is turned away before anything of it is kept.
+        receiver.handle(offer(4, "huge.iso", MAX_FILE_BYTES + 1));
+        // And one still on its way when the session ends.
+        receiver.handle(offer(5, "half.bin", 100));
+        receiver.handle(chunk(5, b"12345"));
+        drop(receiver);
+
+        let told = told.lock().unwrap().clone();
+        let digest: [u8; 32] = Sha256::digest(b"abc").into();
+        assert_eq!(told.len(), 5);
+        assert_eq!(told[0], Received { bytes: 3, kind: "pdf".into(), sha256: Some(digest), failed: None });
+        assert_eq!(told[1], Received { bytes: 4, kind: String::new(), sha256: None, failed: Some("cancelled".into()) });
+        assert_eq!(told[2], Received { bytes: 3, kind: "gz".into(), sha256: None, failed: Some("checksum mismatch".into()) });
+        assert_eq!(told[3], Received { bytes: 0, kind: "iso".into(), sha256: None, failed: Some("file is too large".into()) });
+        assert_eq!((told[4].bytes, told[4].kind.as_str(), told[4].sha256), (5, "bin", None));
+        assert!(told[4].failed.as_deref().unwrap().contains("session ended"));
+        // Nothing of a name, whatever it was.
+        let all = format!("{told:?}");
+        for part in ["Quarterly", "Report", "notes", "archive", "huge", "half"] {
+            assert!(!all.contains(part), "{part} is in {all}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_kind_of_a_file_is_a_plain_short_extension_or_nothing() {
+        for (name, kind) in [
+            ("report.pdf", "pdf"),
+            ("REPORT.PDF", "pdf"),
+            ("archive.tar.gz", "gz"),
+            ("한글 문서.hwp", "hwp"),
+            ("no extension", ""),
+            (".hidden", ""),
+            ("a.secret-project-name", ""),
+            ("a.한글", ""),
+            ("a.averyveryverylongextension", ""),
+        ] {
+            assert_eq!(kind_of(name), kind, "{name}");
+        }
     }
 
     #[test]

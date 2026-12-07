@@ -72,14 +72,14 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    lampodesk_core::logging::init(cli.log_file.as_deref());
+    lampodesk_core::logging::init("lampodesk-host", cli.log_file.as_deref());
     lampodesk_host::init_process();
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
 
     match cli.command.unwrap_or(Command::Run { display: 0 }) {
         Command::Run { display } => {
             lampodesk_guard::watch("lampodesk-host", 3072);
-            run(config_path, display)
+            lampodesk_core::logging::ended(run(config_path, display))
         }
         Command::Info => {
             let config = load_config(&config_path)?;

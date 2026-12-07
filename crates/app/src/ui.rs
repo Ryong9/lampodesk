@@ -1538,6 +1538,7 @@ impl Controller {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Laid out from the right, so the last one listed ends up first.
                 for (filter, label) in [
+                    (LogFilter::Files, self.t("파일", "Files")),
                     (LogFilter::Refused, self.t("실패·거부", "Refused")),
                     (LogFilter::Connected, self.t("성공", "Connected")),
                     (LogFilter::All, self.t("전체", "All")),
@@ -1616,7 +1617,7 @@ impl Controller {
                         self.t("시각", "When"),
                         self.t("주소", "Address"),
                         self.t("결과", "Result"),
-                        self.t("지속 시간", "Duration"),
+                        self.t("시간·크기", "Duration · size"),
                     ] {
                         muted(ui, title);
                     }
@@ -1643,8 +1644,8 @@ impl Controller {
 
         ui.add_space(2.0);
         muted(ui, self.t(
-            "기록은 이 PC에만 저장되고 30일이 지나면 자동으로 지워집니다. 주소는 뷰어가 쓰는 공유기나 중계 서버의 주소일 수 있습니다.",
-            "The log is kept on this machine only and entries are removed automatically after 30 days. An address may be that of the viewer's router or of a relay.",
+            "기록은 이 PC에만 저장되고 30일이 지나면 자동으로 지워집니다. 주소는 뷰어가 쓰는 공유기나 중계 서버의 주소일 수 있습니다. 받은 파일은 이름을 남기지 않고 크기와 종류, 내용의 SHA-256만 남깁니다.",
+            "The log is kept on this machine only and entries are removed automatically after 30 days. An address may be that of the viewer's router or of a relay. Of a file that came in, its size, its kind and the SHA-256 of its contents are kept, and never its name.",
         ));
         if log.older > 0 {
             muted(ui, &match self.lang {
@@ -1946,6 +1947,9 @@ mod tests {
             ended_unix: None,
             reason: None,
             recent_failures: None,
+            bytes: None,
+            file_kind: None,
+            sha256: None,
         }
     }
 
@@ -2087,13 +2091,21 @@ mod tests {
                 },
                 entry(LogKind::Session, 400 * 86_400),
                 entry(LogKind::Other, 5),
+                LogEntry {
+                    bytes: Some(3_565_158),
+                    file_kind: Some("pdf".into()),
+                    sha256: Some("ab".repeat(32)),
+                    ..entry(LogKind::FileReceived, 30)
+                },
+                LogEntry { bytes: Some(u64::MAX), reason: Some("cancelled".into()), ..entry(LogKind::FileReceived, 20) },
+                entry(LogKind::FileReceived, 10),
                 LogEntry { at_unix: u64::MAX, ..entry(LogKind::AuthFailed, 0) },
             ],
             older: 12,
         };
         for lang in [Lang::Ko, Lang::En] {
             let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
-            for filter in [LogFilter::All, LogFilter::Connected, LogFilter::Refused] {
+            for filter in [LogFilter::All, LogFilter::Connected, LogFilter::Refused, LogFilter::Files] {
                 controller.log_filter = filter;
                 draw(&mut controller, &snapshot(Some(full.clone())));
             }
