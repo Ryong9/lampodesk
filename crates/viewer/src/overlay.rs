@@ -17,6 +17,7 @@ use egui::{
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::window::{CursorIcon, Window};
 
+use crate::prefs::SystemKeys;
 use crate::render::Overlay;
 
 /// Height of the toolbar and width of the file panel, in logical points.
@@ -237,6 +238,8 @@ pub enum Action {
     ToggleFullscreen,
     Disconnect,
     ToggleViewOnly,
+    /// The next of the settings for when the keys Windows keeps for itself are taken.
+    NextSystemKeys,
     PickFiles,
     Retry(PathBuf),
     Cancel(u64),
@@ -252,6 +255,9 @@ pub struct View<'a> {
     pub view_only: bool,
     /// False where there is no session to send input or files to (playing a file back).
     pub in_session: bool,
+    /// When the keys the viewer's system keeps for itself are sent to the remote machine;
+    /// `None` where the viewer cannot take them.
+    pub system_keys: Option<SystemKeys>,
 }
 
 pub struct Painted {
@@ -616,6 +622,21 @@ impl OverlayUi {
                     let mode = if view.view_only { self.t("보기 전용 켜짐", "View only: on") } else { self.t("보기 전용 꺼짐", "View only: off") };
                     if ui.add(bar_button(mode, view.view_only).selected(view.view_only)).clicked() {
                         actions.push(Action::ToggleViewOnly);
+                    }
+                    if let Some(mode) = view.system_keys {
+                        let text = match mode {
+                            SystemKeys::FullScreen => self.t("시스템 키: 전체 화면에서", "System keys: in full screen"),
+                            SystemKeys::Always => self.t("시스템 키: 항상", "System keys: always"),
+                            SystemKeys::Never => self.t("시스템 키: 보내지 않음", "System keys: never"),
+                        };
+                        let tip = self.t(
+                            "Windows 키, Alt+Tab, Alt+Esc, Ctrl+Esc, Alt+Space를 원격으로 보낼 때. 누를 때마다 바뀝니다",
+                            "When the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc and Alt+Space go to the remote machine. Click to change",
+                        );
+                        let on = mode != SystemKeys::Never;
+                        if ui.add(bar_button(text, on).selected(on)).on_hover_text(tip).clicked() {
+                            actions.push(Action::NextSystemKeys);
+                        }
                     }
                     let sending = self.transfers.sending();
                     let files = match (self.korean, sending) {

@@ -131,6 +131,11 @@ impl HeldKeys {
         emit(proto::Key { usb, down });
     }
 
+    /// Whether this key is held, as far as the host knows.
+    pub fn holds(&self, physical: PhysicalKey) -> bool {
+        self.0.contains_key(&physical)
+    }
+
     pub fn into_usages(self) -> impl Iterator<Item = u32> {
         self.0.into_values()
     }

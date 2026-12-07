@@ -9,16 +9,62 @@ use std::path::{Path, PathBuf};
 use crate::overlay::HANDLE_DEFAULT;
 
 const HANDLE_KEY: &str = "fullscreen_handle";
+const SYSTEM_KEYS_KEY: &str = "system_keys";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prefs {
     /// Where the full-screen tab sits along the right edge, as a share of the height.
     pub handle_at: f32,
+    /// When the keys Windows keeps for itself (the Windows key, Alt+Tab and the like) are
+    /// taken from it and sent to the remote machine.
+    pub system_keys: SystemKeys,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { handle_at: HANDLE_DEFAULT }
+        Self { handle_at: HANDLE_DEFAULT, system_keys: SystemKeys::FullScreen }
+    }
+}
+
+/// When the keys Windows keeps for itself go to the remote machine, the window having the
+/// keyboard. In a window they switch this PC's windows, as they would anywhere else; a full
+/// screen is all remote machine, and there they go to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SystemKeys {
+    FullScreen,
+    Always,
+    Never,
+}
+
+impl SystemKeys {
+    /// Whether the keys are taken, the window being in full screen or not.
+    pub fn taken(self, fullscreen: bool) -> bool {
+        match self {
+            Self::FullScreen => fullscreen,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+
+    /// The next setting, for a button that goes round them.
+    pub fn next(self) -> Self {
+        match self {
+            Self::FullScreen => Self::Always,
+            Self::Always => Self::Never,
+            Self::Never => Self::FullScreen,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::FullScreen => "fullscreen",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::FullScreen, Self::Always, Self::Never].into_iter().find(|mode| mode.name() == name)
     }
 }
 
@@ -48,7 +94,11 @@ pub fn save(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
 }
 
 fn format(prefs: &Prefs) -> String {
-    format!("# Written by lampodesk-viewer.\n{HANDLE_KEY} = {:.4}\n", prefs.handle_at)
+    format!(
+        "# Written by lampodesk-viewer.\n{HANDLE_KEY} = {:.4}\n{SYSTEM_KEYS_KEY} = {}\n",
+        prefs.handle_at,
+        prefs.system_keys.name()
+    )
 }
 
 /// The file is `key = value` lines, which is also TOML; the viewer has no other use for a TOML
@@ -57,12 +107,16 @@ fn parse(text: &str) -> Prefs {
     let mut prefs = Prefs::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
-        if key.trim() != HANDLE_KEY {
-            continue;
-        }
-        match value.trim().parse::<f32>() {
-            Ok(at) if (0.0..=1.0).contains(&at) => prefs.handle_at = at,
-            _ => log::warn!("ignoring {HANDLE_KEY} = {}: not a share between 0 and 1", value.trim()),
+        match key.trim() {
+            HANDLE_KEY => match value.trim().parse::<f32>() {
+                Ok(at) if (0.0..=1.0).contains(&at) => prefs.handle_at = at,
+                _ => log::warn!("ignoring {HANDLE_KEY} = {}: not a share between 0 and 1", value.trim()),
+            },
+            SYSTEM_KEYS_KEY => match SystemKeys::from_name(value.trim()) {
+                Some(mode) => prefs.system_keys = mode,
+                None => log::warn!("ignoring {SYSTEM_KEYS_KEY} = {}: not fullscreen, always or never", value.trim()),
+            },
+            _ => {}
         }
     }
     prefs
@@ -80,16 +134,41 @@ mod tests {
         assert_eq!(file, dir.join("viewer-window.toml"));
 
         assert_eq!(load(&file), Prefs::default(), "no file yet");
-        save(&file, &Prefs { handle_at: 0.6875 }).unwrap();
-        assert_eq!(load(&file), Prefs { handle_at: 0.6875 });
+        for system_keys in [SystemKeys::FullScreen, SystemKeys::Always, SystemKeys::Never] {
+            let prefs = Prefs { handle_at: 0.6875, system_keys };
+            save(&file, &prefs).unwrap();
+            assert_eq!(load(&file), prefs);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_damaged_file_falls_back_to_the_default() {
-        for text in ["", "nonsense", "fullscreen_handle = high", "fullscreen_handle = 1.5", "fullscreen_handle = NaN", "other = 0.2"] {
+        for text in [
+            "",
+            "nonsense",
+            "fullscreen_handle = high",
+            "fullscreen_handle = 1.5",
+            "fullscreen_handle = NaN",
+            "other = 0.2",
+            "system_keys = true",
+        ] {
             assert_eq!(parse(text), Prefs::default(), "{text:?}");
         }
-        assert_eq!(parse("# note\nother = 1\n fullscreen_handle=0.25 \n"), Prefs { handle_at: 0.25 });
+        assert_eq!(
+            parse("# note\nother = 1\n fullscreen_handle=0.25 \nsystem_keys = never"),
+            Prefs { handle_at: 0.25, system_keys: SystemKeys::Never }
+        );
+    }
+
+    #[test]
+    fn the_system_keys_go_round_and_are_taken_in_full_screen_by_default() {
+        let mut mode = Prefs::default().system_keys;
+        assert_eq!((mode.taken(false), mode.taken(true)), (false, true));
+        mode = mode.next();
+        assert_eq!((mode.taken(false), mode.taken(true)), (true, true));
+        mode = mode.next();
+        assert_eq!((mode.taken(false), mode.taken(true)), (false, false));
+        assert_eq!(mode.next(), Prefs::default().system_keys);
     }
 }
