@@ -3,6 +3,8 @@
 //! The command-line tool `lampodesk-host` and the background agent both drive it through
 //! [`Host`]: start it with a configuration, watch what happens through [`HostEvent`]s, stop it.
 
+#[cfg(windows)]
+mod desktop;
 pub mod input;
 pub mod permissions;
 pub mod video;

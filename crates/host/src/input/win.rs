@@ -5,8 +5,9 @@
 //! layout-dependent shortcuts all behave as if the keyboard were plugged into this machine.
 //!
 //! Limits inherent to `SendInput`: Windows does not deliver injected input to windows of a higher
-//! integrity level (an elevated app, unless the host is elevated too), and Ctrl+Alt+Del cannot be
-//! injected at all.
+//! integrity level (an elevated app, unless the host is elevated too), it does not reach the lock
+//! screen or a UAC prompt unless the host runs as SYSTEM, and Ctrl+Alt+Del cannot be injected at
+//! all. Windows+L cannot be injected either; the injector locks the PC for it.
 
 use std::collections::HashSet;
 
@@ -27,6 +28,40 @@ use super::{split_usb, unit, Injector};
 use crate::video::DisplayRect;
 
 const WHEEL_DELTA: f32 = 120.0;
+const USB_L: u32 = 0x07_000f;
+const USB_LEFT_GUI: u32 = 0x07_00e3;
+const USB_RIGHT_GUI: u32 = 0x07_00e7;
+
+/// Whether this key press is Windows+L, which locks the PC. Windows reads that combination
+/// before injected input reaches anything and does not act on an injected one, so the injector
+/// locks the PC itself.
+fn locks(usb: u32, down: bool, windows_key: bool) -> bool {
+    usb == USB_L && down && windows_key
+}
+
+/// Locks the PC, as Windows+L does. Before that, a key that means nothing goes in between the
+/// Windows key's press and its release, which come from the viewer: a Windows key pressed and
+/// released alone opens the Start menu, which would then be open when the PC is unlocked.
+fn lock() {
+    // 0xE8 is unassigned; tools that mask the Windows key this way use it.
+    let mask = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0xE8),
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    send(&[mask(false), mask(true)]);
+    match unsafe { windows::Win32::System::Shutdown::LockWorkStation() } {
+        Ok(()) => log::info!("locked the PC at a viewer's Windows+L"),
+        Err(e) => log::warn!("could not lock the PC at a viewer's Windows+L: {e}"),
+    }
+}
 const XBUTTON1: u32 = 1;
 const XBUTTON2: u32 = 2;
 
@@ -52,6 +87,11 @@ impl HeldInputs {
                 self.0.remove(&input);
             }
         }
+    }
+
+    /// Whether either Windows key is down, as far as this injector put it there.
+    fn windows_key(&self) -> bool {
+        self.0.contains(&HeldInput::Key(USB_LEFT_GUI)) || self.0.contains(&HeldInput::Key(USB_RIGHT_GUI))
     }
 
     fn release_with(&mut self, submit: impl FnOnce(&[INPUT]) -> usize) {
@@ -99,6 +139,9 @@ fn send(inputs: &[INPUT]) -> usize {
     if inputs.is_empty() {
         return 0;
     }
+    // Input goes to the desktop of the calling thread. A SYSTEM process follows a switch to the
+    // lock screen or a UAC prompt; for any other the call only looks.
+    crate::desktop::follow_input();
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         // Typically UIPI: the foreground window belongs to a more privileged process.
@@ -218,6 +261,11 @@ impl Injector for WinInjector {
     }
 
     fn key(&mut self, usb: u32, down: bool) {
+        // Its L is not put in, so neither is its release: the injector never held it.
+        if locks(usb, down, self.held.windows_key()) {
+            lock();
+            return;
+        }
         let Some((scan, extended)) = scancode(usb) else {
             log::debug!("no scancode for USB key {usb:#08x}");
             return;
@@ -312,6 +360,19 @@ mod tests {
         }
         assert_eq!(submitted, [true, true, true, false]);
         held.release_with(|_| panic!("key was already released"));
+    }
+
+    #[test]
+    fn only_l_pressed_with_a_windows_key_locks() {
+        assert!(locks(USB_L, true, true));
+        assert!(!locks(USB_L, true, false), "L alone is typed");
+        assert!(!locks(USB_L, false, true), "a release locks nothing");
+        assert!(!locks(0x07_0010, true, true), "Windows+M is another shortcut");
+
+        let mut held = HeldInputs::default();
+        assert!(!held.windows_key());
+        held.update(HeldInput::Key(USB_RIGHT_GUI), true, &[], |_| 0);
+        assert!(held.windows_key(), "an empty batch counts as delivered");
     }
 
     #[test]
