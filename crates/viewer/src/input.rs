@@ -69,16 +69,17 @@ fn in_the_place_on_a_mac(usb: u32) -> u32 {
     }
 }
 
-/// The key of a Mac's keyboard as the key a PC uses for the same thing: Command, the key held
-/// to copy, paste and undo, is Control. Control is then the Windows key, so that there is still
-/// a key for it; Option is Alt by name already, and Option+Tab is Alt+Tab. Sent by name,
-/// Command+C would be the Windows key and C.
-fn in_its_use_on_a_pc(usb: u32) -> u32 {
+/// The key of a Mac's keyboard as a PC is sent it. Control is Control, Option is Alt and the
+/// left Command is the Windows key, each by its name, so nothing is changed there. The right
+/// Command is the Hangul/English key, which is what a Korean PC keyboard has right of the space
+/// bar.
+///
+/// Not by place, as a PC keyboard goes to a Mac host: by place the left Command would be Alt,
+/// and Alt+Tab would be Command+Tab, which macOS takes before a window is given it (so does it
+/// Command+Space). Option with Tab, F4 or Space reaches the window, and so the host as Alt.
+fn from_a_mac_to_a_pc(usb: u32) -> u32 {
     match usb {
-        0x07_00e0 => 0x07_00e3,
-        0x07_00e3 => 0x07_00e0,
-        0x07_00e4 => 0x07_00e7,
-        0x07_00e7 => 0x07_00e4,
+        0x07_00e7 => USB_LANG1,
         other => other,
     }
 }
@@ -87,7 +88,7 @@ fn in_its_use_on_a_pc(usb: u32) -> u32 {
 fn for_the_host(usb: u32, pc_keyboard: bool, macos_host: bool) -> u32 {
     match (pc_keyboard, macos_host) {
         (true, true) => in_the_place_on_a_mac(usb),
-        (false, false) => in_its_use_on_a_pc(usb),
+        (false, false) => from_a_mac_to_a_pc(usb),
         // The host has the same keyboard.
         _ => usb,
     }
@@ -127,8 +128,12 @@ impl HeldKeys {
             usb
         } else if repeat {
             let Some(&usb) = self.0.get(&physical) else { return };
-            // A Mac host switches input sources on each language-key press.
-            if macos_host && is_language_key(usb) {
+            // A Mac host switches input sources on each language-key press, so a held key is
+            // one press there. A Windows host is given a keyboard's own language key as the
+            // keyboard gives it, repeats and all; a key that only stands for one (the right
+            // Command of a Mac's keyboard) is one press there too.
+            let stands_in = usb_code(physical).is_some_and(|own| own != usb);
+            if is_language_key(usb) && (macos_host || stands_in) {
                 return;
             }
             usb
@@ -240,7 +245,8 @@ mod tests {
             let mut keys = HeldKeys::default();
             let mut sent = Vec::new();
             for (down, repeat) in [(true, false), (true, true), (true, true), (false, false)] {
-                keys.update_on(false, physical.into(), &Key::Named(logical), down, repeat, macos, |k| sent.push((k.usb, k.down)));
+                // From the keyboard the host has too, so that no modifier changes its place.
+                keys.update_on(!macos, physical.into(), &Key::Named(logical), down, repeat, macos, |k| sent.push((k.usb, k.down)));
             }
             assert_eq!(sent, expected, "{physical:?}, {logical:?}, macOS={macos}");
         }
@@ -325,17 +331,19 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_keyboard_has_control_where_a_pc_uses_it() {
+    fn a_mac_keyboard_is_sent_to_a_pc_by_name_with_the_right_command_for_hangul() {
         for (physical, to_mac, to_windows) in [
-            // Command+C is Control+C, and Control is left to be the Windows key.
-            (KeyCode::SuperLeft, 0x07_00e3, 0x07_00e0),
-            (KeyCode::SuperRight, 0x07_00e7, 0x07_00e4),
-            (KeyCode::ControlLeft, 0x07_00e0, 0x07_00e3),
-            (KeyCode::ControlRight, 0x07_00e4, 0x07_00e7),
-            // Option is Alt by name, and the rest are the same keys.
+            // Control, Option and the left Command are Control, Alt and the Windows key.
+            (KeyCode::ControlLeft, 0x07_00e0, 0x07_00e0),
+            (KeyCode::ControlRight, 0x07_00e4, 0x07_00e4),
             (KeyCode::AltLeft, 0x07_00e2, 0x07_00e2),
             (KeyCode::AltRight, 0x07_00e6, 0x07_00e6),
+            (KeyCode::SuperLeft, 0x07_00e3, 0x07_00e3),
+            // Right of the space bar a Korean PC keyboard has the Hangul/English key.
+            (KeyCode::SuperRight, 0x07_00e7, 0x07_0090),
+            // The rest are the same keys.
             (KeyCode::ShiftLeft, 0x07_00e1, 0x07_00e1),
+            (KeyCode::Tab, 0x07_002b, 0x07_002b),
             (KeyCode::KeyC, 0x07_0006, 0x07_0006),
         ] {
             for (macos, expected) in [(true, to_mac), (false, to_windows)] {
@@ -350,8 +358,34 @@ mod tests {
             }
         }
         // A PC's keyboard is sent to a PC as it is.
-        assert_eq!(for_the_host(0x07_00e3, true, false), 0x07_00e3);
-        assert_eq!(for_the_host(0x07_00e0, true, false), 0x07_00e0);
+        for usb in [0x07_00e0, 0x07_00e2, 0x07_00e3, 0x07_00e6, 0x07_00e7] {
+            assert_eq!(for_the_host(usb, true, false), usb);
+        }
+    }
+
+    #[test]
+    fn the_right_command_held_is_one_press_of_the_hangul_key_on_a_pc() {
+        let unknown = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        let mut keys = HeldKeys::default();
+        let mut sent = Vec::new();
+        for (down, repeat) in [(true, false), (true, true), (true, true), (false, false)] {
+            keys.update_on(false, KeyCode::SuperRight.into(), &unknown, down, repeat, false, |k| sent.push((k.usb, k.down)));
+        }
+        assert_eq!(sent, [(0x07_0090, true), (0x07_0090, false)], "every press is a switch: the repeats are not sent");
+        assert_eq!(keys.into_usages().count(), 0);
+        // Option held with Tab is Alt held with it, repeats and all: Alt+Tab.
+        let mut keys = HeldKeys::default();
+        let mut sent = Vec::new();
+        for (physical, down, repeat) in [
+            (KeyCode::AltLeft, true, false),
+            (KeyCode::Tab, true, false),
+            (KeyCode::Tab, true, true),
+            (KeyCode::Tab, false, false),
+            (KeyCode::AltLeft, false, false),
+        ] {
+            keys.update_on(false, physical.into(), &unknown, down, repeat, false, |k| sent.push((k.usb, k.down)));
+        }
+        assert_eq!(sent, [(0x07_00e2, true), (0x07_002b, true), (0x07_002b, true), (0x07_002b, false), (0x07_00e2, false)]);
     }
 
     #[test]
