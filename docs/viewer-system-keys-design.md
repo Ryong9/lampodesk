@@ -38,24 +38,77 @@ PC 키보드의 Alt+Tab은 Option+Tab이 되어 아무 일도 일어나지 않�
 - Alt+Tab은 Command+Tab, Alt+C는 Command+C가 된다.
 - 뗌과 반복은 누를 때 고른 키를 그대로 쓴다.
 
-반대 방향은 쓰임 기준이다. 뷰어의 키보드가 맥 배열이고 호스트가 macOS가 아니면, 뷰어가 Command와 Control을
-서로 바꿔 보낸다(`for_the_host`, `in_its_use_on_a_pc`). 맥에서 복사·붙여 넣기·실행 취소에 쓰는 키가
-Command이고 PC에서는 Control이기 때문이다. 이름대로 보내면 Command+C가 Windows 키+C가 된다.
+반대 방향은 이름 기준이고, 오른쪽 Command만 한/영으로 보낸다(사용자 결정, 2026-12-07). 뷰어의 키보드가 맥
+배열이고 호스트가 macOS가 아닐 때의 대응이다(`for_the_host`, `from_a_mac_to_a_pc`).
 
 | 맥 키보드에서 누른 키 | Windows 호스트가 받는 키 |
 |---|---|
-| Command (왼쪽, 오른쪽) | Control (왼쪽, 오른쪽) |
-| Control | Windows |
-| Option | Alt. 바꾸지 않음 |
-| Shift | 그대로 |
+| Control (왼쪽, 오른쪽) | Ctrl (왼쪽, 오른쪽) |
+| Option (왼쪽, 오른쪽) | Alt (왼쪽, 오른쪽) |
+| 왼쪽 Command | 왼쪽 Windows 키 |
+| 오른쪽 Command | 한/영 (USB LANG1, `0x07_0090`). 한국어 PC 키보드에서 스페이스 바 오른쪽 자리 |
+| Shift, 그 밖의 키 | 그대로 |
 
-- Command+C는 Control+C, Option+Tab은 Alt+Tab이 된다.
-- Windows 키는 Control 자리로 옮겼다. 바꾸지 않고 둘 다 Control로 보내면 Windows 키를 누를 방법이 없다.
-- Command+Tab과 Command+Space는 macOS가 먼저 가져가므로 뷰어에 오지 않는다("macOS 뷰어" 참고).
-- 키보드가 호스트와 같은 배열이면(PC → Windows, 맥 → 맥) 아무것도 바꾸지 않는다.
-- 맥 뷰어에서 맥 호스트로, 어느 뷰어에서든 Windows 호스트로 보낼 때는 바꾸지 않는다.
+- Alt+Tab은 Option+Tab, Alt+F4는 Option+F4, Alt+Space는 Option+Space다. macOS는 Option 조합을 가져가지 않는다.
+- 복사는 Control+C다. Windows에서 쓰는 조합 그대로다.
+- 왼쪽 Command를 눌렀다 떼면 시작 메뉴가 열린다.
+- 오른쪽 Command는 누를 때마다 한/영 전환이다. 누르고 있어도 한 번만 보낸다. 맥에서 수정 키는 반복되지 않지만,
+  반복이 오더라도 다른 키를 대신하는 한/영 키의 반복은 보내지 않는다. PC 키보드에 따로 있는 한/영 키(Lang1)는
+  전처럼 Windows 호스트로 반복까지 그대로 간다.
+- 오른쪽 Command를 다른 키와 함께 누르면 한/영 전환과 그 키 입력이 된다. 조합에는 왼쪽 Command를 쓴다.
+
+**대응을 정한 경과**
+
+같은 날 세 번 바뀌었다.
+
+| 대응 | 내용 | 바꾼 이유 |
+|---|---|---|
+| 쓰임 기준 | Command를 Control로, Control을 Windows 키로 | 사용자가 자리 기준으로 정함 |
+| 자리 기준 | Option을 Windows 키로, 왼쪽 Command를 Alt로 | Alt+Tab이 Command+Tab이 되는데, macOS가 그 조합을 창보다 먼저 가져가 맥의 앱 전환이 됨(사용자가 실제 접속에서 확인). Command+Space도 같음 |
+| 이름 기준 (지금) | Option은 Alt, 왼쪽 Command는 Windows 키 | 해당 없음 |
+
+PC 키보드에서 맥 호스트로 가는 방향은 자리 기준 그대로다. 그 방향에서는 Windows 뷰어가 Alt+Tab을 가로챌 수
+있어서(아래 "시스템 키 가로채기") 문제가 없다.
+
+**알려진 한계**
+
+- Windows 키+Tab(작업 보기)과 Windows 키+Space는 보낼 수 없다. Command+Tab과 Command+Space는 macOS가 먼저
+  가져가서 뷰어에 오지 않는다("macOS 뷰어" 참고).
+- PC 키보드와 자리가 한 칸 다르다. Alt+Tab을 누를 때 스페이스 바 바로 옆(Command)이 아니라 그 옆의 Option을 누른다.
+- Caps Lock을 입력 소스 전환에 쓰는 설정(한국어 맥 키보드의 한/A 키)은 실제 키로 확인하지 못했다. 시험한 맥은
+  Caps Lock을 다른 키로 바꿔 쓰고 있고, 이 전환은 키보드 드라이버가 처리해서 넣은 이벤트로는 재현되지 않는다.
+  입력 소스가 바뀌기만 하면 아래 "맥의 입력 소스 전환"이 한/영을 보내므로 동작할 것으로 본다.
+- 맥 뷰어의 Caps Lock은 지금 호스트로 가지 않는다. winit의 macOS 표에 Caps Lock의 스캔 코드가 없어 USB 코드로
+  바꾸지 못한다. 이번 변경과 무관하게 전부터 그랬다.
+- 전체 화면 단축키(Ctrl+Cmd+F)를 누르면 F 앞의 Control과 Command가 호스트에 먼저 간다. 왼쪽 Command면 Ctrl과
+  Windows 키를 눌렀다 뗀 것이 되어 아무 일도 없고, 오른쪽 Command면 한/영이 한 번 바뀐다.
+
+**맥의 입력 소스 전환**
+
+맥에서 입력 소스를 바꾸는 키는 뷰어 창에 오지 않는다. macOS가 시스템 단축키로 먼저 처리한다. 창에 키 이벤트를
+적는 시험 창으로 확인했다(2026-12-07): F13, 오른쪽 Command, 오른쪽 Option은 창에 왔고, "이전 입력 소스 선택"에
+걸려 있는 F18은 입력 소스만 바꾸고 창에는 오지 않았다. Karabiner 같은 도구로 오른쪽 Command를 그 키로 바꿔 둔
+맥에서는 오른쪽 Command도 뷰어에 오지 않는다.
+
+그래서 키 대신 결과를 본다. 입력 소스가 바뀌면 시스템이 프로그램들에 알리고(권한 불필요), 뷰어는 그것을 한/영
+키를 한 번 누른 것으로 보고 호스트에 LANG1을 눌렀다 뗀 것으로 보낸다(`crates/viewer/src/input_source.rs`,
+`App::input_source_changed`). 어떤 키로 바꾸든 통한다: 다른 키로 바꿔 둔 오른쪽 Command, Caps Lock, Control+Space.
+
+- 뷰어 창이 키보드를 가지고 있고, 접속이 인증됐고, 보기 전용이 아닐 때만 보낸다.
+- 창이 키보드를 얻은 뒤 0.5초 안의 변화는 보내지 않는다. 창마다 입력 소스를 기억하는 설정에서는 창이 앞으로 올
+  때 시스템이 스스로 바꾸기 때문이다.
+- 시스템은 한 번의 변화를 두 번 알리기도 한다. 지금 입력 소스의 이름이 직전과 다를 때만 변화로 친다.
+- 맥과 호스트의 한/영 상태를 맞추지는 않는다. 누를 때마다 양쪽이 한 번씩 바뀐다. 호스트에 무엇이 입력되는지는
+  호스트의 상태만 따른다.
+- 호스트가 맥이어도 같다. 맥 뷰어에서 맥 호스트의 입력 소스를 바꿀 방법이 전에는 없었다.
+- 한 맥 안에서 뷰어와 호스트를 같이 띄우고 입력을 허용하면 서로 되먹인다(호스트가 입력 소스를 바꾸면 뷰어가
+  다시 한/영을 보낸다). 시험할 때만 생기는 경우다.
+- Control+Space처럼 수정 키가 낀 단축키로 바꾸면, 그 수정 키를 누른 채로 한/영이 호스트에 간다. Windows 호스트가
+  그때도 전환하는지는 확인하지 못했다.
+
+- 키보드가 호스트와 같은 배열이면(PC → Windows, 맥 → 맥) 수정 키는 아무것도 바꾸지 않는다.
 - 통신 규격은 바뀌지 않는다. 같은 `Key` 메시지에 다른 USB 코드가 실린다.
-- 구현 위치: `crates/viewer/src/input.rs`의 `in_the_place_on_a_mac`, `HeldKeys::update_on`.
+- 구현 위치: `crates/viewer/src/input.rs`의 `in_the_place_on_a_mac`, `from_a_mac_to_a_pc`, `HeldKeys::update_on`.
 
 ## 시스템 키 가로채기
 
@@ -162,8 +215,15 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
 | 항목 | 결과 (2026-12-07) |
 |---|---|
 | 단위 테스트: 수정 키 자리 맞춤(`a_pc_keyboard_has_command_where_a_mac_has_it`) | Windows에서도 통과 |
-| 단위 테스트: 맥 키보드의 Command·Control 바꿈(`a_mac_keyboard_has_control_where_a_pc_uses_it`) | macOS에서 통과. Windows에서는 확인 전 |
-| 맥 뷰어 → Windows 호스트: Command+C·V로 복사·붙여 넣기, Option+Tab으로 창 전환, Control로 시작 메뉴 | 확인 전 |
+| 단위 테스트: 맥 키보드의 대응(`a_mac_keyboard_is_sent_to_a_pc_by_name_with_the_right_command_for_hangul`), 오른쪽 Command의 반복(`the_right_command_held_is_one_press_of_the_hangul_key_on_a_pc`) | macOS에서 통과. Windows에서는 확인 전 |
+| 맥 뷰어 → Windows 호스트(자리 기준이던 빌드): 왼쪽 Command+Tab이 맥의 앱 전환이 되고 호스트에 가지 않음 | 사용자 확인. 이 때문에 이름 기준으로 바꿈 |
+| 맥의 창이 받는 키: F13, 오른쪽 Command, 오른쪽 Option은 도착, 입력 소스 단축키(F18)는 미도착 | macOS에서 시험 창으로 확인 |
+| 단위 테스트: 입력 소스 변화를 보내는 조건, 두 번 알림을 한 번으로 치기(`input_source::tests`) | macOS에서 통과 |
+| 맥 뷰어(한 맥 안의 시험용 호스트에 접속): 뷰어 창이 앞일 때 입력 소스를 바꾸면 한/영을 한 번씩 보냄 | macOS에서 확인(debug 로그). 세 번 바꿔 세 번 |
+| 같은 시험: 다른 앱이 앞일 때 입력 소스를 바꾸면 보내지 않음 | macOS에서 확인. 다섯 번 바꿔 0번 |
+| 같은 시험: 창이 막 앞으로 온 직후 0.5초 안의 변화 | 단위 테스트로만 확인. 실제 창 전환으로는 재지 못함 |
+| 맥 뷰어 → Windows 호스트: 오른쪽 Command(또는 맥의 입력 소스 전환 키)로 한/영 전환 | 확인 전 (Windows 세션) |
+| 맥 뷰어 → Windows 호스트: Option+Tab으로 창 전환, Option+F4로 창 닫기, 왼쪽 Command로 시작 메뉴, Control+C·V로 복사·붙여 넣기 | 확인 전 |
 | 단위 테스트: 가로챌 키와 반복·뗌(`system_keys::tests`), 설정 저장(`prefs::tests`) | Windows에서 통과 |
 | Windows 뷰어 → 맥 호스트: Alt+Tab, Alt+Shift+Tab으로 맥의 앱이 바뀜 | 사용자 확인 |
 | Windows 뷰어 → 맥 호스트: Alt+C·Alt+V로 복사·붙여 넣기 | 사용자 확인 |
@@ -188,7 +248,8 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
 | 항목 | 상태 |
 |---|---|
 | 수정 키 자리 맞춤 (PC 키보드 → 맥 호스트) | 구현. macOS와 Windows에서 단위 테스트 통과. Windows 뷰어 → 맥 호스트 사용자 확인 |
-| 수정 키 바꿈 (맥 키보드 → Windows 호스트) | 구현. macOS에서 단위 테스트 통과. 실제 접속과 Windows 빌드는 확인 전 |
+| 수정 키 대응 (맥 키보드 → Windows 호스트) | 구현. 이름 기준에 오른쪽 Command만 한/영(2026-12-07). macOS에서 단위 테스트 통과. 실제 접속과 Windows 빌드는 확인 전 |
+| 맥의 입력 소스 전환을 한/영으로 (맥 뷰어) | 구현. macOS에서 뷰어가 보내는 것까지 확인. Windows 호스트가 받아 전환하는지는 확인 전 |
 | 시스템 키 가로채기 (Windows 뷰어) | 구현(`crates/viewer/src/system_keys.rs`). 기본은 전체 화면에서만. 맥 호스트로 사용자 확인. Windows 호스트로는 확인 못 함 |
 | 눌린 채 남는 키 (Windows 뷰어) | 구현. 창이 키보드를 얻을 때의 가짜 눌림은 보내지 않음. 창이 맨 앞이 아니게 되면 모두 뗌. 단위 테스트 통과. 맥 호스트로 들어올 때의 키와 반복 입력은 확인, 보안 화면은 확인 못 함 |
 | 눌린 채 남는 키 (맥 호스트) | 재현 후 수정(`crates/host/src/input/mac.rs`의 `LetGo`, `restored`). macOS에서 수정 전후 측정, Windows 뷰어 → 맥 호스트 사용자 확인 |
