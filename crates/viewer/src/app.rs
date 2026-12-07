@@ -104,6 +104,8 @@ struct App {
     pointer: Option<(f32, f32)>,
     /// Keys currently held, so they can be released if the window loses focus.
     held_keys: input::HeldKeys,
+    /// When to look next whether the window still has the keyboard, while something is held.
+    front_check_at: Option<Instant>,
     held_buttons: HashSet<i32>,
     /// Takes the Windows key, Alt+Tab and the like from the system while the window has the
     /// focus, so that they reach the remote machine too.
@@ -141,6 +143,9 @@ struct App {
 
 /// The shortcut that enters and leaves full screen. It is chosen not to collide with anything
 /// the remote machine needs: `Esc`, in particular, belongs to the remote side.
+/// How often to look whether the window still has the keyboard, while something is held.
+const FRONT_CHECK_EVERY: Duration = Duration::from_millis(250);
+
 fn is_fullscreen_shortcut(modifiers: ModifiersState, key: PhysicalKey) -> bool {
     if cfg!(target_os = "macos") {
         modifiers.control_key() && modifiers.super_key() && key == PhysicalKey::Code(KeyCode::KeyF)
@@ -190,6 +195,7 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         renderer: None,
         pointer: None,
         held_keys: input::HeldKeys::default(),
+        front_check_at: None,
         held_buttons: HashSet::new(),
         system_keys,
         focused: false,
@@ -312,7 +318,7 @@ impl App {
 
     /// Sleeps until the next event, or until the earliest time something asked to be woken at.
     fn schedule_wake(&self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(match [self.overlay_wake_at, self.test_restore_at].into_iter().flatten().min() {
+        event_loop.set_control_flow(match [self.overlay_wake_at, self.test_restore_at, self.front_check_at].into_iter().flatten().min() {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         });
@@ -439,6 +445,29 @@ impl App {
             }
         }
         self.held_keys.update(PhysicalKey::Code(taken.key), &unknown, taken.down, taken.repeat, macos_host, &mut emit);
+    }
+
+    /// Starts looking every so often whether the window still has the keyboard, while the
+    /// host holds a key or a button for it.
+    fn watch_front(&mut self, event_loop: &ActiveEventLoop) {
+        let holding = !self.held_keys.is_empty() || !self.held_buttons.is_empty();
+        if cfg!(windows) && self.front_check_at.is_none() && holding {
+            self.front_check_at = Some(Instant::now() + FRONT_CHECK_EVERY);
+            self.schedule_wake(event_loop);
+        }
+    }
+
+    /// Lets go of everything held when another window, or the secure desktop, has the keyboard
+    /// and the window was not told it lost it. The releases went there; the host would keep
+    /// Ctrl, the Windows key or a mouse button held until pressed again.
+    fn check_front(&mut self, event_loop: &ActiveEventLoop) {
+        let in_front = self.window.as_ref().is_none_or(|window| system_keys::in_front(window));
+        if !in_front {
+            log::info!("the window no longer has the keyboard; letting go of what is held on the host");
+            self.release_all();
+        }
+        self.watch_front(event_loop);
+        self.schedule_wake(event_loop);
     }
 
     /// Files go out whether or not the window is view-only: that switch is about the mouse
@@ -659,9 +688,18 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if !matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            return;
+        }
+        let now = Instant::now();
+        if self.front_check_at.is_some_and(|at| now >= at) {
+            self.front_check_at = None;
+            self.check_front(event_loop);
+        }
         // A time something asked to be woken at has come: draw once, then sleep as usual.
-        // Whatever still needs waking asks again when it is drawn.
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        // Whatever still needs waking asks again when it is drawn. Looking at the window
+        // draws nothing.
+        if [self.overlay_wake_at, self.test_restore_at].into_iter().flatten().any(|at| now >= at) {
             self.overlay_wake_at = None;
             if self.test_restore_at.is_some_and(|at| Instant::now() >= at) {
                 self.test_restore_at = None;
@@ -716,7 +754,10 @@ impl ApplicationHandler<UiEvent> for App {
                 event_loop.exit();
                 return;
             }
-            UiEvent::SystemKey(taken) => self.system_key(taken),
+            UiEvent::SystemKey(taken) => {
+                self.system_key(taken);
+                self.watch_front(event_loop);
+            }
         }
         // The host may have let this viewer in.
         self.update_system_keys();
@@ -805,6 +846,7 @@ impl ApplicationHandler<UiEvent> for App {
                     return;
                 }
                 self.send(Outgoing::Control(proto::Body::MouseButton(proto::MouseButton { button, down, x, y })));
+                self.watch_front(event_loop);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.current_remote_position().is_none() { return; }
@@ -817,8 +859,16 @@ impl ApplicationHandler<UiEvent> for App {
                     self.send(Outgoing::Control(proto::Body::MouseWheel(proto::MouseWheel { dx, dy })));
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 let down = event.state == ElementState::Pressed;
+                // winit on Windows makes up a press for every key held when the window gets
+                // the keyboard. None is sent: to the host, no key is held when the window gets
+                // the keyboard, and one held then counts once pressed again. Its release could go
+                // elsewhere (to the Windows key's menu, or another window) and leave it held.
+                if down && is_synthetic {
+                    log::debug!("not sending {:?}: held before the window had the keyboard", event.physical_key);
+                    return;
+                }
                 // Handled here and not sent on; its release is dropped below because the press
                 // was never recorded as held.
                 if down && !event.repeat && is_fullscreen_shortcut(self.modifiers, event.physical_key) {
@@ -830,6 +880,7 @@ impl ApplicationHandler<UiEvent> for App {
                 self.held_keys.update(event.physical_key, &event.logical_key, down, event.repeat, self.shared.macos_host(), |key| {
                     let _ = tx.send(Outgoing::Control(proto::Body::Key(key)));
                 });
+                self.watch_front(event_loop);
             }
             _ => {}
         }

@@ -125,7 +125,7 @@ impl HeldKeys {
             self.0.insert(physical, usb);
             usb
         };
-        if matches!(usb, 0x07_0090 | 0x07_0091 | 0x07_00e4 | 0x07_00e6) {
+        if matches!(usb, 0x07_0090 | 0x07_0091 | 0x07_00e0..=0x07_00e7) {
             log::debug!("physical={physical:?}, usb={usb:#08x}, down={down}, repeat={repeat}");
         }
         emit(proto::Key { usb, down });
@@ -134,6 +134,10 @@ impl HeldKeys {
     /// Whether this key is held, as far as the host knows.
     pub fn holds(&self, physical: PhysicalKey) -> bool {
         self.0.contains_key(&physical)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn into_usages(self) -> impl Iterator<Item = u32> {

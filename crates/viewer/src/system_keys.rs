@@ -107,7 +107,7 @@ impl Taking {
 }
 
 #[cfg(windows)]
-pub use hook::SystemKeys;
+pub use hook::{in_front, SystemKeys};
 
 #[cfg(windows)]
 mod hook {
@@ -171,7 +171,18 @@ mod hook {
         pub fn is_on(&self) -> bool {
             self.thread.is_some()
         }
+    }
 
+    /// Whether `window` is the one the keyboard goes to. Not while the secure desktop is up
+    /// (Ctrl+Alt+Del, the lock screen, a UAC prompt): the window is not always told it lost the
+    /// keyboard then.
+    pub fn in_front(window: &Window) -> bool {
+        let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return true };
+        // SAFETY: no arguments to get wrong.
+        unsafe { GetForegroundWindow() }.0 == handle.hwnd.get() as *mut _
+    }
+
+    impl SystemKeys {
         fn start(&mut self, window: &Window) {
             let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return };
             let window = handle.hwnd.get();
@@ -284,6 +295,11 @@ mod hook {
 /// them needs more than this viewer has (macOS: an event tap and the accessibility permission).
 #[cfg(not(windows))]
 pub struct SystemKeys;
+
+#[cfg(not(windows))]
+pub fn in_front(_window: &winit::window::Window) -> bool {
+    true
+}
 
 #[cfg(not(windows))]
 impl SystemKeys {
