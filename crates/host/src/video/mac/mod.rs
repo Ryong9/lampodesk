@@ -325,6 +325,9 @@ struct Pipeline<'a> {
     last_change: Instant,
     /// The passes that bring a screen that stands still to full quality.
     refine: Refine,
+    /// The encoder is kept from making its pictures finer than a quantizer, for the first one
+    /// of a screen that moves again: see [`Refine::ease`].
+    floored: bool,
     force_keyframe: bool,
     last_feed: Instant,
     last_keyframe_asked: Option<Instant>,
@@ -365,6 +368,7 @@ impl<'a> Pipeline<'a> {
             dirty: false,
             last_change: now,
             refine: Refine::idle(),
+            floored: false,
             force_keyframe: true,
             last_feed: now,
             last_keyframe_asked: None,
@@ -493,8 +497,19 @@ impl<'a> Pipeline<'a> {
                     self.refine.held();
                 }
             }
-            // A picture of a screen that changed, or a keyframe: as coarse as the rate asks.
-            None => let_go(&mut self.refine, &mut stage.encoder),
+            // A picture of a screen that changed, or a keyframe: as coarse as the rate asks,
+            // and the first after a pass no finer than the passes began at.
+            None => {
+                if let_go(&mut self.refine, &mut stage.encoder) && !self.floored {
+                    if let Some(quantizer) = self.refine.ease() {
+                        self.floored = stage.encoder.set_floor(Some(quantizer));
+                        // An encoder that takes no floor is not asked for every picture.
+                        if !self.floored {
+                            self.refine.eased();
+                        }
+                    }
+                }
+            }
         }
         // Counted from before the encoder's work, so that the pace does not depend on how long
         // that takes.
@@ -517,6 +532,10 @@ impl<'a> Pipeline<'a> {
                     if self.refine.finished() {
                         let_go(&mut self.refine, &mut stage.encoder);
                     }
+                } else if self.floored && stage.encoder.set_floor(None) {
+                    // The one picture has been made; from here the encoder chooses again.
+                    self.floored = false;
+                    self.refine.eased();
                 }
                 if encoded.keyframe {
                     self.force_keyframe = false;
@@ -579,6 +598,7 @@ impl<'a> Pipeline<'a> {
         self.stage = None;
         // The new encoder is held to nothing, and its first picture is a keyframe.
         self.refine = Refine::idle();
+        self.floored = false;
         // The first restart is at once: a display changed its mode, and a new capture is all it
         // takes. One that follows without a picture in between is something that keeps going
         // wrong, and is not worth the machine's whole attention.
@@ -611,12 +631,13 @@ fn until_a_pass(rule: Duration, frame_interval: Duration, since_feed: Duration) 
     rule.max(frame_interval.saturating_sub(since_feed))
 }
 
-/// Lets the encoder choose its quantizer again, if it is held to one. An encoder that does not
-/// take that is still held: it is asked again before the next picture, and until it gives way
-/// a screen that moves is encoded far larger than the rate allows.
-fn let_go(refine: &mut Refine, encoder: &mut Encoder) {
+/// Lets the encoder choose its quantizer again, if it is held to one, and says whether it is
+/// held to none now. An encoder that does not take being let go is still held: it is asked
+/// again before the next picture, and until it gives way a screen that moves is encoded far
+/// larger than the rate allows.
+fn let_go(refine: &mut Refine, encoder: &mut Encoder) -> bool {
     if !refine.is_held() {
-        return;
+        return true;
     }
     if encoder.set_max_qp(None) {
         refine.let_go();
@@ -627,6 +648,7 @@ fn let_go(refine: &mut Refine, encoder: &mut Encoder) {
             log::warn!("the encoder did not let go of the quantizer it was held to; asking again before each picture");
         }
     }
+    !refine.is_held()
 }
 
 fn wanted_bitrate(control: &VideoControl) -> u32 {
