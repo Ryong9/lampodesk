@@ -48,9 +48,15 @@ fn main() -> eframe::Result {
     // `--start-agent` (what Windows runs at login, see `autostart`) starts the agent out of sight
     // and ends without opening a window. With normal rights: nobody is there to answer Windows'
     // prompt for more, and with the switch on the controller asks for them when it is opened.
+    // `--user-mode` (Windows): this controller starts and keeps this user's agent, as it did
+    // before the service. Without it, the service shares this PC and nothing else is started.
+    // `--agent-config` is a test's own agent, which runs as the user.
+    let user_mode = std::env::args().skip(1).any(|arg| arg == launch::USER_MODE || arg == "--agent-config");
+    launch::set_user_mode(user_mode);
     if std::env::args().skip(1).any(|arg| arg == autostart::START_AGENT) {
-        // The service's agent starts with Windows; one of this user's would be a second.
-        if lampodesk_control::service_installed() {
+        // The service's agent starts with Windows; one of this user's would be a second. A
+        // login entry made before the service, without `--user-mode`, starts nothing either.
+        if lampodesk_control::service_installed() || !launch::user_mode() {
             return Ok(());
         }
         if let Err(e) = launch::start_agent(launch::Rights::Normal) {
@@ -91,7 +97,9 @@ fn main() -> eframe::Result {
         endpoint = link::Endpoint::Fixed(path);
     }
     launch::set_agent_place(place);
-    autostart::refresh();
+    if launch::user_mode() {
+        autostart::refresh();
+    }
     // The controller is a window and an icon; it stays up for weeks.
     lampodesk_guard::watch("lampodesk", 1536);
     notify::prepare();

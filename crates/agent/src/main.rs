@@ -122,6 +122,12 @@ struct RunArgs {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     service: bool,
+    /// Run as this user's agent, with this user's rights, instead of as the service. The lock
+    /// screen and sign-in do not show then. For a PC without administrator rights, and for
+    /// development.
+    #[cfg(windows)]
+    #[arg(long)]
+    user_mode: bool,
 }
 
 fn main() -> Result<()> {
@@ -161,6 +167,13 @@ fn main() -> Result<()> {
             if !explicit && service::installed() {
                 anyhow::bail!(
                     "this PC is shared by the lampodesk service; use the controller, or `lampodesk-agent ctl`, which talk to it"
+                );
+            }
+            // On Windows the service shares the PC. This user's agent runs only when asked for.
+            #[cfg(windows)]
+            if !explicit && !args.user_mode {
+                anyhow::bail!(
+                    "on Windows the lampodesk service shares this PC: install it with `lampodesk-agent service install` as administrator, or pass --user-mode to run this user's agent instead"
                 );
             }
             let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);

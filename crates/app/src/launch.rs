@@ -144,7 +144,7 @@ fn agent_args(command: &[&str]) -> Vec<std::ffi::OsString> {
 /// prompt for administrator rights and nothing was started; call it off the window's thread.
 pub fn start_agent(rights: Rights) -> Result<bool> {
     match rights {
-        Rights::Normal => spawn_agent(&agent_args(&[])).map(|()| true),
+        Rights::Normal => spawn_agent(&agent_args(&run_args(false))).map(|()| true),
         // Taking over is the same as starting when no agent runs, and settles the one that may
         // have come up meanwhile.
         Rights::Administrator => restart_agent(rights),
@@ -196,8 +196,36 @@ fn spawn_agent(args: &[std::ffi::OsString]) -> Result<()> {
     Ok(())
 }
 
-/// The arguments of an agent that takes over from the one that runs.
-const REPLACE_ARGS: [&str; 2] = ["run", "--replace"];
+/// The arguments that run this user's agent, one that takes over from the running one if
+/// `replace`. On Windows the service shares the PC, and the agent runs as this user's only when
+/// told so.
+fn run_args(replace: bool) -> Vec<&'static str> {
+    let mut args = vec!["run"];
+    if replace {
+        args.push("--replace");
+    }
+    if cfg!(windows) {
+        args.push(USER_MODE);
+    }
+    args
+}
+
+/// The controller's argument, and the agent's, for running this user's agent on Windows
+/// instead of the service. macOS has nothing else.
+pub const USER_MODE: &str = "--user-mode";
+
+static USER_MODE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets, once, whether this controller starts and keeps this user's agent.
+pub fn set_user_mode(on: bool) {
+    let _ = USER_MODE_ON.set(on);
+}
+
+/// Whether this controller starts and keeps this user's agent: always on macOS, on Windows only
+/// when started with [`USER_MODE`]. Otherwise it only installs, removes and talks to the service.
+pub fn user_mode() -> bool {
+    !cfg!(windows) || USER_MODE_ON.get().copied().unwrap_or(false)
+}
 
 /// How an agent that takes over from the running one is started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +241,7 @@ pub enum Rights {
 /// call it off the window's thread. `Ok(false)` means the user said no there; nothing was
 /// started and the running agent goes on as it was.
 pub fn restart_agent(rights: Rights) -> Result<bool> {
-    let args = agent_args(&REPLACE_ARGS);
+    let args = agent_args(&run_args(true));
     match rights {
         Rights::Normal => spawn_agent(&args).map(|()| true),
         Rights::Administrator => start_elevated(&sibling("lampodesk-agent"), &command_line(&args)),

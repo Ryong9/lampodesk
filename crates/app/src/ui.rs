@@ -556,8 +556,8 @@ impl Controller {
             return;
         }
         // The service starts its own; one of this user's would be a second. Nor while the
-        // service is being installed or removed.
-        if snapshot.service_installed || self.service_change.is_some() {
+        // service is being installed or removed, nor on Windows unless asked for (`--user-mode`).
+        if !launch::user_mode() || snapshot.service_installed || self.service_change.is_some() {
             return;
         }
         // Not known yet: the first attempt to reach it has not come back. Or one is being
@@ -622,6 +622,13 @@ impl Controller {
                 None if self.restart_agent || self.restart.is_some() => {
                     ui.label(RichText::new(self.t("다시 시작하는 중…", "Restarting…")).color(MUTED));
                 }
+                None if !launch::user_mode() => {
+                    ui.label(RichText::new(self.t("꺼짐", "Not running")).color(MUTED).strong());
+                    muted(ui, self.t(
+                        "이 PC는 Windows 서비스가 공유합니다. 아래에서 서비스로 설치하면 에이전트가 시작됩니다.",
+                        "The Windows service shares this machine. Install it below and the agent starts.",
+                    ));
+                }
                 None => {
                     ui.label(RichText::new(self.t("꺼짐", "Not running")).color(MUTED).strong());
                     if ui.add(primary(self.t("에이전트 시작", "Start the agent"))).clicked() {
@@ -630,7 +637,7 @@ impl Controller {
                     }
                 }
             }
-            if autostart::supported() && !snapshot.service_installed {
+            if autostart::supported() && launch::user_mode() && !snapshot.service_installed {
                 ui.add_space(6.0);
                 let mut on = self.autostart;
                 if ui.checkbox(&mut on, self.t("로그인할 때 에이전트 자동 시작", "Start the agent at login")).changed() {
@@ -1139,6 +1146,26 @@ impl Controller {
             });
             return;
         }
+        if !launch::user_mode() {
+            card(ui, |ui| {
+                ui.label(RichText::new(self.t("이 PC는 아직 공유되지 않습니다", "This machine is not shared yet")).strong());
+                ui.label(self.t(
+                    "Windows 서비스로 설치하면 이 PC를 공유합니다. 잠금 화면과 로그인 화면도 보이고, 재부팅한 뒤 로그인하기 전에도 접속을 받습니다. 다른 PC로 접속하는 것은 설치하지 않아도 됩니다.",
+                    "Installed as a Windows service, it shares this machine, the lock screen and sign-in included, and takes connections after a restart before anybody signs in. Connecting to another machine works without it.",
+                ));
+                let busy = self.service_change.is_some();
+                if ui.add_enabled(!busy, primary(self.t("서비스로 설치", "Install the service"))).clicked() {
+                    self.begin_service_change(launch::ServiceChange::Install, ui.ctx());
+                }
+                if busy {
+                    muted(ui, self.t("Windows의 확인과 설치를 기다리는 중입니다.", "Waiting for Windows to confirm, and for the change."));
+                } else {
+                    muted(ui, self.t("Windows가 관리자 권한을 한 번 묻습니다.", "Windows asks once for administrator rights."));
+                }
+                show_note(ui, &self.service_note);
+            });
+            return;
+        }
         card(ui, |ui| {
             ui.label(RichText::new(self.t("에이전트가 실행되고 있지 않습니다", "The agent is not running")).strong());
             ui.label(self.t(
@@ -1445,7 +1472,7 @@ impl Controller {
             ui.add_space(6.0);
             self.service_card(ui, snapshot);
             // The service's agent runs as SYSTEM: the switch has nothing to say about it.
-            if let Some(status) = snapshot.status.as_ref().filter(|s| s.host_supported && !service) {
+            if let Some(status) = snapshot.status.as_ref().filter(|s| s.host_supported && !service && launch::user_mode()) {
                 ui.add_space(6.0);
                 self.rights(ui, status);
             }
@@ -1470,10 +1497,17 @@ impl Controller {
                     "서비스가 이 PC를 공유합니다. 잠금 화면과 로그인 화면도 보이고, 재부팅한 뒤 로그인하기 전에도 접속을 받습니다.",
                     "The service shares this machine: the lock screen and sign-in show too, and connections are taken after a restart before anybody signs in.",
                 ));
-                muted(ui, self.t(
-                    "제거하면 이 PC의 ID와 비밀번호가 이 사용자의 에이전트로 돌아오고, 에이전트를 이 사용자 권한으로 다시 시작합니다. Windows가 관리자 권한을 한 번 묻습니다.",
-                    "Removing it hands this machine's ID and password back to this user's agent, which starts again with this user's rights. Windows asks once for administrator rights.",
-                ));
+                if launch::user_mode() {
+                    muted(ui, self.t(
+                        "제거하면 이 PC의 ID와 비밀번호가 이 사용자의 에이전트로 돌아오고, 에이전트를 이 사용자 권한으로 다시 시작합니다. Windows가 관리자 권한을 한 번 묻습니다.",
+                        "Removing it hands this machine's ID and password back to this user's agent, which starts again with this user's rights. Windows asks once for administrator rights.",
+                    ));
+                } else {
+                    muted(ui, self.t(
+                        "제거하면 이 PC를 더 이상 공유하지 않습니다. ID와 비밀번호는 이 사용자의 설정에 돌려 두어, 다시 설치하면 그대로 씁니다. Windows가 관리자 권한을 한 번 묻습니다.",
+                        "Removed, this machine is no longer shared. Its ID and password are handed back to this user's settings and used again when it is installed again. Windows asks once for administrator rights.",
+                    ));
+                }
                 if ui.add_enabled(!busy, quiet(self.t("서비스 제거", "Remove the service"))).clicked() {
                     self.begin_service_change(launch::ServiceChange::Uninstall, ui.ctx());
                 }
@@ -1534,9 +1568,12 @@ impl Controller {
             (launch::ServiceChange::Install, Ok(true)) => {
                 self.toast(self.t("서비스를 설치했습니다. 잠시 뒤 이 창이 서비스에 연결됩니다.", "The service is installed. This window connects to it in a moment."));
             }
-            (launch::ServiceChange::Uninstall, Ok(true)) => {
+            (launch::ServiceChange::Uninstall, Ok(true)) if launch::user_mode() => {
                 self.toast(self.t("서비스를 제거했습니다. 이 사용자의 에이전트를 시작합니다.", "The service is removed. This user's agent starts."));
                 self.start_agent(ctx);
+            }
+            (launch::ServiceChange::Uninstall, Ok(true)) => {
+                self.toast(self.t("서비스를 제거했습니다. 이 PC는 더 이상 공유되지 않습니다.", "The service is removed. This machine is no longer shared."));
             }
             (_, Err(e)) => {
                 log::warn!("changing the service: {e}");
