@@ -615,7 +615,9 @@ impl OverlayUi {
                     actions.push(Action::Disconnect);
                 }
                 let full = if view.fullscreen { self.t("전체 화면 끝내기", "Exit full screen") } else { self.t("전체 화면", "Full screen") };
-                if ui.add(bar_button(full, view.fullscreen)).clicked() {
+                let shortcut = if cfg!(target_os = "macos") { "Ctrl+Cmd+F" } else { "Ctrl+Alt+Enter" };
+                let tip = format!("{} {shortcut}", self.t("단축키", "Shortcut:"));
+                if ui.add(bar_button(full, view.fullscreen)).on_hover_text(tip).clicked() {
                     actions.push(Action::ToggleFullscreen);
                 }
                 if view.in_session {
