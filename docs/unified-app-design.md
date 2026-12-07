@@ -218,7 +218,8 @@ Windows는 무결성 수준이 낮은 프로세스가 높은 프로세스의 창
 **접속 기록**
 
 - 시각, 주소, 성공·실패, 지속 시간
-- 결과로 걸러 보기: 전체, 성공, 실패·거부
+- 받은 파일: 크기, 종류, 내용의 SHA-256. 이름은 남기지 않음([release-records-design.md](release-records-design.md))
+- 결과로 걸러 보기: 전체, 성공, 실패·거부, 파일
 - 짧은 시간에 실패가 몰릴 때의 경고와 원격 접속 끄기 버튼
 - 기록 위치와 보관 기간 안내: 이 PC에만 저장, 30일 뒤 자동 삭제
 
@@ -465,4 +466,5 @@ egui(eframe)를 쓴다. 순수 Rust이고 Windows와 macOS에서 같은 코드�
 ## 관련 문서
 
 - `docs/signal-hardening.md`
+- `docs/release-records-design.md`
 - `README.md`의 "보안 구조"와 "알려진 한계"

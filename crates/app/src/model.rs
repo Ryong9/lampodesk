@@ -174,6 +174,8 @@ pub enum LogFilter {
     Connected,
     /// Attempts that did not.
     Refused,
+    /// Files that viewers sent.
+    Files,
 }
 
 impl LogFilter {
@@ -181,7 +183,8 @@ impl LogFilter {
         match self {
             LogFilter::All => true,
             LogFilter::Connected => entry.kind == LogKind::Session,
-            LogFilter::Refused => entry.kind != LogKind::Session,
+            LogFilter::Refused => !matches!(entry.kind, LogKind::Session | LogKind::FileReceived),
+            LogFilter::Files => entry.kind == LogKind::FileReceived,
         }
     }
 }
@@ -278,9 +281,43 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
         }
         LogKind::ConsentDeclined => (lang.pick("수락 거부", "Turned away").to_string(), Tone::Quiet, dash()),
         LogKind::ConsentUnanswered => (lang.pick("수락 응답 없음", "Not answered").to_string(), Tone::Quiet, dash()),
+        LogKind::FileReceived => {
+            // The size and the kind, where a session has its length. The name is not recorded.
+            let size = format_size(entry.bytes.unwrap_or(0));
+            let size = match entry.file_kind.as_deref().filter(|kind| !kind.is_empty()) {
+                Some(kind) => format!("{size} · {kind}"),
+                None => size,
+            };
+            match entry.reason {
+                None => (lang.pick("파일 받음", "File received").to_string(), Tone::Good, size),
+                Some(_) => (lang.pick("파일 받기 실패", "File not received").to_string(), Tone::Bad, size),
+            }
+        }
         LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
     };
-    LogRow { when, address: entry.address.clone(), result, tone, duration, note: entry.reason.clone() }
+    // Shown when the pointer rests on the row: why it ended or failed, or what tells this file
+    // from any other.
+    let note = match (&entry.reason, &entry.sha256) {
+        (Some(reason), _) => Some(reason.clone()),
+        (None, Some(sha256)) => Some(format!("SHA-256 {sha256}")),
+        (None, None) => None,
+    };
+    LogRow { when, address: entry.address.clone(), result, tone, duration, note }
+}
+
+/// A number of bytes as a person reads it: `812 B`, `3.4 KB`, `1.2 MB`, `2.5 GB`.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
 }
 
 /// How long a request to connect has to be on screen before its buttons take a click.
@@ -400,6 +437,39 @@ mod tests {
             ended_unix: None,
             reason: None,
             recent_failures: None,
+            bytes: None,
+            file_kind: None,
+            sha256: None,
+        }
+    }
+
+    #[test]
+    fn a_file_is_worded_by_its_size_and_kind_and_never_a_name() {
+        let whole = LogEntry {
+            bytes: Some(3_565_158),
+            file_kind: Some("pdf".into()),
+            sha256: Some("ab".repeat(32)),
+            ..entry(LogKind::FileReceived, at(0, 5))
+        };
+        let row = log_row(&whole, &now(), Lang::Ko);
+        assert_eq!((row.result.as_str(), row.tone, row.duration.as_str()), ("파일 받음", Tone::Good, "3.4 MB · pdf"));
+        assert_eq!(row.note, Some(format!("SHA-256 {}", "ab".repeat(32))));
+        // One that did not arrive: what did, and why.
+        let cut = LogEntry {
+            bytes: Some(512),
+            file_kind: Some(String::new()),
+            reason: Some("cancelled".into()),
+            ..entry(LogKind::FileReceived, at(0, 5))
+        };
+        let row = log_row(&cut, &now(), Lang::En);
+        assert_eq!((row.result.as_str(), row.tone, row.duration.as_str()), ("File not received", Tone::Bad, "512 B"));
+        assert_eq!(row.note.as_deref(), Some("cancelled"));
+        // An agent that says less than it might.
+        let bare = log_row(&entry(LogKind::FileReceived, at(0, 5)), &now(), Lang::En);
+        assert_eq!((bare.duration.as_str(), bare.note), ("0 B", None));
+
+        for (bytes, text) in [(0, "0 B"), (1023, "1023 B"), (1024, "1.0 KB"), (1_572_864, "1.5 MB"), (5 << 30, "5.0 GB"), (u64::MAX, "16777216.0 TB")] {
+            assert_eq!(format_size(bytes), text);
         }
     }
 
@@ -466,6 +536,11 @@ mod tests {
         assert!(LogFilter::Connected.admits(&session) && !LogFilter::Connected.admits(&failed));
         assert!(!LogFilter::Refused.admits(&session) && LogFilter::Refused.admits(&failed));
         assert!(LogFilter::Refused.admits(&other));
+        // A file is neither: it has a filter of its own.
+        let file = entry(LogKind::FileReceived, 4);
+        assert!(LogFilter::All.admits(&file) && LogFilter::Files.admits(&file));
+        assert!(!LogFilter::Connected.admits(&file) && !LogFilter::Refused.admits(&file));
+        assert!(!LogFilter::Files.admits(&session) && !LogFilter::Files.admits(&failed));
     }
 
     #[test]

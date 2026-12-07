@@ -2496,10 +2496,10 @@ dependencies = [
  "anyhow",
  "chrono",
  "eframe",
- "env_logger",
  "lampodesk-control",
  "lampodesk-guard",
  "lampodesk-icon",
+ "lampodesk-logging",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2533,10 +2533,10 @@ dependencies = [
  "async-trait",
  "bytes",
  "dirs 6.0.0",
- "env_logger",
  "futures-util",
  "hmac",
  "lampodesk-enroll",
+ "lampodesk-logging",
  "lampodesk-proto",
  "libc",
  "log",
@@ -2615,6 +2615,15 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png",
  "winresource",
+]
+
+[[package]]
+name = "lampodesk-logging"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "env_logger",
+ "log",
 ]
 
 [[package]]

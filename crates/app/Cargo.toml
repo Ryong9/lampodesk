@@ -14,10 +14,10 @@ path = "src/main.rs"
 [dependencies]
 lampodesk-guard.workspace = true
 lampodesk-control.workspace = true
+lampodesk-logging.workspace = true
 lampodesk-icon = { workspace = true, features = ["macos-look"] }
 anyhow.workspace = true
 log.workspace = true
-env_logger.workspace = true
 tokio.workspace = true
 # Local time for the connection log.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
