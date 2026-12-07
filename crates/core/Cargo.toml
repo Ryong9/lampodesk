@@ -26,6 +26,7 @@ rtc.workspace = true
 webrtc.workspace = true
 rustls.workspace = true
 arboard = { version = "3", default-features = false }
+unicode-normalization = "0.1"
 
 # Renaming a received file without replacing what is under the name.
 [target.'cfg(target_os = "macos")'.dependencies]

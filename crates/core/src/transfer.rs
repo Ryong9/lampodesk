@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use lampodesk_proto::{self as proto, Body};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 /// Payload bytes per chunk. Small enough for every SCTP implementation's message size limit.
 pub const CHUNK_BYTES: usize = 16 * 1024;
@@ -32,8 +33,10 @@ const MAX_CONCURRENT: usize = 4;
 pub fn sanitize_file_name(name: &str) -> String {
     // Only the last path component, whichever separator the sender's OS uses.
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    // Composed: macOS hands out names decomposed (a Hangul syllable as its separate letters),
+    // which Windows keeps as they are and shows letter by letter.
     let mut clean: String = base
-        .chars()
+        .nfc()
         .map(|c| if c.is_control() || is_direction_mark(c) || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     // Windows silently strips trailing dots and spaces, which could turn one name into another.
@@ -504,6 +507,14 @@ mod tests {
         assert_eq!(sanitize_file_name("trailing. . "), "trailing");
         assert_eq!(sanitize_file_name("한글 문서.hwp"), "한글 문서.hwp");
         assert!(sanitize_file_name(&"가".repeat(300)).len() <= 200);
+    }
+
+    #[test]
+    fn a_decomposed_name_from_macos_is_composed() {
+        // "한글.pdf" as macOS gives it: each syllable as its letters.
+        let decomposed = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.pdf";
+        assert_eq!(sanitize_file_name(decomposed), "한글.pdf");
+        assert_eq!(sanitize_file_name("café.txt".replace('é', "e\u{301}").as_str()), "café.txt");
     }
 
     #[test]
