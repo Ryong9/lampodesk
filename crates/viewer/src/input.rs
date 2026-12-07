@@ -69,6 +69,30 @@ fn in_the_place_on_a_mac(usb: u32) -> u32 {
     }
 }
 
+/// The key of a Mac's keyboard as the key a PC uses for the same thing: Command, the key held
+/// to copy, paste and undo, is Control. Control is then the Windows key, so that there is still
+/// a key for it; Option is Alt by name already, and Option+Tab is Alt+Tab. Sent by name,
+/// Command+C would be the Windows key and C.
+fn in_its_use_on_a_pc(usb: u32) -> u32 {
+    match usb {
+        0x07_00e0 => 0x07_00e3,
+        0x07_00e3 => 0x07_00e0,
+        0x07_00e4 => 0x07_00e7,
+        0x07_00e7 => 0x07_00e4,
+        other => other,
+    }
+}
+
+/// The key as it is sent to the host, from a keyboard that is a PC's or a Mac's.
+fn for_the_host(usb: u32, pc_keyboard: bool, macos_host: bool) -> u32 {
+    match (pc_keyboard, macos_host) {
+        (true, true) => in_the_place_on_a_mac(usb),
+        (false, false) => in_its_use_on_a_pc(usb),
+        // The host has the same keyboard.
+        _ => usb,
+    }
+}
+
 /// Key-up and repeat use the usage chosen at key-down, even if the input layout changes.
 #[derive(Default)]
 pub struct HeldKeys(HashMap<PhysicalKey, u32>);
@@ -112,10 +136,7 @@ impl HeldKeys {
             let mapped = match (macos_host, logical) {
                 (true, Key::Named(NamedKey::HangulMode)) => Some(USB_LANG1),
                 (true, Key::Named(NamedKey::HanjaMode)) => Some(USB_LANG2),
-                _ => usb_code(physical).map(|usb| match pc_keyboard && macos_host {
-                    true => in_the_place_on_a_mac(usb),
-                    false => usb,
-                }),
+                _ => usb_code(physical).map(|usb| for_the_host(usb, pc_keyboard, macos_host)),
             };
             // Some language keys have no key-up. A new press can have a different meaning.
             if let Some(old) = self.0.remove(&physical).filter(|old| Some(*old) != mapped) {
@@ -173,7 +194,8 @@ mod tests {
             for (macos, expected) in [(false, physical_usb), (true, language_usb)] {
                 let mut keys = HeldKeys::default();
                 let mut sent = Vec::new();
-                keys.update_on(false, physical.into(), &Key::Named(logical), true, false, macos, |k| sent.push(k.usb));
+                // From the keyboard the host has too, so that no modifier changes its place.
+                keys.update_on(!macos, physical.into(), &Key::Named(logical), true, false, macos, |k| sent.push(k.usb));
                 assert_eq!(sent, [expected], "{physical:?}, {logical:?}, macOS={macos}");
             }
         }
@@ -300,6 +322,36 @@ mod tests {
             HeldKeys::default().update_on(false, physical.into(), &Key::Named(NamedKey::Alt), true, false, true, |k| sent.push(k.usb));
             assert_eq!(sent, [to_windows], "{physical:?} from a Mac");
         }
+    }
+
+    #[test]
+    fn a_mac_keyboard_has_control_where_a_pc_uses_it() {
+        for (physical, to_mac, to_windows) in [
+            // Command+C is Control+C, and Control is left to be the Windows key.
+            (KeyCode::SuperLeft, 0x07_00e3, 0x07_00e0),
+            (KeyCode::SuperRight, 0x07_00e7, 0x07_00e4),
+            (KeyCode::ControlLeft, 0x07_00e0, 0x07_00e3),
+            (KeyCode::ControlRight, 0x07_00e4, 0x07_00e7),
+            // Option is Alt by name, and the rest are the same keys.
+            (KeyCode::AltLeft, 0x07_00e2, 0x07_00e2),
+            (KeyCode::AltRight, 0x07_00e6, 0x07_00e6),
+            (KeyCode::ShiftLeft, 0x07_00e1, 0x07_00e1),
+            (KeyCode::KeyC, 0x07_0006, 0x07_0006),
+        ] {
+            for (macos, expected) in [(true, to_mac), (false, to_windows)] {
+                let mut keys = HeldKeys::default();
+                let mut sent = Vec::new();
+                let unknown = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+                for down in [true, false] {
+                    keys.update_on(false, physical.into(), &unknown, down, false, macos, |k| sent.push((k.usb, k.down)));
+                }
+                // The release is of the key that was pressed.
+                assert_eq!(sent, [(expected, true), (expected, false)], "{physical:?}, macOS={macos}");
+            }
+        }
+        // A PC's keyboard is sent to a PC as it is.
+        assert_eq!(for_the_host(0x07_00e3, true, false), 0x07_00e3);
+        assert_eq!(for_the_host(0x07_00e0, true, false), 0x07_00e0);
     }
 
     #[test]

@@ -37,6 +37,22 @@ PC 키보드의 Alt+Tab은 Option+Tab이 되어 아무 일도 일어나지 않�
 
 - Alt+Tab은 Command+Tab, Alt+C는 Command+C가 된다.
 - 뗌과 반복은 누를 때 고른 키를 그대로 쓴다.
+
+반대 방향은 쓰임 기준이다. 뷰어의 키보드가 맥 배열이고 호스트가 macOS가 아니면, 뷰어가 Command와 Control을
+서로 바꿔 보낸다(`for_the_host`, `in_its_use_on_a_pc`). 맥에서 복사·붙여 넣기·실행 취소에 쓰는 키가
+Command이고 PC에서는 Control이기 때문이다. 이름대로 보내면 Command+C가 Windows 키+C가 된다.
+
+| 맥 키보드에서 누른 키 | Windows 호스트가 받는 키 |
+|---|---|
+| Command (왼쪽, 오른쪽) | Control (왼쪽, 오른쪽) |
+| Control | Windows |
+| Option | Alt. 바꾸지 않음 |
+| Shift | 그대로 |
+
+- Command+C는 Control+C, Option+Tab은 Alt+Tab이 된다.
+- Windows 키는 Control 자리로 옮겼다. 바꾸지 않고 둘 다 Control로 보내면 Windows 키를 누를 방법이 없다.
+- Command+Tab과 Command+Space는 macOS가 먼저 가져가므로 뷰어에 오지 않는다("macOS 뷰어" 참고).
+- 키보드가 호스트와 같은 배열이면(PC → Windows, 맥 → 맥) 아무것도 바꾸지 않는다.
 - 맥 뷰어에서 맥 호스트로, 어느 뷰어에서든 Windows 호스트로 보낼 때는 바꾸지 않는다.
 - 통신 규격은 바뀌지 않는다. 같은 `Key` 메시지에 다른 USB 코드가 실린다.
 - 구현 위치: `crates/viewer/src/input.rs`의 `in_the_place_on_a_mac`, `HeldKeys::update_on`.
@@ -146,6 +162,8 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
 | 항목 | 결과 (2026-12-07) |
 |---|---|
 | 단위 테스트: 수정 키 자리 맞춤(`a_pc_keyboard_has_command_where_a_mac_has_it`) | Windows에서도 통과 |
+| 단위 테스트: 맥 키보드의 Command·Control 바꿈(`a_mac_keyboard_has_control_where_a_pc_uses_it`) | macOS에서 통과. Windows에서는 확인 전 |
+| 맥 뷰어 → Windows 호스트: Command+C·V로 복사·붙여 넣기, Option+Tab으로 창 전환, Control로 시작 메뉴 | 확인 전 |
 | 단위 테스트: 가로챌 키와 반복·뗌(`system_keys::tests`), 설정 저장(`prefs::tests`) | Windows에서 통과 |
 | Windows 뷰어 → 맥 호스트: Alt+Tab, Alt+Shift+Tab으로 맥의 앱이 바뀜 | 사용자 확인 |
 | Windows 뷰어 → 맥 호스트: Alt+C·Alt+V로 복사·붙여 넣기 | 사용자 확인 |
@@ -169,7 +187,8 @@ Alt+Tab 할 수 있어야 하고, 전체 화면은 원격 PC만 보이므로 그
 
 | 항목 | 상태 |
 |---|---|
-| 수정 키 자리 맞춤 | 구현. macOS와 Windows에서 단위 테스트 통과. Windows 뷰어 → 맥 호스트 사용자 확인 |
+| 수정 키 자리 맞춤 (PC 키보드 → 맥 호스트) | 구현. macOS와 Windows에서 단위 테스트 통과. Windows 뷰어 → 맥 호스트 사용자 확인 |
+| 수정 키 바꿈 (맥 키보드 → Windows 호스트) | 구현. macOS에서 단위 테스트 통과. 실제 접속과 Windows 빌드는 확인 전 |
 | 시스템 키 가로채기 (Windows 뷰어) | 구현(`crates/viewer/src/system_keys.rs`). 기본은 전체 화면에서만. 맥 호스트로 사용자 확인. Windows 호스트로는 확인 못 함 |
 | 눌린 채 남는 키 (Windows 뷰어) | 구현. 창이 키보드를 얻을 때의 가짜 눌림은 보내지 않음. 창이 맨 앞이 아니게 되면 모두 뗌. 단위 테스트 통과. 맥 호스트로 들어올 때의 키와 반복 입력은 확인, 보안 화면은 확인 못 함 |
 | 눌린 채 남는 키 (맥 호스트) | 재현 후 수정(`crates/host/src/input/mac.rs`의 `LetGo`, `restored`). macOS에서 수정 전후 측정, Windows 뷰어 → 맥 호스트 사용자 확인 |
