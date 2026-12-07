@@ -41,6 +41,8 @@ pub fn unit_queue() -> (SyncSender<AccessUnit>, Receiver<AccessUnit>) {
 pub struct Shared {
     /// Set from AuthOk; sessions without an authenticated Mac use physical key mapping.
     macos_host: AtomicBool,
+    /// Set from AuthOk: the host has let this viewer in.
+    authenticated: AtomicBool,
     /// The newest decoded picture. The decoder overwrites it: if the UI falls behind, stale
     /// pictures are skipped rather than queued.
     latest: Mutex<Option<Decoded>>,
@@ -60,6 +62,7 @@ impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             macos_host: AtomicBool::new(false),
+            authenticated: AtomicBool::new(false),
             latest: Mutex::new(None),
             clock_offset_us: AtomicI64::new(i64::MIN),
             keyframe_needed: AtomicBool::new(false),
@@ -75,6 +78,12 @@ impl Shared {
 
     pub fn set_host_os(&self, os: &str) {
         self.macos_host.store(os == "macos", Ordering::Relaxed);
+        self.authenticated.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host has let this viewer in.
+    pub fn authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Relaxed)
     }
 
     pub fn macos_host(&self) -> bool {

@@ -13,7 +13,7 @@
 //! than the keyboard's (the light does not change).
 
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::time::{Duration, Instant};
 
 use keycode::KeyMap;
@@ -68,6 +68,12 @@ const PIXELS_PER_NOTCH: f32 = 40.0;
 /// AppKit; this is that setting's default.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE: f64 = 4.0;
+/// How long the system is not believed about a flag this injector has said is held no longer.
+/// What the system says is held runs behind the events posted to it: read right after a
+/// modifier's release it still had the modifier 492 times in 500, for up to 3.3 ms (measured on
+/// macOS 26.7). The time is much longer than that, for a system that is busy, and costs nothing:
+/// the release itself already let go of the same modifier for anyone holding it at this Mac.
+const SETTLE: Duration = Duration::from_secs(1);
 /// The least time between two presses of the Hangul/English key that both count.
 const LANGUAGE_KEY_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -79,6 +85,22 @@ const VK_F13: u16 = 0x69;
 const VK_F14: u16 = 0x6b;
 const VK_F15: u16 = 0x71;
 const VK_HELP: u16 = 0x72;
+const VK_SPACE: u16 = 0x31;
+const VK_FUNCTION: u16 = 0x3f;
+
+/// The system's two shortcuts that change the input source, by their numbers in
+/// `AppleSymbolicHotKeys`: "select the previous input source" and "select the next source in
+/// the input menu".
+const HOTKEY_PREVIOUS_SOURCE: u32 = 60;
+const HOTKEY_NEXT_SOURCE: u32 = 61;
+/// The flags that say where a key is on the keyboard. No key holds them down.
+const PLACE_FLAGS: u64 = FLAG_NUMERIC_PAD | FLAG_FUNCTION;
+/// The flags a shortcut can ask for.
+const SHORTCUT_FLAGS: u64 = FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND | FLAG_NUMERIC_PAD | FLAG_FUNCTION;
+/// `kCFStringEncodingUTF8`.
+const ENCODING_UTF8: u32 = 0x0800_0100;
+/// `kCFNumberSInt64Type`.
+const NUMBER_INT64: isize = 4;
 
 const USB_CAPS_LOCK: u16 = 0x39;
 const USB_LANG1: u16 = 0x90;
@@ -108,13 +130,13 @@ extern "C" {
     ) -> *mut c_void;
     fn CGEventSetType(event: *mut c_void, event_type: u32);
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventGetFlags(event: *mut c_void) -> u64;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     #[cfg(test)]
     fn CGEventCreate(source: *mut c_void) -> *mut c_void;
     #[cfg(test)]
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
-    #[cfg(test)]
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
     #[cfg(test)]
     fn CGEventSourceKeyState(state_id: i32, virtual_key: u16) -> bool;
@@ -123,6 +145,19 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(object: *const c_void);
+    fn CFStringCreateWithCString(allocator: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+    fn CFPreferencesAppSynchronize(application: *const c_void) -> u8;
+    fn CFPreferencesCopyAppValue(key: *const c_void, application: *const c_void) -> *const c_void;
+    fn CFGetTypeID(object: *const c_void) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, number_type: isize, value: *mut c_void) -> u8;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
 }
 
 /// A `CGEventSource`, released when dropped.
@@ -155,7 +190,7 @@ fn post(event: *mut c_void, fill: impl FnOnce(*mut c_void)) {
 }
 
 /// Puts the modifiers the viewer holds on a mouse or wheel event, and leaves the event as the
-/// system made it when the viewer holds none.
+/// system made it when the viewer holds none, less the flags in `stale`.
 ///
 /// An injected event that says "no modifiers" is believed: the system then takes every modifier
 /// to be up, also one the person at this Mac is holding on its own keyboard (seen in a run: a
@@ -163,11 +198,182 @@ fn post(event: *mut c_void, fill: impl FnOnce(*mut c_void)) {
 /// sends, and each would let go of the local person's Shift or Command. An event left alone
 /// carries the modifiers the system knows of, the viewer's included.
 ///
+/// It also carries what the system has not caught up on. An event made right after the viewer
+/// let go of Command was made with Command 107 times in 200, and posted so, it put Command back
+/// for good: the system believed it, and the keys typed next were shortcuts (94 times in 200).
+/// `stale` is what this injector has just let go of, and is taken off.
+///
 /// # Safety
 /// `event` is a valid event.
-unsafe fn set_held_flags(event: *mut c_void, flags: u64) {
+unsafe fn set_held_flags(event: *mut c_void, flags: u64, stale: u64) {
     if flags != 0 {
         CGEventSetFlags(event, flags);
+        return;
+    }
+    let made = CGEventGetFlags(event);
+    if made & stale != 0 {
+        CGEventSetFlags(event, made & !stale);
+    }
+}
+
+/// The flags this injector has said are held no longer, while the system may still say they are.
+#[derive(Debug, Default)]
+struct LetGo {
+    flags: u64,
+    at: Option<Instant>,
+}
+
+impl LetGo {
+    /// These too, from `now`.
+    fn add(&mut self, flags: u64, now: Instant) {
+        self.flags = self.stale(now) | flags;
+        self.at = Some(now);
+    }
+
+    /// Held again: what the system says of them is what this injector says.
+    fn held(&mut self, flags: u64) {
+        self.flags &= !flags;
+    }
+
+    /// What the system is not believed about at `now`.
+    fn stale(&mut self, now: Instant) -> u64 {
+        if self.at.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE) {
+            self.flags = 0;
+        }
+        self.flags
+    }
+}
+
+/// What the system is told is held after an event that said more: what the viewer holds, and of
+/// what the system took to be held before, the part that can be believed and that no key holds.
+/// The rest of that is the person's at this Mac, or another program's.
+fn restored(own: u64, system: u64, stale: u64) -> u64 {
+    own | (system & !stale & !PLACE_FLAGS)
+}
+
+/// A Core Foundation object this code owns, released when dropped. It may be null.
+struct Owned(*const c_void);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn cf_string(text: &CStr) -> Owned {
+    Owned(unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), ENCODING_UTF8) })
+}
+
+/// What `dictionary` has under `key`, or null: also when it is not a dictionary at all. The
+/// value is the dictionary's, and lives as long as it.
+unsafe fn entry(dictionary: *const c_void, key: &CStr) -> *const c_void {
+    if dictionary.is_null() || CFGetTypeID(dictionary) != CFDictionaryGetTypeID() {
+        return std::ptr::null();
+    }
+    let key = cf_string(key);
+    if key.0.is_null() {
+        return std::ptr::null();
+    }
+    CFDictionaryGetValue(dictionary, key.0)
+}
+
+/// A number or a truth value of a property list, as a number.
+unsafe fn integer(value: *const c_void) -> Option<i64> {
+    if value.is_null() {
+        return None;
+    }
+    let kind = CFGetTypeID(value);
+    if kind == CFBooleanGetTypeID() {
+        return Some(CFBooleanGetValue(value) as i64);
+    }
+    if kind != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut number = 0i64;
+    (CFNumberGetValue(value, NUMBER_INT64, (&mut number as *mut i64).cast()) != 0).then_some(number)
+}
+
+/// A key and the flags it is pressed with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shortcut {
+    key: u16,
+    flags: u64,
+}
+
+/// What this Mac's user has made of one of the system's shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hotkey {
+    /// Never touched: it is as the system comes.
+    Unset,
+    /// Turned off, or left without a key.
+    Off,
+    On(Shortcut),
+}
+
+/// One entry of `AppleSymbolicHotKeys` as it was read: whether it is enabled, its key and its
+/// flags, each as far as the entry says. `None` for no entry.
+type HotkeyEntry = Option<(Option<i64>, Option<i64>, Option<i64>)>;
+
+fn hotkey(entry: HotkeyEntry) -> Hotkey {
+    let Some((enabled, key, flags)) = entry else { return Hotkey::Unset };
+    if enabled == Some(0) {
+        return Hotkey::Off;
+    }
+    // A shortcut without a key has 65535 here. Virtual key codes end at 127.
+    match (key.and_then(|k| u16::try_from(k).ok()).filter(|k| *k <= 0x7f), flags) {
+        (Some(key), Some(flags)) => Hotkey::On(Shortcut { key, flags: flags as u64 & SHORTCUT_FLAGS }),
+        _ => Hotkey::Off,
+    }
+}
+
+/// The shortcut to press for the other input source: the first of the two that is not turned
+/// off. One that was never touched is what the system comes with.
+fn source_shortcut(previous: Hotkey, next: Hotkey) -> Option<Shortcut> {
+    let defaults = [
+        Shortcut { key: VK_SPACE, flags: FLAG_CONTROL },
+        Shortcut { key: VK_SPACE, flags: FLAG_CONTROL | FLAG_OPTION },
+    ];
+    [previous, next].into_iter().zip(defaults).find_map(|(hotkey, default)| match hotkey {
+        Hotkey::On(shortcut) => Some(shortcut),
+        Hotkey::Unset => Some(default),
+        Hotkey::Off => None,
+    })
+}
+
+/// Reads one shortcut out of the table of them.
+unsafe fn hotkey_entry(table: *const c_void, number: u32) -> HotkeyEntry {
+    let name = CString::new(number.to_string()).ok()?;
+    let found = entry(table, &name);
+    if found.is_null() {
+        return None;
+    }
+    let parameters = entry(entry(found, c"value"), c"parameters");
+    let parameter = |index: isize| {
+        if parameters.is_null() || CFGetTypeID(parameters) != CFArrayGetTypeID() || CFArrayGetCount(parameters) <= index {
+            return None;
+        }
+        integer(CFArrayGetValueAtIndex(parameters, index))
+    };
+    // The parameters are a character, a virtual key code and the flags.
+    Some((integer(entry(found, c"enabled")), parameter(1), parameter(2)))
+}
+
+/// The shortcut this Mac's user changes the input source with, read anew each time: it is
+/// theirs to change while a viewer is connected. `None` when they have turned both off.
+fn input_source_shortcut() -> Option<Shortcut> {
+    let (application, key) = (cf_string(c"com.apple.symbolichotkeys"), cf_string(c"AppleSymbolicHotKeys"));
+    if application.0.is_null() || key.0.is_null() {
+        return source_shortcut(Hotkey::Unset, Hotkey::Unset);
+    }
+    unsafe {
+        CFPreferencesAppSynchronize(application.0);
+        let table = Owned(CFPreferencesCopyAppValue(key.0, application.0));
+        source_shortcut(
+            hotkey(hotkey_entry(table.0, HOTKEY_PREVIOUS_SOURCE)),
+            hotkey(hotkey_entry(table.0, HOTKEY_NEXT_SOURCE)),
+        )
     }
 }
 
@@ -293,6 +499,9 @@ pub struct MacInjector {
     click: Option<Click>,
     /// Scrolling smaller than one pixel, carried over to the next event.
     wheel_remainder: (f32, f32),
+    /// The modifiers the system was last told the viewer holds.
+    told: u64,
+    let_go: LetGo,
 }
 
 impl MacInjector {
@@ -317,6 +526,8 @@ impl MacInjector {
             position: None,
             click: None,
             wheel_remainder: (0.0, 0.0),
+            told: 0,
+            let_go: LetGo::default(),
         })
     }
 
@@ -326,12 +537,17 @@ impl MacInjector {
         held | if self.caps_lock { FLAG_CAPS_LOCK } else { 0 }
     }
 
+    /// What the system may still say is held though this injector has let go of it.
+    fn stale(&mut self) -> u64 {
+        self.let_go.stale(Instant::now()) & !self.flags()
+    }
+
     fn post_mouse(&mut self, event_type: u32, button: u32, position: CGPoint, clicks: i64) {
-        let flags = self.flags();
+        let (flags, stale) = (self.flags(), self.stale());
         let delta = self.position.map(|p| (position.x - p.x, position.y - p.y)).unwrap_or((0.0, 0.0));
         self.position = Some(position);
         post(unsafe { CGEventCreateMouseEvent(self.source.0, event_type, position, button) }, |event| unsafe {
-            set_held_flags(event, flags);
+            set_held_flags(event, flags, stale);
             CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, clicks);
             // Some programs follow the movement rather than the position.
             CGEventSetIntegerValueField(event, FIELD_DELTA_X, delta.0.round() as i64);
@@ -348,7 +564,55 @@ impl MacInjector {
         self.post_mouse(event_type, button, position, clicks);
     }
 
+    /// What the system takes to be held, before an event that says more than is held. It runs
+    /// behind what was posted: see [`restored`].
+    fn held_by_the_system() -> u64 {
+        unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) }
+    }
+
+    /// Tells the system what is held after an event that said more: what the viewer holds, and
+    /// what the system took to be held `before` as far as that can be believed. `said` is what
+    /// the event said beyond that.
+    ///
+    /// The system believes the flags of an injected key: after an arrow or F18 it takes the
+    /// function key to be held, and after a shortcut the shortcut's modifiers, until an event
+    /// says otherwise. Every event made in between, by this program or by another, is made
+    /// with them: the keys typed next arrived as function key and letter (seen in a run). A
+    /// keyboard sets these flags on the one event only.
+    ///
+    /// `before` is not taken as it is. With Command let go and an arrow let go right after it,
+    /// `before` still had Command, and putting that back left Command held with no key down
+    /// (89 times in 100). With Command pressed and an arrow right after it, `before` did not
+    /// have Command yet, and putting that back let go of it under the viewer's finger (98 times
+    /// in 100).
+    fn restore_flags(&mut self, before: u64, said: u64) {
+        let (own, stale) = (self.flags(), self.stale());
+        post(unsafe { CGEventCreateKeyboardEvent(self.source.0, VK_FUNCTION, false) }, |event| unsafe {
+            CGEventSetType(event, FLAGS_CHANGED);
+            CGEventSetFlags(event, restored(own, before, stale));
+        });
+        // The system catches up on this event too: one made right after it is still made with
+        // what the key said.
+        self.let_go.add(said & !own, Instant::now());
+    }
+
     fn post_key(&mut self, virtual_key: u16, down: bool, flags: u64, modifier: bool, repeat: bool) {
+        if modifier {
+            // `flags` is all the viewer holds from here on.
+            self.let_go.add(self.told & !flags, Instant::now());
+            self.let_go.held(flags);
+            self.told = flags;
+        }
+        let placed = !modifier && flags & PLACE_FLAGS != 0;
+        let before = if placed { Self::held_by_the_system() } else { 0 };
+        self.post_key_event(virtual_key, down, flags, modifier, repeat);
+        if placed {
+            self.restore_flags(before, flags & PLACE_FLAGS);
+        }
+    }
+
+    fn post_key_event(&mut self, virtual_key: u16, down: bool, flags: u64, modifier: bool, repeat: bool) {
+        let stale = self.stale();
         post(unsafe { CGEventCreateKeyboardEvent(self.source.0, virtual_key, down) }, |event| unsafe {
             if modifier {
                 // A modifier is not a key going down or up but the flags changing, and the
@@ -358,7 +622,7 @@ impl MacInjector {
             } else {
                 // Any other key goes like a mouse event: "no modifiers" would also let go of
                 // one the person at this Mac is holding.
-                set_held_flags(event, flags);
+                set_held_flags(event, flags, stale);
             }
             if repeat {
                 CGEventSetIntegerValueField(event, FIELD_AUTOREPEAT, 1);
@@ -366,8 +630,13 @@ impl MacInjector {
         });
     }
 
-    /// The Hangul/English key. It has no place on a Mac's keyboard: it is sent as the two keys of
-    /// a Japanese keyboard that choose the other and the Latin input source, in turn.
+    /// The Hangul/English key. It has no place on a Mac's keyboard: it is sent as the shortcut
+    /// this Mac's user changes the input source with, which is the same change by the same way
+    /// as when they press it themselves.
+    ///
+    /// Where they have turned those shortcuts off, it is sent as the two keys of a Japanese
+    /// keyboard that choose the other and the Latin input source, in turn. Those two are not
+    /// the first choice: on macOS 26.7 they changed nothing with the Korean input source.
     ///
     /// Each press is sent whole, pressed and released, and nothing is remembered as held. On
     /// Windows this key is reported going down and never coming up, so a viewer there sends no
@@ -383,6 +652,18 @@ impl MacInjector {
             return;
         }
         self.language_key_at = Some(now);
+        if let Some(shortcut) = input_source_shortcut() {
+            // With its own flags and no others: a shortcut is that key with exactly those, and
+            // what the viewer holds besides would make it another.
+            let before = Self::held_by_the_system();
+            for down in [true, false] {
+                post(unsafe { CGEventCreateKeyboardEvent(self.source.0, shortcut.key, down) }, |event| unsafe {
+                    CGEventSetFlags(event, shortcut.flags);
+                });
+            }
+            self.restore_flags(before, shortcut.flags);
+            return;
+        }
         self.language_key = next_language_key(self.language_key);
         let (key, flags) = (self.language_key, self.flags());
         self.post_key(key, true, flags, false, false);
@@ -444,13 +725,13 @@ impl Injector for MacInjector {
         if whole == (0.0, 0.0) {
             return;
         }
-        let flags = self.flags();
+        let (flags, stale) = (self.flags(), self.stale());
         // Up is positive for both. Sideways, Core Graphics counts to the left as positive and
         // the viewer to the right.
         let event = unsafe {
             CGEventCreateScrollWheelEvent2(self.source.0, SCROLL_UNIT_PIXEL, 2, whole.1 as i32, -(whole.0 as i32), 0)
         };
-        post(event, |event| unsafe { set_held_flags(event, flags) });
+        post(event, |event| unsafe { set_held_flags(event, flags, stale) });
     }
 
     fn key(&mut self, usb: u32, down: bool) {
@@ -542,6 +823,14 @@ mod tests {
         assert_eq!(virtual_key(KEY | 0x3a), Some(0x7a)); // F1
         assert_eq!(virtual_key(KEY | 0x45), Some(0x6f)); // F12
         assert_eq!(virtual_key(KEY | 0x58), Some(0x4c)); // Keypad Enter
+        assert_eq!(virtual_key(KEY | 0x4a), Some(0x73)); // Home
+        assert_eq!(virtual_key(KEY | 0x4d), Some(0x77)); // End
+        assert_eq!(virtual_key(KEY | 0x4b), Some(0x74)); // Page Up
+        assert_eq!(virtual_key(KEY | 0x4e), Some(0x79)); // Page Down
+        assert_eq!(virtual_key(KEY | 0x39), Some(VK_CAPS_LOCK));
+        assert_eq!(virtual_key(KEY | 0x49), Some(VK_HELP)); // Insert: where Help is
+        assert_eq!(virtual_key(KEY | 0x53), Some(0x47)); // Num Lock: Clear
+        assert_eq!(virtual_key(KEY | 0x65), Some(0x6e)); // The menu key
     }
 
     #[test]
@@ -572,6 +861,82 @@ mod tests {
         // Media keys are on another page, and are not keyboard events on a Mac.
         assert_eq!(virtual_key(0x0c_00cd), None);
         assert_eq!(virtual_key(0x0c_0004), None, "a usage of another page is not the letter with the same number");
+    }
+
+    #[test]
+    fn the_hangul_key_is_the_shortcut_for_the_other_input_source() {
+        let f18 = Shortcut { key: 0x4f, flags: FLAG_FUNCTION };
+        let control_space = Shortcut { key: VK_SPACE, flags: FLAG_CONTROL };
+        let control_option_space = Shortcut { key: VK_SPACE, flags: FLAG_CONTROL | FLAG_OPTION };
+
+        // As a Mac has them written down: enabled, the key and the flags.
+        assert_eq!(hotkey(Some((Some(1), Some(0x4f), Some(0x80_0000)))), Hotkey::On(f18));
+        assert_eq!(hotkey(Some((Some(1), Some(49), Some(0x4_0000)))), Hotkey::On(control_space));
+        assert_eq!(hotkey(Some((Some(0), Some(49), Some(0x4_0000)))), Hotkey::Off);
+        assert_eq!(hotkey(None), Hotkey::Unset);
+        // Nothing says it is off: it is on.
+        assert_eq!(hotkey(Some((None, Some(49), Some(0x4_0000)))), Hotkey::On(control_space));
+        // A shortcut that was left without a key, and one that does not say what it is.
+        assert_eq!(hotkey(Some((Some(1), Some(65535), Some(0)))), Hotkey::Off);
+        assert_eq!(hotkey(Some((Some(1), Some(-1), Some(0)))), Hotkey::Off);
+        assert_eq!(hotkey(Some((Some(1), None, None))), Hotkey::Off);
+        // Only the flags of modifiers are taken.
+        assert_eq!(hotkey(Some((Some(1), Some(49), Some(0x4_0000 | 0x101)))), Hotkey::On(control_space));
+
+        // The first of the two that is not off; one never touched is as the system comes.
+        assert_eq!(source_shortcut(Hotkey::On(f18), Hotkey::Unset), Some(f18));
+        assert_eq!(source_shortcut(Hotkey::Unset, Hotkey::Unset), Some(control_space));
+        assert_eq!(source_shortcut(Hotkey::Off, Hotkey::Unset), Some(control_option_space));
+        assert_eq!(source_shortcut(Hotkey::Off, Hotkey::On(f18)), Some(f18));
+        assert_eq!(source_shortcut(Hotkey::Off, Hotkey::Off), None);
+    }
+
+    #[test]
+    fn the_shortcuts_of_this_mac_can_be_read() {
+        // Whatever they are: reading them goes through a property list of unknown shape.
+        let shortcut = input_source_shortcut();
+        assert!(shortcut.is_none_or(|s| s.key <= 0x7f && s.flags & !SHORTCUT_FLAGS == 0), "{shortcut:?}");
+    }
+
+    /// The input source this Mac says is chosen.
+    fn selected_input_source() -> String {
+        let read = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.HIToolbox", "AppleSelectedInputSources"])
+            .output()
+            .expect("running defaults");
+        String::from_utf8_lossy(&read.stdout).into_owned()
+    }
+
+    #[test]
+    #[ignore = "changes the input source of this Mac and back, and needs the Accessibility permission"]
+    fn the_hangul_key_changes_the_input_source() {
+        let mut injector = MacInjector::new().expect("the Accessibility permission");
+        let before = selected_input_source();
+        injector.key(KEY | USB_LANG1 as u32, true);
+        std::thread::sleep(Duration::from_millis(700));
+        let changed = selected_input_source();
+        // No release is waited for: a viewer on Windows sends none.
+        injector.key(KEY | USB_LANG1 as u32, true);
+        std::thread::sleep(Duration::from_millis(700));
+        let back = selected_input_source();
+        assert_ne!(before, changed, "the first press changed nothing; the shortcut is {:?}", input_source_shortcut());
+        assert_eq!(before, back, "the second press did not come back");
+        // The shortcut's own modifiers are not left held: the keys typed next would be typed with them.
+        let held = unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) };
+        assert_eq!(held & SHORTCUT_FLAGS, 0, "{held:#x} is still held after the shortcut");
+    }
+
+    #[test]
+    #[ignore = "presses F13 on this Mac, and needs the Accessibility permission"]
+    fn a_key_leaves_the_flags_of_its_place_behind_on_no_other() {
+        let mut injector = MacInjector::new().expect("the Accessibility permission");
+        // Print Screen is F13 here, a key that says it is a function key.
+        for down in [true, false] {
+            injector.key(KEY | 0x46, down);
+            std::thread::sleep(Duration::from_millis(200));
+            let held = unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) };
+            assert_eq!(held & PLACE_FLAGS, 0, "the function key is taken to be held after F13 (down: {down})");
+        }
     }
 
     #[test]
@@ -711,6 +1076,169 @@ mod tests {
             flags & (FLAG_SHIFT | FLAG_CAPS_LOCK) == 0 && !down,
             "after an injector with Caps Lock on went: flags {flags:#x}, key down {down}"
         );
+    }
+
+    /// Every modifier, alone and with others, and with a key that carries the flags of its
+    /// place. Run like the tests above.
+    #[test]
+    #[ignore = "presses every modifier and F13 on this Mac, and needs the Accessibility permission"]
+    fn every_modifier_is_held_and_let_go_as_it_is_sent() {
+        assert!(crate::permissions::accessibility(), "{}", crate::permissions::ACCESSIBILITY_HELP);
+        const MODIFIERS: u64 = FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND | FLAG_CAPS_LOCK | PLACE_FLAGS;
+        let held = || {
+            std::thread::sleep(Duration::from_millis(120));
+            (unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) }) & MODIFIERS
+        };
+        let mut injector = MacInjector::new().unwrap();
+        let mut seen = Vec::new();
+
+        // Each of the eight, by itself.
+        let each = [
+            (0xe0, FLAG_CONTROL, 0x3b),
+            (0xe1, FLAG_SHIFT, 0x38),
+            (0xe2, FLAG_OPTION, 0x3a),
+            (0xe3, FLAG_COMMAND, 0x37),
+            (0xe4, FLAG_CONTROL, 0x3e),
+            (0xe5, FLAG_SHIFT, 0x3c),
+            (0xe6, FLAG_OPTION, 0x3d),
+            (0xe7, FLAG_COMMAND, 0x36),
+        ];
+        for (usage, flag, virtual_key) in each {
+            injector.key(KEY | usage, true);
+            let (down, key_down) = (held(), unsafe { CGEventSourceKeyState(SOURCE_HID_SYSTEM, virtual_key) });
+            injector.key(KEY | usage, false);
+            let (up, key_up) = (held(), unsafe { CGEventSourceKeyState(SOURCE_HID_SYSTEM, virtual_key) });
+            // The system keeps a key's own state for the left ones only: for a right one it says
+            // "not down" however the event is made (tried with and without the bit that says
+            // which side). Programs go by the flags, which are right for both.
+            let left = usage <= 0xe3;
+            seen.push((format!("{usage:#x} alone"), (down, key_down, up, key_up), (flag, left, 0, false)));
+        }
+
+        // Shift, then Command with it, then a key with the flags of its place (F13), then each
+        // let go in the order they were pressed.
+        let (shift, command, f13) = (KEY | 0xe1, KEY | 0xe3, KEY | 0x46);
+        let mut steps = Vec::new();
+        for (usb, down) in [(shift, true), (command, true), (f13, true), (f13, false), (shift, false), (command, false)] {
+            injector.key(usb, down);
+            steps.push(held());
+        }
+        let both = FLAG_SHIFT | FLAG_COMMAND;
+        drop(injector);
+        let after = held();
+
+        let wrong: Vec<_> = seen.iter().filter(|(_, got, expected)| got != expected).collect();
+        assert!(wrong.is_empty(), "flags and key state after the press, then after the release: {wrong:#x?}");
+        assert_eq!(steps, [FLAG_SHIFT, both, both, both, FLAG_COMMAND, 0], "Shift, Command, F13 down and up, Shift up, Command up");
+        assert_eq!(after, 0, "after the injector went");
+    }
+
+    #[test]
+    fn what_was_just_let_go_is_not_believed_of_the_system() {
+        let start = Instant::now();
+        let command = FLAG_COMMAND | 0x08;
+        let mut let_go = LetGo::default();
+        assert_eq!(let_go.stale(start), 0);
+
+        let_go.add(command, start);
+        assert_eq!(let_go.stale(start), command);
+        assert_eq!(let_go.stale(start + Duration::from_millis(900)), command);
+        // Another, a little later: both from then on.
+        let later = start + Duration::from_millis(900);
+        let_go.add(PLACE_FLAGS, later);
+        assert_eq!(let_go.stale(later + Duration::from_millis(900)), command | PLACE_FLAGS);
+        // Pressed again: what the system says of it is what this injector says.
+        let_go.held(command);
+        assert_eq!(let_go.stale(later), PLACE_FLAGS);
+        // The system has had its time.
+        assert_eq!(let_go.stale(later + SETTLE), 0);
+        let_go.add(FLAG_SHIFT, later + SETTLE * 2);
+        assert_eq!(let_go.stale(later + SETTLE * 2), FLAG_SHIFT, "what ran out does not come back with the next");
+        // A clock that went backwards is not a reason to panic.
+        assert_eq!(let_go.stale(start), FLAG_SHIFT);
+    }
+
+    #[test]
+    fn the_flags_put_back_after_a_key_are_the_viewers_and_what_can_be_believed() {
+        let command = FLAG_COMMAND | 0x08;
+        let arrow = FLAG_FUNCTION | FLAG_NUMERIC_PAD;
+        // Command let go and the arrow let go right after: the system still says Command.
+        assert_eq!(restored(0, command, command), 0);
+        // Command pressed and the arrow right after: the system does not say Command yet.
+        assert_eq!(restored(command, 0, 0), command);
+        // An arrow right after an arrow: the system still says what the first one said.
+        assert_eq!(restored(0, arrow, arrow), 0);
+        // The flags of a key's place are never put back, stale or not.
+        assert_eq!(restored(command, command | arrow, 0), command);
+        // Shift held at this Mac's own keyboard stays, with or without the viewer's Command.
+        assert_eq!(restored(0, FLAG_SHIFT | 0x02, command), FLAG_SHIFT | 0x02);
+        assert_eq!(restored(command, FLAG_SHIFT | 0x02, 0), command | FLAG_SHIFT | 0x02);
+    }
+
+    /// Command and a key with the flags of its place (F13), sent with no time between them, as
+    /// they arrive when the network delivers a viewer's keys in a bunch. Run like the tests
+    /// above, with no viewer connected and nobody at the keyboard: their events are made with
+    /// what the system says at that moment, Command included.
+    #[test]
+    #[ignore = "presses Command and F13 on this Mac many times, and needs the Accessibility permission"]
+    fn a_modifier_and_a_key_sent_at_once_leave_what_the_viewer_holds() {
+        assert!(crate::permissions::accessibility(), "{}", crate::permissions::ACCESSIBILITY_HELP);
+        let (command, f13) = (KEY | 0xe3, KEY | 0x46);
+        let held = || {
+            std::thread::sleep(Duration::from_millis(100));
+            (unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) }) & (FLAG_COMMAND | PLACE_FLAGS)
+        };
+        let mut injector = MacInjector::new().unwrap();
+        let rounds = 40;
+        let (mut left_held, mut lost, mut left_held_in_order) = (0, 0, 0);
+        for _ in 0..rounds {
+            // Command let go before the key is: before the fix, held on 89 times in 100.
+            for (usb, down) in [(command, true), (f13, true), (command, false), (f13, false)] {
+                injector.key(usb, down);
+            }
+            left_held += u32::from(held() != 0);
+            // The key right after Command: before the fix, Command was gone 98 times in 100.
+            injector.key(command, true);
+            injector.key(f13, true);
+            lost += u32::from(held() != FLAG_COMMAND);
+            injector.key(f13, false);
+            injector.key(command, false);
+            left_held_in_order += u32::from(held() != 0);
+        }
+        drop(injector);
+        assert_eq!(
+            (left_held, lost, left_held_in_order),
+            (0, 0, 0),
+            "in {rounds} rounds: held after Command was let go first, Command gone while held, held after the key was let go first"
+        );
+    }
+
+    /// A movement of the pointer right after Command is let go. It is left with the flags the
+    /// system made it with, which before the fix still had Command 107 times in 200 and left it
+    /// held 94 times. Run like the test above.
+    #[test]
+    #[ignore = "presses Command on this Mac many times, and needs the Accessibility permission"]
+    fn an_event_right_after_a_modifier_is_let_go_does_not_bring_it_back() {
+        assert!(crate::permissions::accessibility(), "{}", crate::permissions::ACCESSIBILITY_HELP);
+        let command = KEY | 0xe3;
+        let mut injector = MacInjector::new().unwrap();
+        let rounds = 60;
+        let mut left_held = 0;
+        for round in 0..rounds {
+            let at = pointer();
+            injector.key(command, true);
+            // Every other round the press has settled and only the release is fresh.
+            if round % 2 == 1 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            injector.key(command, false);
+            // To where the pointer is: nothing moves.
+            injector.post_mouse(MOUSE_MOVED, 0, at, 0);
+            std::thread::sleep(Duration::from_millis(100));
+            left_held += u32::from((unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) }) & FLAG_COMMAND != 0);
+        }
+        drop(injector);
+        assert_eq!(left_held, 0, "Command was held after the movement in {left_held} of {rounds} rounds");
     }
 
     #[test]

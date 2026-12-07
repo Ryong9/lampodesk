@@ -11,7 +11,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NativeKey, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use lampodesk_icon::Link;
@@ -23,6 +23,7 @@ use crate::overlay::{Action, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
 use crate::prefs::{self, Prefs};
 use crate::pipeline::Shared;
 use crate::render::{Overlay, Renderer};
+use crate::system_keys::{self, SystemKeys};
 
 /// Messages from the other threads to the window.
 pub enum UiEvent {
@@ -37,6 +38,8 @@ pub enum UiEvent {
     Transfer(TransferUpdate),
     /// The session is over; show the reason and close.
     Quit(String),
+    /// A key the viewer's system keeps for itself, taken from it for the remote machine.
+    SystemKey(system_keys::Taken),
 }
 
 /// Local input headed for the host.
@@ -101,7 +104,16 @@ struct App {
     pointer: Option<(f32, f32)>,
     /// Keys currently held, so they can be released if the window loses focus.
     held_keys: input::HeldKeys,
+    /// When to look next whether the window still has the keyboard, while something is held.
+    front_check_at: Option<Instant>,
     held_buttons: HashSet<i32>,
+    /// Takes the Windows key, Alt+Tab and the like from the system while the window has the
+    /// focus, so that they reach the remote machine too.
+    system_keys: SystemKeys,
+    /// Whether the window has the keyboard.
+    focused: bool,
+    /// What the window remembers between sessions.
+    prefs: Prefs,
     presented: u64,
     stats: Stats,
     stats_since: Instant,
@@ -131,6 +143,9 @@ struct App {
 
 /// The shortcut that enters and leaves full screen. It is chosen not to collide with anything
 /// the remote machine needs: `Esc`, in particular, belongs to the remote side.
+/// How often to look whether the window still has the keyboard, while something is held.
+const FRONT_CHECK_EVERY: Duration = Duration::from_millis(250);
+
 fn is_fullscreen_shortcut(modifiers: ModifiersState, key: PhysicalKey) -> bool {
     if cfg!(target_os = "macos") {
         modifiers.control_key() && modifiers.super_key() && key == PhysicalKey::Code(KeyCode::KeyF)
@@ -150,13 +165,26 @@ pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
     }
-    Ok(builder.build()?)
+    let event_loop = builder.build()?;
+    // winit asks Windows for the keyboard's raw input by default, for device events the viewer
+    // does not use. Windows does not call a low-level keyboard hook while the window in front
+    // belongs to a process that asked for that, and taking the system keys needs the hook
+    // exactly then: measured with winit's window in front, the hook saw nothing until raw
+    // input was turned off.
+    #[cfg(windows)]
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    Ok(event_loop)
 }
 
 /// Runs the window until it is closed. Returns the reason the session ended, if the session (not
 /// the user) ended it.
 pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>) -> anyhow::Result<Option<String>> {
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let system_keys = SystemKeys::new(move |key| {
+        let _ = proxy.send_event(UiEvent::SystemKey(key));
+    });
+    let prefs = options.prefs_path.as_deref().map(prefs::load).unwrap_or_default();
     let mut app = App {
         status: options.title.clone(),
         link: Link::Connecting,
@@ -167,7 +195,11 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         renderer: None,
         pointer: None,
         held_keys: input::HeldKeys::default(),
+        front_check_at: None,
         held_buttons: HashSet::new(),
+        system_keys,
+        focused: false,
+        prefs,
         presented: 0,
         stats: Stats::default(),
         stats_since: Instant::now(),
@@ -264,6 +296,7 @@ impl App {
             fullscreen: self.fullscreen,
             view_only: self.options.view_only,
             in_session: self.options.input.is_some(),
+            system_keys: cfg!(windows).then_some(self.prefs.system_keys),
         };
         let painted = overlay.paint(&window, &view);
         if let Some(renderer) = self.renderer.as_mut() {
@@ -285,7 +318,7 @@ impl App {
 
     /// Sleeps until the next event, or until the earliest time something asked to be woken at.
     fn schedule_wake(&self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(match [self.overlay_wake_at, self.test_restore_at].into_iter().flatten().min() {
+        event_loop.set_control_flow(match [self.overlay_wake_at, self.test_restore_at, self.front_check_at].into_iter().flatten().min() {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         });
@@ -322,6 +355,7 @@ impl App {
         window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
         self.fullscreen = on;
         window.request_redraw();
+        self.update_system_keys();
     }
 
     fn act(&mut self, event_loop: &ActiveEventLoop, action: Action) {
@@ -335,6 +369,7 @@ impl App {
                 // Let go of everything before the switch, or it would stay held on the host.
                 self.release_all();
                 self.options.view_only = !self.options.view_only;
+                self.update_system_keys();
                 if self.presented > 0 {
                     lampodesk_control::viewer_progress::ViewerProgress::Picture { view_only: self.options.view_only }.report();
                 }
@@ -350,17 +385,89 @@ impl App {
                     let _ = tx.send(Outgoing::CancelFile(id));
                 }
             }
+            Action::NextSystemKeys => {
+                self.prefs.system_keys = self.prefs.system_keys.next();
+                self.save_prefs();
+                self.update_system_keys();
+            }
             Action::HandleMoved(handle_at) => {
-                if let Some(path) = &self.options.prefs_path {
-                    if let Err(e) = prefs::save(path, &Prefs { handle_at }) {
-                        log::warn!("could not remember where the full-screen tab was left ({}): {e}", path.display());
-                    }
-                }
+                self.prefs.handle_at = handle_at;
+                self.save_prefs();
             }
         }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+
+    fn save_prefs(&self) {
+        if let Some(path) = &self.options.prefs_path {
+            if let Err(e) = prefs::save(path, &self.prefs) {
+                log::warn!("could not save the window's settings ({}): {e}", path.display());
+            }
+        }
+    }
+
+    /// Takes the keys the system keeps for itself while they can go to the remote machine:
+    /// the setting says so (by default, in full screen), the window has the keyboard, the host
+    /// has let this viewer in, and input is sent.
+    fn update_system_keys(&mut self) {
+        let Some(window) = &self.window else { return };
+        let on = self.prefs.system_keys.taken(self.fullscreen)
+            && self.focused
+            && self.shared.authenticated()
+            && self.options.input.is_some()
+            && !self.options.view_only;
+        self.system_keys.set(on, window);
+    }
+
+    /// A key taken from the system goes where the window's keys go.
+    fn system_key(&mut self, taken: system_keys::Taken) {
+        // Taken before the window lost the keyboard and only looked at now: the press would
+        // stay held on the host. A release ends what was sent, if anything was.
+        if taken.down && !self.system_keys.is_on() {
+            return;
+        }
+        if self.options.view_only {
+            return;
+        }
+        let Some(tx) = &self.options.input else { return };
+        let macos_host = self.shared.macos_host();
+        let unknown = Key::Unidentified(NativeKey::Unidentified);
+        let mut emit = |key| {
+            let _ = tx.send(Outgoing::Control(proto::Body::Key(key)));
+        };
+        // Alt of Alt+Tab, should the window not have been told of it yet.
+        for modifier in taken.held() {
+            let modifier = PhysicalKey::Code(modifier);
+            if !self.held_keys.holds(modifier) {
+                self.held_keys.update(modifier, &unknown, true, false, macos_host, &mut emit);
+            }
+        }
+        self.held_keys.update(PhysicalKey::Code(taken.key), &unknown, taken.down, taken.repeat, macos_host, &mut emit);
+    }
+
+    /// Starts looking every so often whether the window still has the keyboard, while the
+    /// host holds a key or a button for it.
+    fn watch_front(&mut self, event_loop: &ActiveEventLoop) {
+        let holding = !self.held_keys.is_empty() || !self.held_buttons.is_empty();
+        if cfg!(windows) && self.front_check_at.is_none() && holding {
+            self.front_check_at = Some(Instant::now() + FRONT_CHECK_EVERY);
+            self.schedule_wake(event_loop);
+        }
+    }
+
+    /// Lets go of everything held when another window, or the secure desktop, has the keyboard
+    /// and the window was not told it lost it. The releases went there; the host would keep
+    /// Ctrl, the Windows key or a mouse button held until pressed again.
+    fn check_front(&mut self, event_loop: &ActiveEventLoop) {
+        let in_front = self.window.as_ref().is_none_or(|window| system_keys::in_front(window));
+        if !in_front {
+            log::info!("the window no longer has the keyboard; letting go of what is held on the host");
+            self.release_all();
+        }
+        self.watch_front(event_loop);
+        self.schedule_wake(event_loop);
     }
 
     /// Files go out whether or not the window is view-only: that switch is about the mouse
@@ -568,8 +675,7 @@ impl ApplicationHandler<UiEvent> for App {
             // SAFETY: the window's own view, on the thread the window was made on.
             unsafe { lampodesk_icon::macos::roomy_title_bar(view) };
         }
-        let remembered = self.options.prefs_path.as_deref().map(prefs::load).unwrap_or_default();
-        self.overlay = Some(OverlayUi::new(&window, remembered.handle_at));
+        self.overlay = Some(OverlayUi::new(&window, self.prefs.handle_at));
         match Renderer::new(window.clone()) {
             Ok(renderer) => self.renderer = Some(renderer),
             Err(e) => {
@@ -582,9 +688,18 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if !matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            return;
+        }
+        let now = Instant::now();
+        if self.front_check_at.is_some_and(|at| now >= at) {
+            self.front_check_at = None;
+            self.check_front(event_loop);
+        }
         // A time something asked to be woken at has come: draw once, then sleep as usual.
-        // Whatever still needs waking asks again when it is drawn.
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        // Whatever still needs waking asks again when it is drawn. Looking at the window
+        // draws nothing.
+        if [self.overlay_wake_at, self.test_restore_at].into_iter().flatten().any(|at| now >= at) {
             self.overlay_wake_at = None;
             if self.test_restore_at.is_some_and(|at| Instant::now() >= at) {
                 self.test_restore_at = None;
@@ -634,9 +749,18 @@ impl ApplicationHandler<UiEvent> for App {
             }
             UiEvent::Quit(reason) => {
                 self.exit_reason = Some(reason);
+                self.focused = false;
+                self.update_system_keys();
                 event_loop.exit();
+                return;
+            }
+            UiEvent::SystemKey(taken) => {
+                self.system_key(taken);
+                self.watch_front(event_loop);
             }
         }
+        // The host may have let this viewer in.
+        self.update_system_keys();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -663,6 +787,8 @@ impl ApplicationHandler<UiEvent> for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.release_all();
+                self.focused = false;
+                self.update_system_keys();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -682,9 +808,13 @@ impl ApplicationHandler<UiEvent> for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.release_all();
-                self.modifiers = ModifiersState::empty();
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.release_all();
+                    self.modifiers = ModifiersState::empty();
+                }
+                self.update_system_keys();
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::DroppedFile(path) => self.send_file(path),
@@ -716,6 +846,7 @@ impl ApplicationHandler<UiEvent> for App {
                     return;
                 }
                 self.send(Outgoing::Control(proto::Body::MouseButton(proto::MouseButton { button, down, x, y })));
+                self.watch_front(event_loop);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.current_remote_position().is_none() { return; }
@@ -728,8 +859,16 @@ impl ApplicationHandler<UiEvent> for App {
                     self.send(Outgoing::Control(proto::Body::MouseWheel(proto::MouseWheel { dx, dy })));
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 let down = event.state == ElementState::Pressed;
+                // winit on Windows makes up a press for every key held when the window gets
+                // the keyboard. None is sent: to the host, no key is held when the window gets
+                // the keyboard, and one held then counts once pressed again. Its release could go
+                // elsewhere (to the Windows key's menu, or another window) and leave it held.
+                if down && is_synthetic {
+                    log::debug!("not sending {:?}: held before the window had the keyboard", event.physical_key);
+                    return;
+                }
                 // Handled here and not sent on; its release is dropped below because the press
                 // was never recorded as held.
                 if down && !event.repeat && is_fullscreen_shortcut(self.modifiers, event.physical_key) {
@@ -741,6 +880,7 @@ impl ApplicationHandler<UiEvent> for App {
                 self.held_keys.update(event.physical_key, &event.logical_key, down, event.repeat, self.shared.macos_host(), |key| {
                     let _ = tx.send(Outgoing::Control(proto::Body::Key(key)));
                 });
+                self.watch_front(event_loop);
             }
             _ => {}
         }
