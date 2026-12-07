@@ -23,6 +23,7 @@ use crate::overlay::{Action, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
 use crate::prefs::{self, Prefs};
 use crate::pipeline::Shared;
 use crate::render::{Overlay, Renderer};
+use crate::input_source::{self, InputSource};
 use crate::system_keys::{self, SystemKeys};
 
 /// Messages from the other threads to the window.
@@ -40,6 +41,8 @@ pub enum UiEvent {
     Quit(String),
     /// A key the viewer's system keeps for itself, taken from it for the remote machine.
     SystemKey(system_keys::Taken),
+    /// The system says this machine's input source changed, maybe for the second time.
+    InputSourceChanged,
 }
 
 /// Local input headed for the host.
@@ -110,6 +113,10 @@ struct App {
     /// Takes the Windows key, Alt+Tab and the like from the system while the window has the
     /// focus, so that they reach the remote machine too.
     system_keys: SystemKeys,
+    /// This machine's own input source: switching it is taken for the Hangul/English key.
+    input_source: InputSource,
+    /// Since when the window has had the keyboard.
+    focused_since: Option<Instant>,
     /// Whether the window has the keyboard.
     focused: bool,
     /// What the window remembers between sessions.
@@ -181,6 +188,10 @@ pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
 pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>) -> anyhow::Result<Option<String>> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    let told = proxy.clone();
+    let input_source = InputSource::watch(move || {
+        let _ = told.send_event(UiEvent::InputSourceChanged);
+    });
     let system_keys = SystemKeys::new(move |key| {
         let _ = proxy.send_event(UiEvent::SystemKey(key));
     });
@@ -198,6 +209,8 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         front_check_at: None,
         held_buttons: HashSet::new(),
         system_keys,
+        input_source,
+        focused_since: None,
         focused: false,
         prefs,
         presented: 0,
@@ -419,6 +432,25 @@ impl App {
             && self.options.input.is_some()
             && !self.options.view_only;
         self.system_keys.set(on, window);
+    }
+
+    /// This machine's input source changed: the key that does that never reaches the window,
+    /// so the change stands for it. See [`crate::input_source`].
+    fn input_source_changed(&mut self) {
+        // Asked whatever follows, so that what is seen stays what is.
+        if !self.input_source.changed() {
+            return;
+        }
+        let sends_input = self.shared.authenticated() && !self.options.view_only;
+        let focused_for = self.focused_since.filter(|_| self.focused).map(|since| since.elapsed());
+        let Some(tx) = self.options.input.as_ref().filter(|_| input_source::passed_on(focused_for, sends_input)) else {
+            return;
+        };
+        log::debug!("this machine's input source changed: sending the Hangul/English key");
+        // Pressed and let go: every press is a switch, and nothing is left held.
+        for down in [true, false] {
+            let _ = tx.send(Outgoing::Control(proto::Body::Key(proto::Key { usb: input::USB_LANG1, down })));
+        }
     }
 
     /// A key taken from the system goes where the window's keys go.
@@ -758,6 +790,7 @@ impl ApplicationHandler<UiEvent> for App {
                 self.system_key(taken);
                 self.watch_front(event_loop);
             }
+            UiEvent::InputSourceChanged => self.input_source_changed(),
         }
         // The host may have let this viewer in.
         self.update_system_keys();
@@ -810,6 +843,10 @@ impl ApplicationHandler<UiEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                self.focused_since = focused.then(Instant::now);
+                // Whatever the input source became while the keyboard was elsewhere is where
+                // things stand, and not a key pressed here.
+                self.input_source.changed();
                 if !focused {
                     self.release_all();
                     self.modifiers = ModifiersState::empty();

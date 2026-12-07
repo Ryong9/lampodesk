@@ -43,7 +43,7 @@ pub fn usb_code(key: PhysicalKey) -> Option<u32> {
     Some(((page as u32) << 16) | map.usb as u32)
 }
 
-const USB_LANG1: u32 = 0x07_0090;
+pub const USB_LANG1: u32 = 0x07_0090;
 const USB_LANG2: u32 = 0x07_0091;
 
 /// The Hangul/English and Hanja keys.

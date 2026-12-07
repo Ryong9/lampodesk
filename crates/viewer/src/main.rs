@@ -5,6 +5,7 @@ mod cursor;
 mod decode;
 mod icon;
 mod input;
+mod input_source;
 mod overlay;
 mod pipeline;
 mod prefs;
