@@ -13,7 +13,7 @@
 //! than the keyboard's (the light does not change).
 
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::time::{Duration, Instant};
 
 use keycode::KeyMap;
@@ -79,6 +79,22 @@ const VK_F13: u16 = 0x69;
 const VK_F14: u16 = 0x6b;
 const VK_F15: u16 = 0x71;
 const VK_HELP: u16 = 0x72;
+const VK_SPACE: u16 = 0x31;
+const VK_FUNCTION: u16 = 0x3f;
+
+/// The system's two shortcuts that change the input source, by their numbers in
+/// `AppleSymbolicHotKeys`: "select the previous input source" and "select the next source in
+/// the input menu".
+const HOTKEY_PREVIOUS_SOURCE: u32 = 60;
+const HOTKEY_NEXT_SOURCE: u32 = 61;
+/// The flags that say where a key is on the keyboard. No key holds them down.
+const PLACE_FLAGS: u64 = FLAG_NUMERIC_PAD | FLAG_FUNCTION;
+/// The flags a shortcut can ask for.
+const SHORTCUT_FLAGS: u64 = FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND | FLAG_NUMERIC_PAD | FLAG_FUNCTION;
+/// `kCFStringEncodingUTF8`.
+const ENCODING_UTF8: u32 = 0x0800_0100;
+/// `kCFNumberSInt64Type`.
+const NUMBER_INT64: isize = 4;
 
 const USB_CAPS_LOCK: u16 = 0x39;
 const USB_LANG1: u16 = 0x90;
@@ -114,7 +130,6 @@ extern "C" {
     fn CGEventCreate(source: *mut c_void) -> *mut c_void;
     #[cfg(test)]
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
-    #[cfg(test)]
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
     #[cfg(test)]
     fn CGEventSourceKeyState(state_id: i32, virtual_key: u16) -> bool;
@@ -123,6 +138,19 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(object: *const c_void);
+    fn CFStringCreateWithCString(allocator: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+    fn CFPreferencesAppSynchronize(application: *const c_void) -> u8;
+    fn CFPreferencesCopyAppValue(key: *const c_void, application: *const c_void) -> *const c_void;
+    fn CFGetTypeID(object: *const c_void) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, number_type: isize, value: *mut c_void) -> u8;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
 }
 
 /// A `CGEventSource`, released when dropped.
@@ -168,6 +196,132 @@ fn post(event: *mut c_void, fill: impl FnOnce(*mut c_void)) {
 unsafe fn set_held_flags(event: *mut c_void, flags: u64) {
     if flags != 0 {
         CGEventSetFlags(event, flags);
+    }
+}
+
+/// A Core Foundation object this code owns, released when dropped. It may be null.
+struct Owned(*const c_void);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn cf_string(text: &CStr) -> Owned {
+    Owned(unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), ENCODING_UTF8) })
+}
+
+/// What `dictionary` has under `key`, or null: also when it is not a dictionary at all. The
+/// value is the dictionary's, and lives as long as it.
+unsafe fn entry(dictionary: *const c_void, key: &CStr) -> *const c_void {
+    if dictionary.is_null() || CFGetTypeID(dictionary) != CFDictionaryGetTypeID() {
+        return std::ptr::null();
+    }
+    let key = cf_string(key);
+    if key.0.is_null() {
+        return std::ptr::null();
+    }
+    CFDictionaryGetValue(dictionary, key.0)
+}
+
+/// A number or a truth value of a property list, as a number.
+unsafe fn integer(value: *const c_void) -> Option<i64> {
+    if value.is_null() {
+        return None;
+    }
+    let kind = CFGetTypeID(value);
+    if kind == CFBooleanGetTypeID() {
+        return Some(CFBooleanGetValue(value) as i64);
+    }
+    if kind != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut number = 0i64;
+    (CFNumberGetValue(value, NUMBER_INT64, (&mut number as *mut i64).cast()) != 0).then_some(number)
+}
+
+/// A key and the flags it is pressed with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shortcut {
+    key: u16,
+    flags: u64,
+}
+
+/// What this Mac's user has made of one of the system's shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hotkey {
+    /// Never touched: it is as the system comes.
+    Unset,
+    /// Turned off, or left without a key.
+    Off,
+    On(Shortcut),
+}
+
+/// One entry of `AppleSymbolicHotKeys` as it was read: whether it is enabled, its key and its
+/// flags, each as far as the entry says. `None` for no entry.
+type HotkeyEntry = Option<(Option<i64>, Option<i64>, Option<i64>)>;
+
+fn hotkey(entry: HotkeyEntry) -> Hotkey {
+    let Some((enabled, key, flags)) = entry else { return Hotkey::Unset };
+    if enabled == Some(0) {
+        return Hotkey::Off;
+    }
+    // A shortcut without a key has 65535 here. Virtual key codes end at 127.
+    match (key.and_then(|k| u16::try_from(k).ok()).filter(|k| *k <= 0x7f), flags) {
+        (Some(key), Some(flags)) => Hotkey::On(Shortcut { key, flags: flags as u64 & SHORTCUT_FLAGS }),
+        _ => Hotkey::Off,
+    }
+}
+
+/// The shortcut to press for the other input source: the first of the two that is not turned
+/// off. One that was never touched is what the system comes with.
+fn source_shortcut(previous: Hotkey, next: Hotkey) -> Option<Shortcut> {
+    let defaults = [
+        Shortcut { key: VK_SPACE, flags: FLAG_CONTROL },
+        Shortcut { key: VK_SPACE, flags: FLAG_CONTROL | FLAG_OPTION },
+    ];
+    [previous, next].into_iter().zip(defaults).find_map(|(hotkey, default)| match hotkey {
+        Hotkey::On(shortcut) => Some(shortcut),
+        Hotkey::Unset => Some(default),
+        Hotkey::Off => None,
+    })
+}
+
+/// Reads one shortcut out of the table of them.
+unsafe fn hotkey_entry(table: *const c_void, number: u32) -> HotkeyEntry {
+    let name = CString::new(number.to_string()).ok()?;
+    let found = entry(table, &name);
+    if found.is_null() {
+        return None;
+    }
+    let parameters = entry(entry(found, c"value"), c"parameters");
+    let parameter = |index: isize| {
+        if parameters.is_null() || CFGetTypeID(parameters) != CFArrayGetTypeID() || CFArrayGetCount(parameters) <= index {
+            return None;
+        }
+        integer(CFArrayGetValueAtIndex(parameters, index))
+    };
+    // The parameters are a character, a virtual key code and the flags.
+    Some((integer(entry(found, c"enabled")), parameter(1), parameter(2)))
+}
+
+/// The shortcut this Mac's user changes the input source with, read anew each time: it is
+/// theirs to change while a viewer is connected. `None` when they have turned both off.
+fn input_source_shortcut() -> Option<Shortcut> {
+    let (application, key) = (cf_string(c"com.apple.symbolichotkeys"), cf_string(c"AppleSymbolicHotKeys"));
+    if application.0.is_null() || key.0.is_null() {
+        return source_shortcut(Hotkey::Unset, Hotkey::Unset);
+    }
+    unsafe {
+        CFPreferencesAppSynchronize(application.0);
+        let table = Owned(CFPreferencesCopyAppValue(key.0, application.0));
+        source_shortcut(
+            hotkey(hotkey_entry(table.0, HOTKEY_PREVIOUS_SOURCE)),
+            hotkey(hotkey_entry(table.0, HOTKEY_NEXT_SOURCE)),
+        )
     }
 }
 
@@ -348,7 +502,35 @@ impl MacInjector {
         self.post_mouse(event_type, button, position, clicks);
     }
 
+    /// What the system takes to be held, before an event that says more than is held.
+    fn held_by_the_system() -> u64 {
+        unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) }
+    }
+
+    /// Puts what the system takes to be held back to `before`, less the flags of a key's place.
+    ///
+    /// The system believes the flags of an injected key: after an arrow or F18 it takes the
+    /// function key to be held, and after a shortcut the shortcut's modifiers, until an event
+    /// says otherwise. Every event made in between, by this program or by another, is made
+    /// with them: the keys typed next arrived as function key and letter (seen in a run). A
+    /// keyboard sets these flags on the one event only.
+    fn restore_flags(&mut self, before: u64) {
+        post(unsafe { CGEventCreateKeyboardEvent(self.source.0, VK_FUNCTION, false) }, |event| unsafe {
+            CGEventSetType(event, FLAGS_CHANGED);
+            CGEventSetFlags(event, before & !PLACE_FLAGS);
+        });
+    }
+
     fn post_key(&mut self, virtual_key: u16, down: bool, flags: u64, modifier: bool, repeat: bool) {
+        let placed = !modifier && flags & PLACE_FLAGS != 0;
+        let before = if placed { Self::held_by_the_system() } else { 0 };
+        self.post_key_event(virtual_key, down, flags, modifier, repeat);
+        if placed {
+            self.restore_flags(before);
+        }
+    }
+
+    fn post_key_event(&mut self, virtual_key: u16, down: bool, flags: u64, modifier: bool, repeat: bool) {
         post(unsafe { CGEventCreateKeyboardEvent(self.source.0, virtual_key, down) }, |event| unsafe {
             if modifier {
                 // A modifier is not a key going down or up but the flags changing, and the
@@ -366,8 +548,13 @@ impl MacInjector {
         });
     }
 
-    /// The Hangul/English key. It has no place on a Mac's keyboard: it is sent as the two keys of
-    /// a Japanese keyboard that choose the other and the Latin input source, in turn.
+    /// The Hangul/English key. It has no place on a Mac's keyboard: it is sent as the shortcut
+    /// this Mac's user changes the input source with, which is the same change by the same way
+    /// as when they press it themselves.
+    ///
+    /// Where they have turned those shortcuts off, it is sent as the two keys of a Japanese
+    /// keyboard that choose the other and the Latin input source, in turn. Those two are not
+    /// the first choice: on macOS 26.7 they changed nothing with the Korean input source.
     ///
     /// Each press is sent whole, pressed and released, and nothing is remembered as held. On
     /// Windows this key is reported going down and never coming up, so a viewer there sends no
@@ -383,6 +570,18 @@ impl MacInjector {
             return;
         }
         self.language_key_at = Some(now);
+        if let Some(shortcut) = input_source_shortcut() {
+            // With its own flags and no others: a shortcut is that key with exactly those, and
+            // what the viewer holds besides would make it another.
+            let before = Self::held_by_the_system();
+            for down in [true, false] {
+                post(unsafe { CGEventCreateKeyboardEvent(self.source.0, shortcut.key, down) }, |event| unsafe {
+                    CGEventSetFlags(event, shortcut.flags);
+                });
+            }
+            self.restore_flags(before);
+            return;
+        }
         self.language_key = next_language_key(self.language_key);
         let (key, flags) = (self.language_key, self.flags());
         self.post_key(key, true, flags, false, false);
@@ -572,6 +771,82 @@ mod tests {
         // Media keys are on another page, and are not keyboard events on a Mac.
         assert_eq!(virtual_key(0x0c_00cd), None);
         assert_eq!(virtual_key(0x0c_0004), None, "a usage of another page is not the letter with the same number");
+    }
+
+    #[test]
+    fn the_hangul_key_is_the_shortcut_for_the_other_input_source() {
+        let f18 = Shortcut { key: 0x4f, flags: FLAG_FUNCTION };
+        let control_space = Shortcut { key: VK_SPACE, flags: FLAG_CONTROL };
+        let control_option_space = Shortcut { key: VK_SPACE, flags: FLAG_CONTROL | FLAG_OPTION };
+
+        // As a Mac has them written down: enabled, the key and the flags.
+        assert_eq!(hotkey(Some((Some(1), Some(0x4f), Some(0x80_0000)))), Hotkey::On(f18));
+        assert_eq!(hotkey(Some((Some(1), Some(49), Some(0x4_0000)))), Hotkey::On(control_space));
+        assert_eq!(hotkey(Some((Some(0), Some(49), Some(0x4_0000)))), Hotkey::Off);
+        assert_eq!(hotkey(None), Hotkey::Unset);
+        // Nothing says it is off: it is on.
+        assert_eq!(hotkey(Some((None, Some(49), Some(0x4_0000)))), Hotkey::On(control_space));
+        // A shortcut that was left without a key, and one that does not say what it is.
+        assert_eq!(hotkey(Some((Some(1), Some(65535), Some(0)))), Hotkey::Off);
+        assert_eq!(hotkey(Some((Some(1), Some(-1), Some(0)))), Hotkey::Off);
+        assert_eq!(hotkey(Some((Some(1), None, None))), Hotkey::Off);
+        // Only the flags of modifiers are taken.
+        assert_eq!(hotkey(Some((Some(1), Some(49), Some(0x4_0000 | 0x101)))), Hotkey::On(control_space));
+
+        // The first of the two that is not off; one never touched is as the system comes.
+        assert_eq!(source_shortcut(Hotkey::On(f18), Hotkey::Unset), Some(f18));
+        assert_eq!(source_shortcut(Hotkey::Unset, Hotkey::Unset), Some(control_space));
+        assert_eq!(source_shortcut(Hotkey::Off, Hotkey::Unset), Some(control_option_space));
+        assert_eq!(source_shortcut(Hotkey::Off, Hotkey::On(f18)), Some(f18));
+        assert_eq!(source_shortcut(Hotkey::Off, Hotkey::Off), None);
+    }
+
+    #[test]
+    fn the_shortcuts_of_this_mac_can_be_read() {
+        // Whatever they are: reading them goes through a property list of unknown shape.
+        let shortcut = input_source_shortcut();
+        assert!(shortcut.is_none_or(|s| s.key <= 0x7f && s.flags & !SHORTCUT_FLAGS == 0), "{shortcut:?}");
+    }
+
+    /// The input source this Mac says is chosen.
+    fn selected_input_source() -> String {
+        let read = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.HIToolbox", "AppleSelectedInputSources"])
+            .output()
+            .expect("running defaults");
+        String::from_utf8_lossy(&read.stdout).into_owned()
+    }
+
+    #[test]
+    #[ignore = "changes the input source of this Mac and back, and needs the Accessibility permission"]
+    fn the_hangul_key_changes_the_input_source() {
+        let mut injector = MacInjector::new().expect("the Accessibility permission");
+        let before = selected_input_source();
+        injector.key(KEY | USB_LANG1 as u32, true);
+        std::thread::sleep(Duration::from_millis(700));
+        let changed = selected_input_source();
+        // No release is waited for: a viewer on Windows sends none.
+        injector.key(KEY | USB_LANG1 as u32, true);
+        std::thread::sleep(Duration::from_millis(700));
+        let back = selected_input_source();
+        assert_ne!(before, changed, "the first press changed nothing; the shortcut is {:?}", input_source_shortcut());
+        assert_eq!(before, back, "the second press did not come back");
+        // The shortcut's own modifiers are not left held: the keys typed next would be typed with them.
+        let held = unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) };
+        assert_eq!(held & SHORTCUT_FLAGS, 0, "{held:#x} is still held after the shortcut");
+    }
+
+    #[test]
+    #[ignore = "presses F13 on this Mac, and needs the Accessibility permission"]
+    fn a_key_leaves_the_flags_of_its_place_behind_on_no_other() {
+        let mut injector = MacInjector::new().expect("the Accessibility permission");
+        // Print Screen is F13 here, a key that says it is a function key.
+        for down in [true, false] {
+            injector.key(KEY | 0x46, down);
+            std::thread::sleep(Duration::from_millis(200));
+            let held = unsafe { CGEventSourceFlagsState(SOURCE_HID_SYSTEM) };
+            assert_eq!(held & PLACE_FLAGS, 0, "the function key is taken to be held after F13 (down: {down})");
+        }
     }
 
     #[test]
