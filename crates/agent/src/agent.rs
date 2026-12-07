@@ -31,6 +31,8 @@ pub struct Agent {
     shutdown: tokio::sync::Notify,
     /// This agent runs with administrator rights. See [`Agent::admit`] for what that changes.
     elevated: bool,
+    /// Whether this is the agent of the Windows service, which runs as SYSTEM.
+    mode: Mode,
 }
 
 struct Inner {
@@ -95,11 +97,17 @@ impl Agent {
     /// if it was on when the agent last ran.
     #[cfg(test)]
     pub fn open(config_path: &Path, backend: Box<dyn HostBackend>) -> Result<Arc<Self>> {
-        Self::open_as(config_path, backend, false)
+        Self::open_in(config_path, backend, false, Mode::User)
     }
 
     /// [`Agent::open`] for an agent that runs with administrator rights, or not.
+    #[cfg(test)]
     pub fn open_as(config_path: &Path, backend: Box<dyn HostBackend>, elevated: bool) -> Result<Arc<Self>> {
+        Self::open_in(config_path, backend, elevated, Mode::User)
+    }
+
+    /// [`Agent::open_as`] for an agent that is the Windows service's ([`Mode::Service`]), or not.
+    pub fn open_in(config_path: &Path, backend: Box<dyn HostBackend>, elevated: bool, mode: Mode) -> Result<Arc<Self>> {
         let mut config = Config::load(config_path)?;
         config.check_host_password()?;
         if config.ensure_host_identity() {
@@ -125,6 +133,7 @@ impl Agent {
                 history,
             }),
             elevated,
+            mode,
         });
         if resume {
             agent.begin();
@@ -165,7 +174,7 @@ impl Agent {
             sessions: inner.sessions.clone(),
             consent_requests: inner.consents.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            mode: Mode::User,
+            mode: self.mode,
             elevated: self.elevated,
         }
     }
@@ -179,6 +188,12 @@ impl Agent {
         if self.elevated && config.host.allow_file_transfer {
             log::info!("receiving files is off while the agent runs with administrator rights");
             config.host.allow_file_transfer = false;
+        }
+        // As SYSTEM the clipboard would be read and written on the lock screen too, and before
+        // anybody has signed in. It waits until it is limited to the signed-in user's desktop.
+        if self.mode == Mode::Service && config.host.allow_clipboard {
+            log::info!("the clipboard is off in the service for now");
+            config.host.allow_clipboard = false;
         }
         config
     }
@@ -474,7 +489,7 @@ impl Agent {
 #[async_trait::async_trait]
 impl Handler for Agent {
     fn hello(&self) -> HelloReply {
-        HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: Mode::User }
+        HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: self.mode }
     }
 
     /// An elevated agent hands viewers the keyboard and mouse of windows that run as

@@ -38,7 +38,8 @@ windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_Registry",
-    # Starting the agent as administrator.
+    # Starting the agent as administrator, and waiting for it to install the service.
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

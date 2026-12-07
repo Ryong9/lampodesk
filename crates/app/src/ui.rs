@@ -190,6 +190,10 @@ pub struct Controller {
     /// Set once the agent has been looked at after the window opened, to bring an agent with
     /// normal rights up to the switch then and only then.
     opened_checked: bool,
+    /// The Windows service being installed or removed, and then whether it was (false when the
+    /// user said no to Windows' prompt) or why not.
+    service_change: Option<(launch::ServiceChange, Receiver<Result<bool, String>>)>,
+    service_note: Option<Note>,
 }
 
 /// What an agent is started for. A no to Windows' prompt for administrator rights means
@@ -259,6 +263,8 @@ impl Controller {
             rights_note: None,
             want_admin: launch::wants_administrator(),
             opened_checked: false,
+            service_change: None,
+            service_note: None,
         }
     }
 
@@ -549,6 +555,11 @@ impl Controller {
             self.agent_started_once = true;
             return;
         }
+        // The service starts its own; one of this user's would be a second. Nor while the
+        // service is being installed or removed.
+        if snapshot.service_installed || self.service_change.is_some() {
+            return;
+        }
         // Not known yet: the first attempt to reach it has not come back. Or one is being
         // started already, with Windows perhaps still asking.
         if snapshot.problem.is_none() || self.restart.is_some() {
@@ -619,7 +630,7 @@ impl Controller {
                     }
                 }
             }
-            if autostart::supported() {
+            if autostart::supported() && !snapshot.service_installed {
                 ui.add_space(6.0);
                 let mut on = self.autostart;
                 if ui.checkbox(&mut on, self.t("로그인할 때 에이전트 자동 시작", "Start the agent at login")).changed() {
@@ -747,6 +758,7 @@ impl eframe::App for Controller {
         let snapshot = self.link.snapshot();
         // Here rather than in `ui`: the window may sit hidden behind the tray icon.
         self.watch_restart();
+        self.watch_service_change(ctx);
         self.check_opened(ctx, &snapshot);
         self.keep_agent(ctx, &snapshot);
         self.announce_sessions(&snapshot);
@@ -1114,6 +1126,19 @@ impl Controller {
     }
 
     fn no_agent(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        if snapshot.service_installed {
+            card(ui, |ui| {
+                ui.label(RichText::new(self.t("서비스의 에이전트에 연결하지 못했습니다", "The service's agent cannot be reached")).strong());
+                ui.label(self.t(
+                    "이 PC는 Windows 서비스가 공유합니다. 서비스가 시작되는 중이면 잠시 뒤 연결됩니다. 계속 연결되지 않으면 서비스 관리자(services.msc)에서 lampodesk 서비스가 실행 중인지 확인하세요.",
+                    "The Windows service shares this machine. If it is starting, this window connects in a moment. If it does not, check in services.msc that the lampodesk service runs.",
+                ));
+                if let Some(problem) = &snapshot.problem {
+                    muted(ui, problem);
+                }
+            });
+            return;
+        }
         card(ui, |ui| {
             ui.label(RichText::new(self.t("에이전트가 실행되고 있지 않습니다", "The agent is not running")).strong());
             ui.label(self.t(
@@ -1266,6 +1291,10 @@ impl Controller {
             });
             ui.add_space(6.0);
             self.agent_card(ui, snapshot);
+            if cfg!(windows) {
+                ui.add_space(6.0);
+                self.service_card(ui, snapshot);
+            }
             return;
         };
         let in_session = snapshot.status.as_ref().is_some_and(|s| !s.sessions.is_empty());
@@ -1413,9 +1442,105 @@ impl Controller {
         self.agent_card(ui, snapshot);
 
         if cfg!(windows) {
-            if let Some(status) = snapshot.status.as_ref().filter(|s| s.host_supported) {
+            ui.add_space(6.0);
+            self.service_card(ui, snapshot);
+            // The service's agent runs as SYSTEM: the switch has nothing to say about it.
+            if let Some(status) = snapshot.status.as_ref().filter(|s| s.host_supported && !service) {
                 ui.add_space(6.0);
                 self.rights(ui, status);
+            }
+        }
+    }
+
+    /// Installing and removing the Windows service, which shares this PC from Windows' start on,
+    /// the lock screen and sign-in included.
+    fn service_card(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        card(ui, |ui| {
+            let busy = self.service_change.is_some();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(self.t("Windows 서비스", "Windows service")).strong().size(17.0));
+                if snapshot.service_installed {
+                    pill(ui, self.t("설치됨", "Installed"), ACCENT_TINT, ACCENT_DEEP);
+                } else {
+                    pill(ui, self.t("설치 안 됨", "Not installed"), QUIET_TINT, MUTED);
+                }
+            });
+            if snapshot.service_installed {
+                ui.label(self.t(
+                    "서비스가 이 PC를 공유합니다. 잠금 화면과 로그인 화면도 보이고, 재부팅한 뒤 로그인하기 전에도 접속을 받습니다.",
+                    "The service shares this machine: the lock screen and sign-in show too, and connections are taken after a restart before anybody signs in.",
+                ));
+                muted(ui, self.t(
+                    "제거하면 이 PC의 ID와 비밀번호가 이 사용자의 에이전트로 돌아오고, 에이전트를 이 사용자 권한으로 다시 시작합니다. Windows가 관리자 권한을 한 번 묻습니다.",
+                    "Removing it hands this machine's ID and password back to this user's agent, which starts again with this user's rights. Windows asks once for administrator rights.",
+                ));
+                if ui.add_enabled(!busy, quiet(self.t("서비스 제거", "Remove the service"))).clicked() {
+                    self.begin_service_change(launch::ServiceChange::Uninstall, ui.ctx());
+                }
+            } else {
+                ui.label(self.t(
+                    "설치하면 잠금 화면과 로그인 화면도 원격으로 보고 입력할 수 있고, 재부팅한 뒤 로그인하기 전에도 접속을 받습니다.",
+                    "Installed, it shows the lock screen and sign-in to viewers, who can type there, and takes connections after a restart before anybody signs in.",
+                ));
+                muted(ui, self.t(
+                    "이 PC의 ID와 비밀번호는 그대로 서비스로 옮겨 갑니다. 서비스는 SYSTEM 권한으로 실행되어, 접속한 뷰어가 로그인 화면과 관리자 권한 창까지 조작할 수 있습니다. Windows가 관리자 권한을 한 번 묻습니다.",
+                    "This machine's ID and password move to the service as they are. The service runs as SYSTEM: a connected viewer can use the sign-in screen and windows opened as administrator. Windows asks once for administrator rights.",
+                ));
+                if ui.add_enabled(!busy, primary(self.t("서비스로 설치", "Install the service"))).clicked() {
+                    self.begin_service_change(launch::ServiceChange::Install, ui.ctx());
+                }
+            }
+            if busy {
+                muted(ui, self.t("Windows의 확인과 설치를 기다리는 중입니다.", "Waiting for Windows to confirm, and for the change."));
+            }
+            show_note(ui, &self.service_note);
+        });
+    }
+
+    /// Installs or removes the service off this thread: Windows asks first, and the agent that
+    /// does it is waited for.
+    fn begin_service_change(&mut self, change: launch::ServiceChange, ctx: &egui::Context) {
+        let (done, outcome) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let started = std::thread::Builder::new().name("service-change".into()).spawn(move || {
+            let _ = done.send(launch::change_service(change).map_err(|e| format!("{e:#}")));
+            wake.request_repaint();
+        });
+        match started {
+            Ok(_) => {
+                self.service_note = None;
+                self.service_change = Some((change, outcome));
+            }
+            Err(e) => self.service_note = Some(Note::bad(format!("{e}"))),
+        }
+    }
+
+    fn watch_service_change(&mut self, ctx: &egui::Context) {
+        let Some((change, outcome)) = &self.service_change else { return };
+        let change = *change;
+        let result = match outcome.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the change stopped unexpectedly".to_string()),
+        };
+        self.service_change = None;
+        match (change, result) {
+            (_, Ok(false)) => {
+                self.service_note = Some(Note::bad(self.t(
+                    "관리자 권한을 받지 못해 아무것도 바꾸지 않았습니다.",
+                    "Administrator rights were not given; nothing changed.",
+                )));
+            }
+            (launch::ServiceChange::Install, Ok(true)) => {
+                self.toast(self.t("서비스를 설치했습니다. 잠시 뒤 이 창이 서비스에 연결됩니다.", "The service is installed. This window connects to it in a moment."));
+            }
+            (launch::ServiceChange::Uninstall, Ok(true)) => {
+                self.toast(self.t("서비스를 제거했습니다. 이 사용자의 에이전트를 시작합니다.", "The service is removed. This user's agent starts."));
+                self.start_agent(ctx);
+            }
+            (_, Err(e)) => {
+                log::warn!("changing the service: {e}");
+                self.service_note = Some(Note::bad(e));
             }
         }
     }
@@ -1973,6 +2098,7 @@ mod tests {
             settings: None,
             log,
             outcome: None,
+            service_installed: false,
         }
     }
 
@@ -2003,7 +2129,7 @@ mod tests {
                     fps: 120,
                     display_hz: Some(60),
                 });
-                let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+                let mut controller = Controller::new(Link::start(crate::link::Endpoint::Fixed(nowhere.clone()), || {}), lang);
                 // Half typed, and typed whole: the button is drawn disabled and enabled.
                 for code in ["", "LD1.abc", &format!("LD1.{}", "a".repeat(80))] {
                     controller.connection_code = code.to_string();
@@ -2059,7 +2185,7 @@ mod tests {
             }
         };
         for lang in [Lang::Ko, Lang::En] {
-            let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+            let mut controller = Controller::new(Link::start(crate::link::Endpoint::Fixed(nowhere.clone()), || {}), lang);
             draw(&mut controller, &asking(vec![request("s1", 30), request("s2", 12)]));
             assert_eq!(controller.consent_seen.as_deref(), Some("s1"), "the one that has waited longest comes first");
             // Past its time, and with the settings not loaded yet.
@@ -2104,7 +2230,7 @@ mod tests {
             older: 12,
         };
         for lang in [Lang::Ko, Lang::En] {
-            let mut controller = Controller::new(Link::start(nowhere.clone(), || {}), lang);
+            let mut controller = Controller::new(Link::start(crate::link::Endpoint::Fixed(nowhere.clone()), || {}), lang);
             for filter in [LogFilter::All, LogFilter::Connected, LogFilter::Refused, LogFilter::Files] {
                 controller.log_filter = filter;
                 draw(&mut controller, &snapshot(Some(full.clone())));

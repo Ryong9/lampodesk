@@ -28,6 +28,9 @@ lampodesk-icon = { workspace = true, features = ["build"] }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 lampodesk-host.workspace = true
 
-# What an agent running with administrator rights sets for itself.
+# What an agent running with administrator rights sets for itself, and the experimental service.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_RemoteDesktop",
+    "Win32_System_Services", "Win32_System_SystemServices", "Win32_System_Threading",
+] }

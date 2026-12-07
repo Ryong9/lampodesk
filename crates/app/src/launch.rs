@@ -258,6 +258,96 @@ fn start_elevated(program: &Path, args: &str) -> Result<bool> {
     }
 }
 
+/// Installing or removing the Windows service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceChange {
+    Install,
+    Uninstall,
+}
+
+/// Has the agent beside this program install or remove the Windows service, as administrator,
+/// and waits until it is done. Windows asks the user first; `Ok(false)` means they said no and
+/// nothing changed. Call it off the window's thread.
+///
+/// This PC's ID and password move to the service from the configuration of the agent this
+/// window starts, and back to it on removal.
+pub fn change_service(change: ServiceChange) -> Result<bool> {
+    let place = AGENT_PLACE.get().cloned().unwrap_or_default();
+    let mut args: Vec<std::ffi::OsString> = vec!["service".into()];
+    match change {
+        ServiceChange::Install => {
+            args.push("install".into());
+            if let Some(config) = place.config {
+                args.push("--from-config".into());
+                args.push(config.into_os_string());
+            }
+        }
+        ServiceChange::Uninstall => {
+            args.push("uninstall".into());
+            if let Some(config) = place.config {
+                args.push("--to-config".into());
+                args.push(config.into_os_string());
+            }
+        }
+    }
+    match run_elevated(&sibling("lampodesk-agent"), &command_line(&args))? {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(code) => Err(anyhow::anyhow!(install_failure().unwrap_or_else(|| format!("the agent ended with code {code}")))),
+    }
+}
+
+/// Why the last install or removal failed, as the agent wrote it to its `install.log`.
+fn install_failure() -> Option<String> {
+    let dir = std::env::var_os("ProgramData").map(PathBuf::from)?;
+    let text = std::fs::read_to_string(dir.join("lampodesk").join("logs").join("install.log")).ok()?;
+    let line = text.lines().last()?;
+    line.split_once(" failed: ").map(|(_, why)| why.to_string())
+}
+
+/// Runs `program` as administrator and waits for it: its exit code, or `None` when the user said
+/// no to Windows' prompt.
+#[cfg(windows)]
+fn run_elevated(program: &Path, args: &str) -> Result<Option<u32>> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let (verb, file, parameters) = (HSTRING::from("runas"), HSTRING::from(program.as_os_str()), HSTRING::from(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => {}
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(e) => return Err(anyhow::anyhow!(e)).with_context(|| format!("starting {} as administrator", program.display())),
+    }
+    if info.hProcess.is_invalid() {
+        anyhow::bail!("Windows did not say how {} went", program.display());
+    }
+    let mut code = 0u32;
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let read = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        read.context("reading how the agent ended")?;
+    }
+    Ok(Some(code))
+}
+
+#[cfg(not(windows))]
+fn run_elevated(_program: &Path, _args: &str) -> Result<Option<u32>> {
+    anyhow::bail!("the service is only on Windows")
+}
+
 /// Only Windows has a prompt to run a program as administrator.
 #[cfg(not(windows))]
 fn start_elevated(_program: &Path, _args: &str) -> Result<bool> {

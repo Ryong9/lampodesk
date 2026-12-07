@@ -49,6 +49,10 @@ fn main() -> eframe::Result {
     // and ends without opening a window. With normal rights: nobody is there to answer Windows'
     // prompt for more, and with the switch on the controller asks for them when it is opened.
     if std::env::args().skip(1).any(|arg| arg == autostart::START_AGENT) {
+        // The service's agent starts with Windows; one of this user's would be a second.
+        if lampodesk_control::service_installed() {
+            return Ok(());
+        }
         if let Err(e) = launch::start_agent(launch::Rights::Normal) {
             log::error!("{e:#}");
             std::process::exit(1);
@@ -61,14 +65,15 @@ fn main() -> eframe::Result {
     // and the endpoint this window uses; without either the agent beside this program is started
     // as it is.
     let mut args = std::env::args().skip(1);
-    // Where to look for the agent when no `--endpoint` says otherwise.
+    // Where to look for the agent when no `--endpoint` says otherwise: the service's while it
+    // is installed, this user's default place otherwise.
     #[allow(unused_mut)]
-    let mut fallback = lampodesk_control::default_endpoint();
+    let mut fallback = link::Endpoint::Auto { user: lampodesk_control::default_endpoint() };
     // Finder starts the controller directly. A bundle using a separate agent profile
     // can supply its socket in Info.plist's LSEnvironment without a launcher script.
     #[cfg(target_os = "macos")]
     if let Some(path) = std::env::var_os("LAMPODESK_CONTROLLER_ENDPOINT").filter(|p| !p.is_empty()) {
-        fallback = path.into();
+        fallback = link::Endpoint::Fixed(path.into());
     }
     let mut place = launch::AgentPlace::default();
     while let Some(arg) = args.next() {
@@ -78,9 +83,12 @@ fn main() -> eframe::Result {
             _ => {}
         }
     }
-    let endpoint = place.endpoint.clone().unwrap_or(fallback);
+    let mut endpoint = place.endpoint.clone().map(link::Endpoint::Fixed).unwrap_or(fallback);
     if place.config.is_some() {
-        place.endpoint = Some(endpoint.clone());
+        // A test's own agent, wherever a service may be.
+        let path = endpoint.user_path().to_path_buf();
+        place.endpoint = Some(path.clone());
+        endpoint = link::Endpoint::Fixed(path);
     }
     launch::set_agent_place(place);
     autostart::refresh();

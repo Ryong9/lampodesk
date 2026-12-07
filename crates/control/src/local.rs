@@ -18,6 +18,49 @@ pub fn default_endpoint() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("lampodesk").join("agent.sock")
 }
 
+/// Where the agent of the Windows service listens: one pipe for the whole machine, owned by
+/// SYSTEM, that every user signed in at this machine may talk to (see
+/// docs/windows-service-design.md). There is no service elsewhere, and this is
+/// [`default_endpoint`] there.
+pub fn service_endpoint() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(SERVICE_PIPE)
+    } else {
+        default_endpoint()
+    }
+}
+
+/// Whether the lampodesk Windows service is installed. Its agent is then the one that shares
+/// this PC, and controllers talk to it at [`service_endpoint`]. Any user may ask. Always false
+/// elsewhere.
+pub fn service_installed() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::System::Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+        };
+        let Ok(manager) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }) else {
+            return false;
+        };
+        let service = unsafe { OpenServiceW(manager, &HSTRING::from(SERVICE_NAME), SERVICE_QUERY_STATUS) };
+        if let Ok(service) = service {
+            let _ = unsafe { CloseServiceHandle(service) };
+        }
+        let _ = unsafe { CloseServiceHandle(manager) };
+        service.is_ok()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// The name the Windows service is registered under.
+pub const SERVICE_NAME: &str = "lampodesk";
+
+/// The name of the service's pipe, which is also its endpoint.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SERVICE_PIPE: &str = r"\\.\pipe\lampodesk-agent";
+
 #[cfg(unix)]
 mod imp {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -184,6 +227,9 @@ mod imp {
     /// The path is compared as text and nothing is created there, so both ends must spell it the
     /// same way: a short (8.3) and a long form of one directory give two different pipes.
     pub(super) fn pipe_name(endpoint: &Path) -> Result<String> {
+        if is_service(endpoint) {
+            return Ok(SERVICE_PIPE.to_string());
+        }
         let absolute = std::path::absolute(endpoint).with_context(|| format!("resolving {}", endpoint.display()))?;
         let text = absolute.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
@@ -193,6 +239,14 @@ mod imp {
         }
         Ok(format!(r"\\.\pipe\lampodesk-agent-{}-{hash:016x}", current_user_sid()?))
     }
+
+    /// Whether `endpoint` is the service's: the fixed pipe of [`service_endpoint`].
+    fn is_service(endpoint: &Path) -> bool {
+        endpoint.as_os_str().eq_ignore_ascii_case(SERVICE_PIPE)
+    }
+
+    /// SYSTEM, the account the service and its agent run as.
+    const SYSTEM: &str = "S-1-5-18";
 
     /// Frees memory Windows allocated with `LocalAlloc` when dropped.
     struct Local(*mut c_void);
@@ -307,6 +361,24 @@ mod imp {
             Ok(Self(Local(descriptor.0)))
         }
 
+        /// The service's pipe: owned by SYSTEM, which with administrators has full control.
+        /// Users signed in at this machine (interactive logons, `IU`) may read and write, and
+        /// nothing more: not create an instance of their own (`FILE_CREATE_PIPE_INSTANCE`, part
+        /// of `GENERIC_WRITE`), which would let them answer other users' controllers. That is
+        /// why they open it with [`open_service_pipe`]. What each of them may ask is the agent's
+        /// to decide, from who they are.
+        fn for_service() -> Result<Self> {
+            // 0x12018b: SYNCHRONIZE, READ_CONTROL, FILE_WRITE_ATTRIBUTES, FILE_READ_ATTRIBUTES,
+            // FILE_READ_EA, FILE_WRITE_DATA, FILE_READ_DATA.
+            let sddl = HSTRING::from("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)");
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut descriptor, None)
+            }
+            .context("building the service pipe's security descriptor")?;
+            Ok(Self(Local(descriptor.0)))
+        }
+
         fn create(&self, name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
             let mut attributes = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -372,17 +444,47 @@ mod imp {
         }
         let owner = sid_to_string(owner)?;
         if owner != me {
-            bail!("the control pipe belongs to {owner}, not to this user; refusing to talk to it");
+            bail!("the control pipe belongs to {owner}, not to {me}; refusing to talk to it");
         }
         Ok(())
+    }
+
+    /// Opens the service's pipe asking only for what a user is granted on it: reading and
+    /// writing data, not the creation of instances that `GENERIC_WRITE` would include. The
+    /// agent identifies the caller from it, as with every other pipe.
+    fn open_service_pipe() -> std::io::Result<NamedPipeClient> {
+        use std::os::windows::io::RawHandle;
+        use windows::Win32::Foundation::GENERIC_READ;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
+
+        let name = HSTRING::from(SERVICE_PIPE);
+        let handle = unsafe {
+            CreateFileW(
+                &name,
+                GENERIC_READ.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0),
+                None,
+            )
+        }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+        // SAFETY: a pipe handle just opened for overlapped I/O, owned by nobody else.
+        unsafe { NamedPipeClient::from_raw_handle(handle.0 as RawHandle) }
     }
 
     /// Opens the agent's pipe as a client and makes sure it really is this user's agent.
     pub(super) async fn open(endpoint: &Path) -> Result<NamedPipeClient> {
         let name = pipe_name(endpoint)?;
         let mut attempts = 0;
+        let service = is_service(endpoint);
         let pipe = loop {
-            match ClientOptions::new().open(&name) {
+            let opened = if service { open_service_pipe() } else { ClientOptions::new().open(&name) };
+            match opened {
                 Ok(pipe) => break pipe,
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && attempts < BUSY_RETRIES => {
                     attempts += 1;
@@ -393,21 +495,29 @@ mod imp {
                 }
             }
         };
-        check_server_is_ours(&pipe, &current_user_sid()?)?;
+        // The service's pipe is SYSTEM's; any other agent's is this user's.
+        let owner = if service { SYSTEM.to_string() } else { current_user_sid()? };
+        check_server_is_ours(&pipe, &owner)?;
         Ok(pipe)
     }
 
     pub(super) struct Listener {
         name: String,
-        me: String,
+        /// Who may connect: this user only, or anyone the pipe lets in (the service's).
+        me: Option<String>,
         security: Security,
         listening: NamedPipeServer,
     }
 
     pub(super) async fn listen(endpoint: &Path) -> Result<Listener> {
         let name = pipe_name(endpoint)?;
-        let me = current_user_sid()?;
-        let security = Security::for_user(&me)?;
+        let (me, security) = if is_service(endpoint) {
+            (None, Security::for_service()?)
+        } else {
+            let me = current_user_sid()?;
+            let security = Security::for_user(&me)?;
+            (Some(me), security)
+        };
         let listening = match security.create(&name, true) {
             Ok(pipe) => pipe,
             Err(e) => {
@@ -431,7 +541,7 @@ mod imp {
                 let next = security.create(&name, false).context("opening the next control pipe instance")?;
                 let connected = std::mem::replace(&mut listening, next);
                 let elevated = match client_identity(&connected) {
-                    Ok((peer, elevated)) if peer == me => elevated,
+                    Ok((peer, elevated)) if me.as_ref().is_none_or(|me| *me == peer) => elevated,
                     Ok((peer, _)) => {
                         log::warn!("refused a control connection from {peer}");
                         continue;
@@ -674,6 +784,26 @@ mod tests {
         assert!(name.starts_with(&format!(r"\\.\pipe\lampodesk-agent-{me}-")), "{name}");
         assert_ne!(name, imp::pipe_name(&endpoint("other")).unwrap());
         assert_eq!(name, imp::pipe_name(Path::new(&path.to_string_lossy().to_uppercase().replace('\\', "/"))).unwrap());
+    }
+
+    /// The service's endpoint is its pipe, whoever asks: every user's controller finds it there.
+    #[cfg(windows)]
+    #[test]
+    fn the_service_endpoint_is_one_pipe_for_everyone() {
+        let name = imp::pipe_name(&service_endpoint()).unwrap();
+        assert_eq!(name, r"\\.\pipe\lampodesk-agent");
+        assert_eq!(imp::pipe_name(Path::new(r"\\.\PIPE\Lampodesk-Agent")).unwrap(), name);
+    }
+
+    /// A user cannot stand in for the service: its pipe has SYSTEM as the owner, which a
+    /// process of a user without administrator rights cannot set.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn only_system_can_listen_on_the_service_pipe() {
+        if elevated() {
+            return;
+        }
+        assert!(listen(&service_endpoint()).await.is_err());
     }
 
     /// Remembers whether the last client it was asked about was elevated, and refuses

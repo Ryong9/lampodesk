@@ -85,6 +85,12 @@ pub fn init(program: &'static str, file: Option<&Path>) {
     init_in(program, file, &dir());
 }
 
+/// [`init`] for a program whose record is kept in `records` rather than in its user's folder:
+/// the Windows service's agent, whose user is SYSTEM.
+pub fn init_with_records(program: &'static str, file: Option<&Path>, records: &Path) {
+    init_in(program, file, records);
+}
+
 /// [`init`], with the record kept in `records`.
 fn init_in(program: &'static str, file: Option<&Path>, records: &Path) {
     let asked = std::env::var_os(VARIABLE).is_some_and(|level| !level.is_empty());

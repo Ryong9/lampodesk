@@ -7,6 +7,8 @@
 mod agent;
 mod backend;
 mod history;
+#[cfg(windows)]
+mod service;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +35,13 @@ struct Cli {
 enum Command {
     /// Run the agent (the default when no command is given).
     Run(RunArgs),
+    /// The Windows service, which shares this PC from Windows' start on, the lock screen and
+    /// sign-in included. Installing and removing it takes administrator rights.
+    #[cfg(windows)]
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Talk to the running agent.
     Ctl {
         #[command(subcommand)]
@@ -78,6 +87,29 @@ enum Ctl {
     Stop,
 }
 
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install the service, or bring the installed one up to this program. This PC's ID and
+    /// password move to it from the configuration of the agent that shared it until now.
+    Install {
+        /// The configuration to take this PC's ID and password from. Defaults to this user's.
+        #[arg(long)]
+        from_config: Option<PathBuf>,
+    },
+    /// Remove the service. This PC's ID and password go back to a user's configuration.
+    Uninstall {
+        /// The configuration to hand this PC's ID and password back to. Defaults to this user's.
+        #[arg(long)]
+        to_config: Option<PathBuf>,
+    },
+    /// Say whether the service is installed and running.
+    Status,
+    /// Run as the service. Only the service control manager does this.
+    #[command(hide = true)]
+    Run,
+}
+
 #[derive(clap::Args, Default)]
 struct RunArgs {
     /// Take the place of an agent that is already running for this user: ask it to end, wait
@@ -85,26 +117,153 @@ struct RunArgs {
     /// without administrator rights.
     #[arg(long)]
     replace: bool,
+    /// Run as the service's agent: SYSTEM's, in the console session, with the service's
+    /// configuration and control pipe. The service starts it so.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    service: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Run(RunArgs::default()));
+    #[cfg(windows)]
+    if let Command::Service { action } = command {
+        return service_command(action);
+    }
+    #[cfg(windows)]
+    if let Command::Run(RunArgs { service: true, .. }) = &command {
+        // SYSTEM's own folders are no place for what an administrator looks into.
+        let logs = service::log_dir();
+        lampodesk_core::logging::init_with_records("lampodesk-agent", Some(&logs.join("agent-output.log")), &logs);
+    } else {
+        lampodesk_core::logging::init("lampodesk-agent", None);
+    }
+    #[cfg(not(windows))]
     lampodesk_core::logging::init("lampodesk-agent", None);
-    let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
+    let explicit = cli.config.is_some() || cli.endpoint.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
-    match cli.command.unwrap_or(Command::Run(RunArgs::default())) {
+    match command {
         Command::Run(args) => {
             // With the host inside it, it holds what capturing and encoding a screen takes.
             lampodesk_guard::watch("lampodesk-agent", 3072);
+            #[cfg(windows)]
+            if args.service {
+                return lampodesk_core::logging::ended(runtime.block_on(run(
+                    service::config_path(),
+                    lampodesk_control::service_endpoint(),
+                    args,
+                )));
+            }
+            // A PC the service shares has its ID there. A second agent would be a second
+            // registration of the same machine. One given a place of its own may run, for tests.
+            #[cfg(windows)]
+            if !explicit && service::installed() {
+                anyhow::bail!(
+                    "this PC is shared by the lampodesk service; use the controller, or `lampodesk-agent ctl`, which talk to it"
+                );
+            }
+            let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
             let config_path = cli.config.unwrap_or_else(Config::default_path);
             // Kept in the record if this is how the agent ends: nothing else says why it is gone.
             lampodesk_core::logging::ended(runtime.block_on(run(config_path, endpoint, args)))
         }
+        #[cfg(windows)]
+        Command::Service { .. } => unreachable!("handled above"),
         Command::Ctl { action } => {
-            let config_path = cli.config.unwrap_or_else(Config::default_path);
+            // Where the service shares this PC, its agent is the one to talk to.
+            let service = !explicit && cfg!(windows) && service_installed();
+            let (endpoint, config_path) = if service {
+                (lampodesk_control::service_endpoint(), service_config_path())
+            } else {
+                (cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint), cli.config.unwrap_or_else(Config::default_path))
+            };
             runtime.block_on(ctl(endpoint, config_path, action))
         }
     }
+}
+
+fn service_installed() -> bool {
+    #[cfg(windows)]
+    return service::installed();
+    #[cfg(not(windows))]
+    false
+}
+
+fn service_config_path() -> PathBuf {
+    #[cfg(windows)]
+    return service::config_path();
+    #[cfg(not(windows))]
+    Config::default_path()
+}
+
+/// `lampodesk-agent service ...`.
+#[cfg(windows)]
+fn service_command(action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Run => {
+            let logs = service::log_dir();
+            lampodesk_core::logging::init_with_records("lampodesk-service", Some(&logs.join("service-output.log")), &logs);
+            lampodesk_core::logging::ended(service::run())
+        }
+        ServiceAction::Install { from_config } => {
+            lampodesk_core::logging::init("lampodesk-agent", None);
+            // The agent that shared this PC until now goes first: it holds the same ID.
+            stop_user_agent();
+            let from = from_config.unwrap_or_else(Config::default_path);
+            record_install("installing", service::install(Some(&from)))
+        }
+        ServiceAction::Uninstall { to_config } => {
+            lampodesk_core::logging::init("lampodesk-agent", None);
+            let to = to_config.unwrap_or_else(Config::default_path);
+            record_install("removing", service::uninstall(Some(&to)))
+        }
+        ServiceAction::Status => {
+            match service::state() {
+                service::State::NotInstalled => println!("The lampodesk service is not installed."),
+                service::State::Running => println!("The lampodesk service is installed and running."),
+                service::State::Stopped => println!("The lampodesk service is installed and not running."),
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Asks this user's agent, if one runs, to end. An agent of another user is theirs to end: the
+/// installer is started from the controller of the user whose agent shares this PC, which has
+/// already asked its own to end.
+#[cfg(windows)]
+fn stop_user_agent() {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    runtime.block_on(async {
+        let endpoint = lampodesk_control::default_endpoint();
+        if let Ok(client) = lampodesk_control::connect(&endpoint).await {
+            if client.shutdown().await.is_ok() {
+                println!("Stopped this user's agent; the service shares this PC from now on.");
+            }
+        }
+    });
+}
+
+/// Keeps the outcome where the controller, which started this without a window, can read it:
+/// the last line of `install.log` in the service's log folder.
+#[cfg(windows)]
+fn record_install(what: &str, result: Result<()>) -> Result<()> {
+    use std::io::Write;
+    let line = match &result {
+        Ok(()) => format!("{} ok: {what} the service\n", unix_now()),
+        Err(e) => format!("{} failed: {what} the service: {e:#}\n", unix_now()),
+    };
+    let path = service::log_dir().join("install.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+    result
+}
+
+#[cfg(windows)]
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// What shares the screen in this build: the host of this system, or nothing where there is none.
@@ -136,7 +295,11 @@ async fn run(config_path: PathBuf, endpoint: PathBuf, args: RunArgs) -> Result<(
     // The control channel is taken before anything else: a second agent stops here, before it
     // registers this machine under the first one's ID.
     let listener = lampodesk_control::listen(&endpoint).await?;
-    let agent = agent::Agent::open_as(&config_path, host_backend(), elevated)?;
+    #[cfg(windows)]
+    let mode = if args.service { lampodesk_control::Mode::Service } else { lampodesk_control::Mode::User };
+    #[cfg(not(windows))]
+    let mode = lampodesk_control::Mode::User;
+    let agent = agent::Agent::open_in(&config_path, host_backend(), elevated, mode)?;
     if resume_sharing {
         if let Err(e) = agent.handle(lampodesk_control::Request::SetSharing { on: true }).await {
             log::warn!("could not switch sharing back on: {e}");

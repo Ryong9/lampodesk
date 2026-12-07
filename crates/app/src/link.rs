@@ -62,6 +62,37 @@ pub struct Snapshot {
     pub log: Option<LogReply>,
     /// Result of the latest command, until the window takes it.
     pub outcome: Option<Outcome>,
+    /// The Windows service is installed, and its agent is the one this window talks to.
+    pub service_installed: bool,
+}
+
+/// Where the agent is looked for.
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    /// Here, whatever else there is: named on the command line.
+    Fixed(PathBuf),
+    /// The service's agent while the Windows service is installed, this user's at `user`
+    /// otherwise. Looked at again on every attempt to connect, so that the window follows an
+    /// install or a removal of the service.
+    Auto { user: PathBuf },
+}
+
+impl Endpoint {
+    /// Where to connect now, and whether that is the service's agent.
+    fn now(&self) -> (PathBuf, bool) {
+        match self {
+            Endpoint::Fixed(path) => (path.clone(), false),
+            Endpoint::Auto { .. } if lampodesk_control::service_installed() => (lampodesk_control::service_endpoint(), true),
+            Endpoint::Auto { user } => (user.clone(), false),
+        }
+    }
+
+    /// The place of an agent of this user's.
+    pub fn user_path(&self) -> &std::path::Path {
+        match self {
+            Endpoint::Fixed(path) | Endpoint::Auto { user: path } => path,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,7 +103,7 @@ pub struct Link {
 
 impl Link {
     /// Starts the background thread. `repaint` is called whenever the snapshot changed.
-    pub fn start(endpoint: PathBuf, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn start(endpoint: Endpoint, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let (commands, inbox) = mpsc::unbounded_channel();
         let shared = snapshot.clone();
@@ -114,7 +145,7 @@ fn update(shared: &Mutex<Snapshot>, repaint: &Repaint, change: impl FnOnce(&mut 
 }
 
 async fn run(
-    endpoint: PathBuf,
+    endpoint: Endpoint,
     shared: Arc<Mutex<Snapshot>>,
     mut inbox: mpsc::UnboundedReceiver<Command>,
     repaint: Repaint,
@@ -124,18 +155,28 @@ async fn run(
     const REFRESH: Duration = Duration::from_secs(2);
 
     loop {
-        match lampodesk_control::connect(&endpoint).await {
+        let (path, service) = endpoint.now();
+        match lampodesk_control::connect(&path).await {
             Ok(client) => {
                 update(&shared, &repaint, |s| {
                     s.agent = Some(client.agent.clone());
                     s.problem = None;
+                    s.service_installed = service;
                 });
-                serve(&client, &shared, &mut inbox, &repaint, REFRESH).await;
+                serve(&client, &shared, &mut inbox, &repaint, REFRESH, &endpoint, service).await;
                 update(&shared, &repaint, |s| {
-                    *s = Snapshot { problem: Some("the agent went away".into()), outcome: s.outcome.take(), ..Snapshot::default() };
+                    *s = Snapshot {
+                        problem: Some("the agent went away".into()),
+                        outcome: s.outcome.take(),
+                        service_installed: service,
+                        ..Snapshot::default()
+                    };
                 });
             }
-            Err(e) => update(&shared, &repaint, |s| s.problem = Some(format!("{e:#}"))),
+            Err(e) => update(&shared, &repaint, |s| {
+                s.problem = Some(format!("{e:#}"));
+                s.service_installed = service;
+            }),
         }
         // Commands given while there is no agent cannot be carried out; say so instead of
         // letting them fire later, when the user no longer expects it.
@@ -224,6 +265,8 @@ async fn serve(
     inbox: &mut mpsc::UnboundedReceiver<Command>,
     repaint: &Repaint,
     every: Duration,
+    endpoint: &Endpoint,
+    service: bool,
 ) {
     let Ok(Some(mut events)) = client.subscribe().await else { return };
     if refresh(client, shared, repaint, Log::Fetch).await.is_err() {
@@ -240,6 +283,11 @@ async fn serve(
                 }
             }
             _ = tick.tick() => {
+                // The service was installed or removed meanwhile: the agent to talk to is
+                // another one now.
+                if endpoint.now().1 != service {
+                    return;
+                }
                 if refresh(client, shared, repaint, Log::Keep).await.is_err() {
                     return;
                 }
