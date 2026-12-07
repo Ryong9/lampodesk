@@ -385,9 +385,10 @@ impl<'a> Pipeline<'a> {
             // Up in time for the next picture that is owed, not up to a whole wait late.
             wait = wait.min(self.frame_interval.saturating_sub(self.last_feed.elapsed())).max(Duration::from_micros(200));
         }
-        if let (false, Some(until)) = (paused, self.refine.wait(self.last_change.elapsed(), self.last_feed.elapsed())) {
+        let since_feed = self.last_feed.elapsed();
+        if let (false, Some(until)) = (paused, self.refine.wait(self.last_change.elapsed(), since_feed)) {
             // And in time for the next pass over a still screen.
-            wait = wait.min(until).max(Duration::from_micros(200));
+            wait = wait.min(until_a_pass(until, self.frame_interval, since_feed)).max(Duration::from_micros(200));
         }
         let mut restart = None;
         let mut fresh = false;
@@ -435,9 +436,7 @@ impl<'a> Pipeline<'a> {
             // only part of the usual interval between keyframe requests.
             self.last_keyframe_asked = None;
             self.refine.stop();
-            if self.refine.let_go() {
-                stage.encoder.set_max_qp(None);
-            }
+            let_go(&mut self.refine, &mut stage.encoder);
             return Ok(());
         }
 
@@ -495,11 +494,7 @@ impl<'a> Pipeline<'a> {
                 }
             }
             // A picture of a screen that changed, or a keyframe: as coarse as the rate asks.
-            None => {
-                if self.refine.let_go() {
-                    stage.encoder.set_max_qp(None);
-                }
-            }
+            None => let_go(&mut self.refine, &mut stage.encoder),
         }
         // Counted from before the encoder's work, so that the pace does not depend on how long
         // that takes.
@@ -519,8 +514,8 @@ impl<'a> Pipeline<'a> {
                 if let Some(quantizer) = pass {
                     log::debug!("a still screen, held to quantizer {quantizer}: {} bytes", encoded.data.len());
                     self.refine.passed(Some(encoded.data.len()), stage.encoder.bitrate());
-                    if self.refine.finished() && self.refine.let_go() {
-                        stage.encoder.set_max_qp(None);
+                    if self.refine.finished() {
+                        let_go(&mut self.refine, &mut stage.encoder);
                     }
                 }
                 if encoded.keyframe {
@@ -607,6 +602,33 @@ impl<'a> Pipeline<'a> {
     }
 }
 
+/// How long until a pass over a still screen can be made, the rule saying it is due in `rule`.
+/// A pass is a picture given again, and none is given sooner than one frame after the last: at
+/// fewer than 30 pictures a second that is later than the rule's own least gap, and a loop that
+/// woke for the rule alone would wake every 200 µs for nothing until then (33 ms of that after
+/// each pass at 15 pictures a second).
+fn until_a_pass(rule: Duration, frame_interval: Duration, since_feed: Duration) -> Duration {
+    rule.max(frame_interval.saturating_sub(since_feed))
+}
+
+/// Lets the encoder choose its quantizer again, if it is held to one. An encoder that does not
+/// take that is still held: it is asked again before the next picture, and until it gives way
+/// a screen that moves is encoded far larger than the rate allows.
+fn let_go(refine: &mut Refine, encoder: &mut Encoder) {
+    if !refine.is_held() {
+        return;
+    }
+    if encoder.set_max_qp(None) {
+        refine.let_go();
+    } else {
+        // Asked again as often as a picture is encoded: said once.
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            log::warn!("the encoder did not let go of the quantizer it was held to; asking again before each picture");
+        }
+    }
+}
+
 fn wanted_bitrate(control: &VideoControl) -> u32 {
     control.target_bitrate.load(Ordering::Relaxed).clamp(100_000, 200_000_000) as u32
 }
@@ -647,6 +669,19 @@ fn build_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_is_not_waited_for_sooner_than_a_picture_may_be_given_again() {
+        let ms = Duration::from_millis;
+        // 15 pictures a second, a pass due by the rule 33 ms after the last picture.
+        let frame = Duration::from_micros(66_667);
+        assert_eq!(until_a_pass(Duration::ZERO, frame, ms(33)), frame - ms(33));
+        assert_eq!(until_a_pass(Duration::ZERO, frame, ms(70)), Duration::ZERO);
+        // The rule asks for longer than a frame: the rule's wait.
+        assert_eq!(until_a_pass(ms(80), frame, ms(10)), ms(80));
+        // 60 pictures a second: a frame has long passed when the rule's least gap has.
+        assert_eq!(until_a_pass(Duration::ZERO, Duration::from_micros(16_667), ms(33)), Duration::ZERO);
+    }
 
     #[test]
     fn an_encoder_that_never_took_a_higher_rate_is_opened_at_the_usual_one() {

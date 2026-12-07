@@ -85,10 +85,16 @@ impl Refine {
         self.held = true;
     }
 
-    /// Whether the encoder is held to a quantizer and has to be let go, asked before anything
-    /// that is not a pass is encoded and when the passes are over. Says so once.
-    pub fn let_go(&mut self) -> bool {
-        std::mem::take(&mut self.held)
+    /// Whether the encoder is held to a quantizer and has to be let go: asked before anything
+    /// that is not a pass is encoded, and when the passes are over.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// The encoder was let go. Not before it took that: one still held makes of a screen that
+    /// moves pictures far larger than the rate allows, and has to be asked again.
+    pub fn let_go(&mut self) {
+        self.held = false;
     }
 
     /// What became of a pass: `bytes` of picture at `bitrate` bits a second, or `None` when the
@@ -154,9 +160,11 @@ mod tests {
         }
         assert!(refine.finished());
         assert_eq!(refine.due(MS(1_000), MS(60_000)), None);
-        // Held to a quantizer until let go, and that is said once.
-        assert!(refine.let_go());
-        assert!(!refine.let_go());
+        // Held to a quantizer until let go: an encoder that did not take that is asked again.
+        assert!(refine.is_held());
+        assert!(refine.is_held());
+        refine.let_go();
+        assert!(!refine.is_held());
     }
 
     #[test]
@@ -181,7 +189,8 @@ mod tests {
         refine.passed(Some(10_000), 8_000_000);
         refine.passed(Some(10_000), 8_000_000);
         // The screen moves: whoever encodes the new picture lets the encoder go first.
-        assert!(refine.let_go());
+        assert!(refine.is_held());
+        refine.let_go();
         refine.screen_changed();
         assert_eq!(refine.due(SETTLE, MS(1_000)), Some(LADDER[0]));
         refine.stop();
