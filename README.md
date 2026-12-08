@@ -81,6 +81,115 @@ bash scripts/install-server.sh
 
 집 서버 한 대에 두 서비스를 함께 두려면 첫 메뉴에서 Enter를 누른다. 설치기는 도메인, HTTPS 설정, 중계용 공인 IPv4 주소를 묻고 적용 전에 선택한 내용을 보여준다. [서버 배포와 포트포워딩](docs/server-deploy.md#대화형-설치)
 
+## PC에서 시그널링 서버 운영
+
+전용 서버를 두기 어려울 때, 늘 켜 두는 PC 한 대에서 시그널링 서버를 돌리는 방법이다. 호스트나 뷰어로 쓰는 PC여도
+된다. 키 운영과 중계 서버는 [서버 배포](docs/server-deploy.md)를 따른다.
+
+**조건**
+
+| 항목 | 내용 |
+|---|---|
+| 전원 | 서버 PC가 켜져 있고 잠들지 않아야 함. 꺼져 있는 동안에는 새 접속 불가. 이미 연결된 접속은 유지 |
+| 회선 | 밖에서 들어올 수 있는 공인 IPv4. 통신사 공유 주소(CGNAT) 회선은 불가 |
+| 공유기 | 포트 전달 설정 권한 |
+| 도메인 | 서버 PC의 공인 주소를 가리키는 이름. 인증서 발급에 필요 |
+
+**구성**
+
+| 요소 | 역할 | 듣는 곳 |
+|---|---|---|
+| Caddy | 인증서 발급과 갱신, 암호화된 접속을 받아 서버로 전달 | 인터넷, TCP 80·443 |
+| `lampodesk-signal` | 시그널링 서버 | 이 PC 안, `127.0.0.1:8443` |
+| 관리 화면 | 키 발급과 폐기 | 이 PC 안, `127.0.0.1:8444` |
+
+**순서**
+
+아래에서 `signal.example.com`은 준비한 도메인, `<폴더>`는 키 파일을 둘 폴더다. 폴더는 macOS에서
+`~/Library/Application Support/lampodesk-signal`, Windows에서 `%LOCALAPPDATA%\lampodesk-signal`처럼 자기 계정만
+읽는 곳으로 한다.
+
+1. 도메인을 준비한다. 고정 주소가 없는 가정용 회선은 DuckDNS 같은 동적 DNS에서 이름을 만들고, 집의 공인 IPv4를
+   가리키게 한다. 공인 주소가 바뀌면 이름도 따라가도록 공유기의 DDNS 기능이나 그 서비스의 갱신 방법을 쓴다.
+
+2. 공유기에서 서버 PC의 내부 IP를 고정하고(DHCP 예약), TCP 80과 443을 그 IP로 전달한다. 8443과 8444는
+   전달하지 않는다.
+
+3. 서버 실행 파일을 만든다. 결과는 `target/release/lampodesk-signal`이다.
+
+   ```
+   cargo build --release -p lampodesk-signal
+   ```
+
+4. 키 파일을 만든다. `--public-url`은 앱이 접속할 주소이고 모든 연결 코드에 들어간다. `wss://`여야 한다. 기기마다
+   키를 따로 주려면 `per-device`, 키 하나를 모두가 쓰려면 `shared`다.
+
+   ```
+   lampodesk-signal init --file <폴더>/keys.json --public-url wss://signal.example.com --mode per-device
+   ```
+
+5. 서버를 띄운다. 창을 닫으면 서버도 꺼진다.
+
+   ```
+   lampodesk-signal --keys <폴더>/keys.json --state <폴더>/state.json
+   ```
+
+6. Caddy를 설치하고(macOS는 `brew install caddy`, Windows는 <https://caddyserver.com/download>) 아래 내용으로
+   `Caddyfile`을 만들어 띄운다. Caddy가 인증서를 스스로 받고 갱신한다. 운영 체제의 방화벽이 물으면 허용한다.
+
+   ```
+   signal.example.com {
+       reverse_proxy 127.0.0.1:8443
+   }
+   ```
+
+   ```
+   caddy run --config <폴더>/Caddyfile --adapter caddyfile
+   ```
+
+7. 서버 PC 자신도 앱을 쓴다면, 이 PC의 hosts 파일에 도메인을 이 PC로 돌리는 줄을 넣는다. 집 안에서 자기 공인
+   주소로 나갔다 돌아오는 접속을 넘겨 주지 않는 공유기가 많다. 파일은 macOS에서 `/etc/hosts`, Windows에서
+   `C:\Windows\System32\drivers\etc\hosts`이고 관리자 권한으로 고친다.
+
+   ```
+   127.0.0.1 signal.example.com
+   ```
+
+8. 연결 코드를 발급해 각 PC의 앱에 등록한다. 앱에서는 설정의 "연결 코드"에 넣는다.
+
+   ```
+   lampodesk-signal key --file <폴더>/keys.json add "홍길동 노트북"
+   ```
+
+   브라우저로 하려면 아래 명령이 알려 주는 주소를 이 PC의 브라우저에서 연다. 주소를 가진 사람은 키를 발급하고
+   폐기할 수 있으므로 남에게 보이지 않게 한다.
+
+   ```
+   lampodesk-signal admin-url --keys <폴더>/keys.json
+   ```
+
+9. 확인한다. 키 없이 접속하면 `401`과 `key-required`가 나와야 한다. `502`가 나오면 서버가 떠 있지 않은 것이다.
+   그다음 한쪽 PC를 휴대폰 테더링에 연결해 집 밖에서 접속해 본다.
+
+   ```
+   curl -i --http1.1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGVzdGtleXRlc3RrZXkxMg==" https://signal.example.com/
+   ```
+
+**운영할 때의 주의**
+
+- 절전: 서버 PC가 잠들면 서버도 멈춘다. macOS는 시스템 설정의 배터리(또는 에너지)에서 전원에 연결된 동안 잠들지
+  않게 하고, Windows는 전원 설정에서 절전을 "안 함"으로 한다.
+- 다시 시작: 서버와 Caddy는 창에서 띄운 프로그램이라 재부팅하거나 로그아웃하면 꺼진다. 다시 띄워야 한다.
+  `state.json`을 같은 자리에 두면 각 PC의 ID가 유지된다.
+- 주소 변경: 공인 주소가 바뀌었는데 도메인이 따라가지 않으면 모든 앱이 서버를 찾지 못한다.
+- 파일: `keys.json`과 `state.json`은 [서버 배포의 "파일"](docs/server-deploy.md#파일)대로 다루고 백업한다.
+- 서버가 보는 것: 서버는 영상, 입력, 비밀번호를 보지 못한다. 소개와 연결 정보 중계만 한다.
+
+**확인 상태**
+
+macOS에서는 이 구성(Homebrew의 Caddy, DuckDNS 도메인, 공유기 포트 전달, hosts 항목)으로 맥과 Windows PC가
+서로 접속하는 것을 확인했다(2026-12-07). Windows PC를 서버로 쓰는 경우는 확인하지 않았다.
+
 ## 설치 (Windows, 관리자 권한 불필요)
 
 ```

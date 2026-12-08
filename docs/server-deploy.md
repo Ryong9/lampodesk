@@ -113,10 +113,11 @@ bash scripts/install-server.sh
 6. 확인한다. 키 없이 접속하면 거절되어야 한다.
 
    ```
-   curl -i -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGVzdGtleXRlc3RrZXkxMg==" https://signal.example.com/
+   curl -i --http1.1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGVzdGtleXRlc3RrZXkxMg==" https://signal.example.com/
    ```
 
-   `401`과 `key-required`가 나오면 된다.
+   `401`과 `key-required`가 나오면 된다. `--http1.1`이 없으면 curl이 HTTP/2로 요청해 프록시가 `502`를 돌려준다
+   (2026-12-07, Caddy 2.11에서 확인).
 
 ## 파일
 
