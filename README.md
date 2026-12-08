@@ -139,3 +139,7 @@ scripts\install.ps1 -Uninstall
 - macOS 뷰어의 VideoToolbox 디코더에 문제가 있으면 `--software-decoder`로 소프트웨어 디코더를 쓴다.
 - Windows 뷰어의 디코딩은 아직 CPU에서 한다(2560x1600에서 프레임당 약 8ms).
 - 뷰어에 ID 입력 화면이 없어 명령행으로 접속한다.
+
+## 라이선스
+
+GNU General Public License v3.0 이상(`GPL-3.0-or-later`). 전문은 [LICENSE](LICENSE)에 있다.
