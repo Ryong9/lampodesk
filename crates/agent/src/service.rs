@@ -138,11 +138,14 @@ pub fn install(from: Option<&Path>) -> Result<()> {
     if let Some(service) = &existing {
         service.stop().context("stopping the installed service")?;
     } else {
-        // Left by somebody else, or by an install that did not finish: only what is made here
-        // is trusted. Any user may make folders in ProgramData.
-        let machine = machine_dir();
-        if machine.exists() {
-            std::fs::remove_dir_all(&machine).with_context(|| format!("removing {} left from before", machine.display()))?;
+        // Left by an earlier service, by an install that did not finish, or by somebody else:
+        // any user may make folders in ProgramData.
+        keep_or_set_aside(&machine_dir())?;
+        // This PC's identity comes from the user's configuration below, not from what an
+        // earlier service or install left.
+        let data = data_dir();
+        if data.exists() {
+            std::fs::remove_dir_all(&data).with_context(|| format!("removing {} left from before", data.display()))?;
         }
     }
     secure_dir(&machine_dir(), MACHINE_DIR_SDDL)?;
@@ -219,6 +222,126 @@ pub fn uninstall(to: Option<&Path>) -> Result<()> {
     }
     println!("The lampodesk service is removed. Its logs stay in {}.", log_dir().display());
     Ok(())
+}
+
+/// Deals with a `%ProgramData%\lampodesk` found when the service is not installed. One that only
+/// SYSTEM and administrators could have changed, as an earlier install leaves it (its removal
+/// keeps the logs), stays where it is, and the logs in it with it. Anything else is not trusted:
+/// a folder a user made, or one users may write to, could hold what they put there, such as a
+/// link that sends the service's writes elsewhere. It is renamed aside, not removed, so that
+/// whatever it held, logs included, is still there to look at; nothing in it is used.
+fn keep_or_set_aside(machine: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(machine) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", machine.display())),
+    };
+    // A link or junction is a name for somewhere else, whoever owns it.
+    let plain_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
+    if plain_dir && only_administrators_change(machine)? {
+        println!("Keeping {} from before, and the logs in it.", machine.display());
+        return Ok(());
+    }
+    let aside = aside_name(machine, unix_now());
+    std::fs::rename(machine, &aside)
+        .with_context(|| format!("moving {} left from before out of the way, to {}", machine.display(), aside.display()))?;
+    println!("Moved {} left from before to {}; the service uses nothing in it.", machine.display(), aside.display());
+    Ok(())
+}
+
+/// Where [`keep_or_set_aside`] moves a folder it does not trust: beside it, with the time.
+fn aside_name(dir: &Path, unix_time: u64) -> PathBuf {
+    let mut name = dir.file_name().map(OsString::from).unwrap_or_default();
+    name.push(format!(".before-{unix_time}"));
+    dir.with_file_name(name)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// SYSTEM, the Administrators group and TrustedInstaller: who may change the machine's folders.
+const TRUSTED: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
+
+/// Reading, listing and going through, which users get on the machine's folder
+/// ([`MACHINE_DIR_SDDL`]), and the generic forms of reading and running.
+const READ_ONLY: u32 = 0x0012_00a9 | 0x8000_0000 | 0x2000_0000;
+
+const ACCESS_ALLOWED: u8 = 0;
+const ACCESS_DENIED: u8 = 1;
+
+/// One entry of a folder's access list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ace {
+    kind: u8,
+    sid: String,
+    mask: u32,
+}
+
+/// Whether a folder with this owner and access list could only have been changed by SYSTEM and
+/// administrators. Anyone else may at most read; any entry of another kind (conditional,
+/// object) is not trusted. `None` is no access list at all, which lets everyone in.
+fn only_administrators_could_change(owner: &str, aces: Option<&[Ace]>) -> bool {
+    let Some(aces) = aces else { return false };
+    TRUSTED.contains(&owner)
+        && aces.iter().all(|ace| match ace.kind {
+            ACCESS_DENIED => true,
+            ACCESS_ALLOWED => TRUSTED.contains(&ace.sid.as_str()) || ace.mask & !READ_ONLY == 0,
+            _ => false,
+        })
+}
+
+/// Reads `dir`'s owner and access list for [`only_administrators_could_change`].
+fn only_administrators_change(dir: &Path) -> Result<bool> {
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW};
+    use windows::Win32::Security::{GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER};
+
+    let mut owner = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            &HSTRING::from(dir.as_os_str()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        bail!("reading who may change {} failed (error {})", dir.display(), status.0);
+    }
+    let _free = LocalDescriptor(descriptor);
+    let sid_text = |sid: PSID| -> Result<String> {
+        let mut text = PWSTR::null();
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.context("ConvertSidToStringSidW")?;
+        // Freed with LocalFree, as the descriptor is.
+        let _free = LocalDescriptor(PSECURITY_DESCRIPTOR(text.0.cast()));
+        unsafe { text.to_string() }.context("the SID is not valid UTF-16")
+    };
+    let owner = sid_text(owner)?;
+    if dacl.is_null() {
+        return Ok(only_administrators_could_change(&owner, None));
+    }
+    let mut aces = Vec::new();
+    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+        let mut entry: *mut core::ffi::c_void = std::ptr::null_mut();
+        unsafe { GetAce(dacl, index, &mut entry) }.context("reading the access list")?;
+        let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+        let ace = if header.AceType == ACCESS_ALLOWED || header.AceType == ACCESS_DENIED {
+            // A denying entry has the same layout.
+            let allowed = entry.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = PSID(unsafe { std::ptr::addr_of_mut!((*allowed).SidStart) }.cast());
+            Ace { kind: header.AceType, sid: sid_text(sid)?, mask: unsafe { (*allowed).Mask } }
+        } else {
+            Ace { kind: header.AceType, sid: String::new(), mask: 0 }
+        };
+        aces.push(ace);
+    }
+    Ok(only_administrators_could_change(&owner, Some(&aces)))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -634,4 +757,80 @@ impl Drop for Owned {
 
 fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     OsString::from(text.as_ref()).encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    const USERS: &str = "S-1-5-32-545";
+    const SOMEONE: &str = "S-1-5-21-1-2-3-1001";
+
+    fn allow(sid: &str, mask: u32) -> Ace {
+        Ace { kind: ACCESS_ALLOWED, sid: sid.into(), mask }
+    }
+
+    #[test]
+    fn a_folder_an_earlier_install_made_is_kept() {
+        // What MACHINE_DIR_SDDL gives it: full control to SYSTEM and administrators, reading to users.
+        let ours = [allow(SYSTEM, 0x001f_01ff), allow(ADMINISTRATORS, 0x001f_01ff), allow(USERS, 0x0012_00a9)];
+        assert!(only_administrators_could_change(ADMINISTRATORS, Some(&ours)));
+        assert!(only_administrators_could_change(SYSTEM, Some(&ours)));
+        // Denying more changes nothing.
+        let denied = [ours.to_vec(), vec![Ace { kind: ACCESS_DENIED, sid: SOMEONE.into(), mask: 0x001f_01ff }]].concat();
+        assert!(only_administrators_could_change(ADMINISTRATORS, Some(&denied)));
+    }
+
+    #[test]
+    fn a_folder_others_could_change_is_not_trusted() {
+        let ours = [allow(SYSTEM, 0x001f_01ff), allow(ADMINISTRATORS, 0x001f_01ff), allow(USERS, 0x0012_00a9)];
+        // Made by a user: theirs, whatever it lets others do.
+        assert!(!only_administrators_could_change(SOMEONE, Some(&ours)));
+        // Made by an administrator, but inheriting from ProgramData that users may add to it.
+        let inherited = [ours.to_vec(), vec![allow(USERS, 0x0000_0116)]].concat();
+        assert!(!only_administrators_could_change(ADMINISTRATORS, Some(&inherited)));
+        // Whoever creates something in it gets to change that.
+        let creator = [ours.to_vec(), vec![allow("S-1-3-0", 0x1000_0000)]].concat();
+        assert!(!only_administrators_could_change(ADMINISTRATORS, Some(&creator)));
+        // An entry this cannot read, and no access list at all.
+        let odd = [ours.to_vec(), vec![Ace { kind: 9, sid: String::new(), mask: 0 }]].concat();
+        assert!(!only_administrators_could_change(ADMINISTRATORS, Some(&odd)));
+        assert!(!only_administrators_could_change(ADMINISTRATORS, None));
+    }
+
+    #[test]
+    fn a_folder_this_user_made_is_set_aside_with_what_it_holds() {
+        let root = std::env::temp_dir().join(format!("lampodesk-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let machine = root.join("lampodesk");
+        std::fs::create_dir_all(machine.join("logs")).unwrap();
+        std::fs::write(machine.join("logs").join("install.log"), "1 ok: installing the service\n").unwrap();
+        // Unless the test runs as an administrator, the folder is this user's.
+        if !lampodesk_control::elevated() {
+            assert!(!only_administrators_change(&machine).unwrap());
+        }
+
+        // Nothing there: nothing to do.
+        keep_or_set_aside(&root.join("absent")).unwrap();
+        if !only_administrators_change(&machine).unwrap() {
+            keep_or_set_aside(&machine).unwrap();
+            assert!(!machine.exists());
+            let aside: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(aside.len(), 1);
+            assert!(aside[0].file_name().unwrap().to_string_lossy().starts_with("lampodesk.before-"));
+            let kept = std::fs::read_to_string(aside[0].join("logs").join("install.log")).unwrap();
+            assert_eq!(kept, "1 ok: installing the service\n");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_is_set_aside_beside_itself() {
+        assert_eq!(
+            aside_name(Path::new(r"C:\ProgramData\lampodesk"), 1_765_000_000),
+            Path::new(r"C:\ProgramData\lampodesk.before-1765000000")
+        );
+    }
 }
