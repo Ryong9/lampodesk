@@ -29,6 +29,8 @@ pub enum BackendEvent {
     ConsentClosed { session: String, outcome: ConsentEnd },
     /// The viewer of a session sent a file, or tried to.
     FileReceived { session: String, file: lampodesk_core::transfer::Received },
+    /// The viewer of a session took a file of this machine, or the sending failed.
+    FileGiven { session: String, file: lampodesk_core::transfer::Received },
 }
 
 /// How a request for consent ended.
@@ -150,6 +152,7 @@ impl HostBackend for LocalHost {
                     BackendEvent::AuthFailed { address, recent_failures }
                 }
                 HostEvent::FileReceived { session, file } => BackendEvent::FileReceived { session, file },
+                HostEvent::FileGiven { session, file } => BackendEvent::FileGiven { session, file },
                 HostEvent::ConsentRequested { session, address, timeout_secs } => {
                     BackendEvent::ConsentRequested { session, address, timeout_secs }
                 }

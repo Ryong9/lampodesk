@@ -1,7 +1,7 @@
 //! The viewer's side of a session: find the host through the signaling server, connect peer to
 //! peer, authenticate, then shuttle video in and input out.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{SyncSender as StdSender, TrySendError};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use lampodesk_control::viewer_progress::{server_authority, ViewerProgress};
 use lampodesk_core::auth::{Transcript, ViewerAuth};
 use lampodesk_core::clipboard::ClipboardSync;
 use lampodesk_core::clock::now_us;
-use lampodesk_core::transfer::{receive_or_refuse, FileReader, FileReceiver};
+use lampodesk_core::transfer::{self, receive_or_refuse, FileReader, FileReceiver};
 use lampodesk_core::config::Config;
 use lampodesk_core::peer::{self, Bitrates, Peer};
 use lampodesk_core::signal::{self, SignalConn};
@@ -33,9 +33,10 @@ use winit::event_loop::EventLoopProxy;
 use lampodesk_icon::Link;
 
 use crate::app::{Outgoing, UiEvent};
-use crate::overlay::TransferUpdate;
+use crate::overlay::{Again, TransferUpdate};
 use crate::pipeline::{AccessUnit, Shared};
 use crate::rtp::FrameAssembler;
+use crate::words::Notice;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Longest a host may ask this viewer to wait for the person at the host to accept.
@@ -315,6 +316,14 @@ pub async fn run(
         .viewer
         .accept_files
         .then(|| FileReceiver::new(Config::download_dir(&params.config.viewer.download_dir)));
+    // Files the user asked of the host, by transfer id, and what writes them. These come
+    // whatever `accept_files` says: the user asked for each, chose it at the host's screen, and
+    // nothing else is taken this way.
+    let mut fetches: HashMap<u64, Fetch> = HashMap::new();
+    // Files asked of the host and then given up, by transfer id. What the host still sends of one,
+    // having chosen it as it was given up, is turned away and never lands with `downloads`.
+    let mut given_up: HashSet<u64> = HashSet::new();
+    let mut fetched = FileReceiver::new(Config::download_dir(&params.config.viewer.download_dir));
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING_INTERVAL);
     housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep(SETUP_TIMEOUT);
@@ -440,6 +449,71 @@ pub async fn run(
                         let Some(body) = envelope.body else { continue };
                         if label == channel::FILE && matches!(auth, AuthState::Authenticated) {
                             match body {
+                                // The host put up its dialog: the user now chooses at its screen.
+                                Body::FilePick(proto::FilePick { id }) => {
+                                    if let Some(fetch) = fetches.get_mut(&id).filter(|fetch| fetch.stage == Stage::Asked) {
+                                        log::info!("the host shows a dialog to choose a file");
+                                        fetch.stage = Stage::Picking;
+                                        fetch.since = Instant::now();
+                                    }
+                                }
+                                // The host turned down a file asked of it.
+                                Body::FileResult(refusal) if fetches.contains_key(&refusal.id) => {
+                                    if let Some(fetch) = fetches.remove(&refusal.id) {
+                                        fetch.finish(&ui, refusal.id, Err(refusal.detail));
+                                    }
+                                }
+                                // A file asked of the host, on its way.
+                                body if transfer_id(&body).is_some_and(|id| fetches.contains_key(&id)) => {
+                                    let id = transfer_id(&body).unwrap_or_default();
+                                    let (chunk, stopped) = match &body {
+                                        Body::FileChunk(chunk) => (chunk.data.len() as u64, None),
+                                        Body::FileCancel(cancel) => (0, Some(cancel.reason.clone())),
+                                        _ => (0, None),
+                                    };
+                                    if let Body::FileOffer(offer) = &body {
+                                        if let Some(fetch) = fetches.get_mut(&id).filter(|fetch| fetch.stage != Stage::Offered) {
+                                            let (name, total) = (offer.name.clone(), offer.size);
+                                            let _ = ui.send_event(UiEvent::Transfer(TransferUpdate::Offered { id, name: name.clone(), total }));
+                                            let _ = ui.send_event(UiEvent::Notice(Notice::Receiving(name.clone())));
+                                            fetch.name = name;
+                                            fetch.progress = Progress::new(total);
+                                            fetch.stage = Stage::Offered;
+                                        }
+                                    }
+                                    let reply = fetched.handle(body);
+                                    if let (Some(reply), Some(file)) = (&reply, &channels.file) {
+                                        peer::send(file, reply.clone()).await?;
+                                    }
+                                    match reply {
+                                        Some(Body::FileAccept(_)) => {}
+                                        Some(Body::FileResult(result)) => {
+                                            if let Some(fetch) = fetches.remove(&id) {
+                                                fetch.finish(&ui, id, if result.ok { Ok(()) } else { Err(result.detail) });
+                                            }
+                                        }
+                                        _ => {
+                                            if let Some(reason) = stopped {
+                                                if let Some(fetch) = fetches.remove(&id) {
+                                                    fetch.finish(&ui, id, Err(format!("the host stopped sending ({reason})")));
+                                                }
+                                            } else if let Some(fetch) = fetches.get_mut(&id) {
+                                                fetch.since = Instant::now();
+                                                if let Some(sent) = fetch.progress.add(chunk) {
+                                                    let _ = ui.send_event(UiEvent::Transfer(TransferUpdate::Progress { id, sent }));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // A file asked of the host and given up here. An offer of it crossed
+                                // the cancel on the way and is refused; the rest is dropped.
+                                body if transfer_id(&body).is_some_and(|id| given_up.contains(&id)) => {
+                                    if let (Body::FileOffer(offer), Some(file)) = (&body, &channels.file) {
+                                        let stop = proto::FileResult { id: offer.id, ok: false, detail: "cancelled".into() };
+                                        peer::send(file, Body::FileResult(stop)).await?;
+                                    }
+                                }
                                 // Replies to a transfer this side started.
                                 Body::FileAccept(proto::FileAccept { id }) | Body::FileResult(proto::FileResult { id, .. }) => {
                                     if let Some(to_sender) = uploads.get(&id) {
@@ -577,7 +651,7 @@ pub async fn run(
                         let (id, ui) = (next_upload, ui.clone());
                         tokio::spawn(async move {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let _ = ui.send_event(UiEvent::Notice(format!("sending {name}…")));
+                            let _ = ui.send_event(UiEvent::Notice(Notice::Sending(name.clone())));
                             let report = |update: TransferUpdate| {
                                 let _ = ui.send_event(UiEvent::Transfer(update));
                             };
@@ -585,11 +659,11 @@ pub async fn run(
                             let notice = match &outcome {
                                 Ok(stored) => {
                                     log::info!("sent {} → {stored}", path.display());
-                                    format!("sent {name}")
+                                    Notice::Sent(name)
                                 }
                                 Err(e) => {
                                     log::warn!("sending {} failed: {e:#}", path.display());
-                                    format!("{name} failed: {e}")
+                                    Notice::Failed(name, e.to_string())
                                 }
                             };
                             report(TransferUpdate::Finished { id, result: outcome.map(|_| ()).map_err(|e| e.to_string()) });
@@ -597,9 +671,32 @@ pub async fn run(
                         });
                     }
                     Some(Outgoing::CancelFile(id)) => {
-                        if let Some(flag) = cancels.get(&id) {
+                        if let Some(fetch) = fetches.remove(&id) {
+                            // The part written so far goes; the host is told to stop.
+                            given_up.insert(id);
+                            fetched.handle(Body::FileCancel(proto::FileCancel { id, reason: "cancelled".into() }));
+                            if let Some(file) = &channels.file {
+                                let stop = proto::FileResult { id, ok: false, detail: "cancelled".into() };
+                                peer::send(file, Body::FileResult(stop)).await?;
+                            }
+                            fetch.finish(&ui, id, Err("cancelled".into()));
+                        } else if let Some(flag) = cancels.get(&id) {
                             flag.store(true, Ordering::Relaxed);
                         }
+                    }
+                    Some(Outgoing::Pick) => {
+                        // One count for the transfers either way, so that the panel can tell them apart.
+                        next_upload += 1;
+                        let id = next_upload;
+                        let started = TransferUpdate::Started { id, name: String::new(), total: 0, again: Again::Pick };
+                        let _ = ui.send_event(UiEvent::Transfer(started));
+                        let fetch = Fetch { name: String::new(), progress: Progress::new(0), stage: Stage::Asked, since: Instant::now() };
+                        let Some(file) = &channels.file else {
+                            fetch.finish(&ui, id, Err("there is no file channel".into()));
+                            continue;
+                        };
+                        fetches.insert(id, fetch);
+                        peer::send(file, Body::FilePick(proto::FilePick { id })).await?;
                     }
                 },
                 local = local_clipboard.recv() => {
@@ -610,6 +707,32 @@ pub async fn run(
                     }
                 }
                 _ = housekeeping.tick(), if matches!(auth, AuthState::Authenticated) => {
+                    // A host from before file picking says nothing at all; one that has its dialog
+                    // up closes it by itself, before this. One that stops in the middle of a file
+                    // without a word leaves it waiting here.
+                    let overdue: Vec<(u64, &'static str)> = fetches
+                        .iter()
+                        .filter_map(|(id, fetch)| match fetch.stage {
+                            Stage::Asked if fetch.since.elapsed() >= PICK_ANSWER_TIMEOUT => Some((*id, "the host did not answer")),
+                            Stage::Picking if fetch.since.elapsed() >= PICK_TIMEOUT => Some((*id, "no file was chosen in time")),
+                            Stage::Offered if fetch.since.elapsed() >= FETCH_IDLE_TIMEOUT => {
+                                Some((*id, "nothing came from the host for a while"))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (id, reason) in overdue {
+                        if let Some(fetch) = fetches.remove(&id) {
+                            given_up.insert(id);
+                            // The part written so far, if any, goes.
+                            fetched.handle(Body::FileCancel(proto::FileCancel { id, reason: "cancelled".into() }));
+                            if let Some(file) = &channels.file {
+                                let stop = proto::FileResult { id, ok: false, detail: "cancelled".into() };
+                                peer::send(file, Body::FileResult(stop)).await?;
+                            }
+                            fetch.finish(&ui, id, Err(reason.into()));
+                        }
+                    }
                     let Some(control) = &channels.control else { continue };
                     if shared.take_keyframe_request() {
                         if last_keyframe_request.elapsed() >= KEYFRAME_REQUEST_INTERVAL {
@@ -640,8 +763,66 @@ pub async fn run(
     outcome
 }
 
-/// Sends one file to the host and returns where the host stored it. The data channel's bounded
-/// send buffer paces the reads, so memory use stays flat however large the file is.
+/// How long the host has to put up its dialog for a file asked of it.
+const PICK_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the dialog may stay up. The host closes it after five minutes; this is for a host
+/// that does not.
+const PICK_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+/// How long a file on its way from the host may go without a message before it is given up. The
+/// host waits half a minute for the accept and two for the last word, and sends without pause
+/// in between; a connection that stalls longer than this is lost anyway.
+const FETCH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A file asked of the host. Its name is known once the host offers it.
+struct Fetch {
+    name: String,
+    progress: Progress,
+    stage: Stage,
+    /// Since when it has been at this stage.
+    since: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Asked for; the host has not put up its dialog yet.
+    Asked,
+    /// The dialog is up at the host's screen.
+    Picking,
+    /// The host offered the file chosen, and the transfer is on.
+    Offered,
+}
+
+impl Fetch {
+    fn finish(self, ui: &EventLoopProxy<UiEvent>, id: u64, result: Result<(), String>) {
+        let notice = match &result {
+            Ok(()) => {
+                log::info!("received a file from the host");
+                Notice::Received(self.name)
+            }
+            Err(e) => {
+                log::warn!("a file from the host did not arrive: {e}");
+                Notice::Failed(self.name, e.clone())
+            }
+        };
+        let _ = ui.send_event(UiEvent::Transfer(TransferUpdate::Finished { id, result }));
+        let _ = ui.send_event(UiEvent::Notice(notice));
+    }
+}
+
+/// The transfer a message of the file channel is about.
+fn transfer_id(body: &Body) -> Option<u64> {
+    match body {
+        Body::FileOffer(m) => Some(m.id),
+        Body::FileAccept(m) => Some(m.id),
+        Body::FileChunk(m) => Some(m.id),
+        Body::FileEnd(m) => Some(m.id),
+        Body::FileResult(m) => Some(m.id),
+        Body::FileCancel(m) => Some(m.id),
+        _ => None,
+    }
+}
+
+/// Sends one file to the host and returns the name the host stored it under.
 async fn send_file(
     channel: Arc<dyn DataChannel>,
     path: &Path,
@@ -650,49 +831,20 @@ async fn send_file(
     cancel: &AtomicBool,
     report: &(dyn Fn(TransferUpdate) + Send + Sync),
 ) -> Result<String> {
-    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
-    const RESULT_TIMEOUT: Duration = Duration::from_secs(120);
-
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Announced before the file is even opened, so that a file that cannot be read still shows
     // up in the list, with the reason.
     let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    report(TransferUpdate::Started { id, path: path.to_path_buf(), name, total });
+    report(TransferUpdate::Started { id, name, total, again: Again::Send(path.to_path_buf()) });
 
-    let (mut reader, offer) = FileReader::open(path, id)?;
+    let (reader, offer) = FileReader::open(path, id)?;
     let mut progress = Progress::new(total);
-    peer::send(&channel, offer).await?;
-    match tokio::time::timeout(ACCEPT_TIMEOUT, replies.recv()).await {
-        Ok(Some(Body::FileAccept(_))) => {}
-        Ok(Some(Body::FileResult(refusal))) => bail!("{}", refusal.detail),
-        Ok(_) => bail!("the session ended"),
-        Err(_) => bail!("the host did not answer"),
-    }
-    while let Some(message) = reader.next_message()? {
-        // The host reports a failure as soon as it sees one; stop sending if it has.
-        if let Ok(Body::FileResult(early)) = replies.try_recv() {
-            bail!("{}", early.detail);
+    let mut sent = |total: u64| {
+        if let Some(sent) = progress.add_up_to(total) {
+            report(TransferUpdate::Progress { id, sent });
         }
-        if cancel.load(Ordering::Relaxed) {
-            let _ = peer::send(&channel, Body::FileCancel(proto::FileCancel { id, reason: "cancelled".into() })).await;
-            bail!("cancelled");
-        }
-        if let Body::FileChunk(chunk) = &message {
-            if let Some(sent) = progress.add(chunk.data.len() as u64) {
-                report(TransferUpdate::Progress { id, sent });
-            }
-        }
-        if let Err(e) = peer::send(&channel, message).await {
-            let _ = peer::send(&channel, Body::FileCancel(proto::FileCancel { id, reason: "send failed".into() })).await;
-            return Err(e);
-        }
-    }
-    match tokio::time::timeout(RESULT_TIMEOUT, replies.recv()).await {
-        Ok(Some(Body::FileResult(result))) if result.ok => Ok(result.detail),
-        Ok(Some(Body::FileResult(result))) => bail!("{}", result.detail),
-        Ok(_) => bail!("the session ended"),
-        Err(_) => bail!("the host did not confirm the transfer"),
-    }
+    };
+    transfer::send(&channel, reader, offer, &mut replies, cancel, &mut sent).await.map(|delivered| delivered.stored)
 }
 
 /// Decides when a transfer's progress is worth telling the window about: often enough to look
@@ -711,7 +863,12 @@ impl Progress {
 
     /// Counts `bytes` more as sent. Returns the running total when it should be reported.
     fn add(&mut self, bytes: u64) -> Option<u64> {
-        self.sent += bytes;
+        self.add_up_to(self.sent + bytes)
+    }
+
+    /// Counts `total` bytes as sent in all. Returns it when it should be reported.
+    fn add_up_to(&mut self, total: u64) -> Option<u64> {
+        self.sent = total;
         if self.sent - self.reported >= self.step {
             self.reported = self.sent;
             Some(self.sent)

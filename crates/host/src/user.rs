@@ -6,22 +6,35 @@
 //! a link inside it, somewhere only SYSTEM may write gets a refused file, not a file there.
 //! A host that runs as the user itself does none of this.
 
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
 use anyhow::{bail, Context, Result};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
 use windows::Win32::Security::{
-    GetTokenInformation, ImpersonateLoggedOnUser, IsWellKnownSid, RevertToSelf, TokenUser, WinLocalSystemSid, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, ImpersonateLoggedOnUser, IsWellKnownSid, RevertToSelf, TokenUser, WinLocalSystemSid, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER,
 };
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId, InitializeProcThreadAttributeList,
+    OpenProcessToken, ResumeThread, TerminateProcess, UpdateProcThreadAttribute, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+use windows::core::GUID;
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
 
 struct Handle(HANDLE);
 
 // A kernel handle belongs to the process, not to the thread that opened it.
 unsafe impl Send for Handle {}
+// The token is only read, by as many threads as take on its rights at once.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -62,11 +75,14 @@ impl User {
 
     /// The user's Downloads folder, wherever the user keeps it.
     pub fn downloads(&self) -> Result<std::path::PathBuf> {
-        let path: PWSTR = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), Some(self.0 .0)) }
-            .context("finding the user's Downloads folder")?;
+        self.folder(&FOLDERID_Downloads).context("finding the user's Downloads folder")
+    }
+
+    fn folder(&self, which: &GUID) -> Result<std::path::PathBuf> {
+        let path: PWSTR = unsafe { SHGetKnownFolderPath(which, KNOWN_FOLDER_FLAG(0), Some(self.0 .0)) }?;
         let text = unsafe { path.to_string() };
         unsafe { CoTaskMemFree(Some(path.0 as *const _)) };
-        Ok(text.context("the Downloads folder's name")?.into())
+        Ok(text.context("the folder's name")?.into())
     }
 
     /// Runs `work` on this thread with the user's rights. `work` must not wait for anything
@@ -75,6 +91,108 @@ impl User {
         unsafe { ImpersonateLoggedOnUser(self.0 .0) }.context("taking on the user's rights")?;
         let _back = Reverted;
         Ok(work())
+    }
+}
+
+impl User {
+    /// Starts `exe` with `argument` as the user, on the user's desktop, with no console window.
+    /// Returns the process and the reading end of its standard output, the one handle it is
+    /// given: nothing else this process holds reaches it. The process is in `job`, if given,
+    /// before it runs a single instruction.
+    pub fn spawn(&self, exe: &std::path::Path, argument: &str, job: Option<&OwnedHandle>) -> Result<(OwnedHandle, std::fs::File)> {
+        let token = self.0 .0;
+        let wide = |text: &std::ffi::OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+
+        let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+        let inherited = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
+        unsafe { CreatePipe(&mut read, &mut write, Some(&inherited), 0) }.context("making a pipe")?;
+        let (read, write) = unsafe { (OwnedHandle::from_raw_handle(read.0), OwnedHandle::from_raw_handle(write.0)) };
+        unsafe { SetHandleInformation(HANDLE(read.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+            .context("keeping the pipe's reading end")?;
+        let given = HANDLE(write.as_raw_handle());
+
+        // Only the writing end is passed down, not every inheritable handle of this process.
+        let mut size = 0;
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+        let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let attributes = LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr().cast());
+        unsafe { InitializeProcThreadAttributeList(Some(attributes), 1, None, &mut size) }.context("making an attribute list")?;
+        let _list = AttributeList(attributes);
+        unsafe {
+            UpdateProcThreadAttribute(
+                attributes,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some((&given as *const HANDLE).cast()),
+                size_of::<HANDLE>(),
+                None,
+                None,
+            )
+        }
+        .context("naming the handle to pass down")?;
+
+        let mut desktop = wide(std::ffi::OsStr::new("winsta0\\default"));
+        let mut info = STARTUPINFOEXW::default();
+        info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        info.StartupInfo.hStdOutput = given;
+        info.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
+        info.lpAttributeList = attributes;
+
+        let mut environment = std::ptr::null_mut();
+        unsafe { CreateEnvironmentBlock(&mut environment, Some(token), false) }.context("making the user's environment")?;
+        let _environment = Environment(environment);
+
+        let application = wide(exe.as_os_str());
+        let mut line = wide(std::ffi::OsStr::new(&format!("\"{}\" {argument}", exe.display())));
+        let mut process = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessAsUserW(
+                Some(token),
+                PCWSTR(application.as_ptr()),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                true,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                Some(environment),
+                PCWSTR::null(),
+                &info.StartupInfo,
+                &mut process,
+            )
+        }
+        .context("starting a process as the user")?;
+        let (started, thread) = unsafe { (OwnedHandle::from_raw_handle(process.hProcess.0), Handle(process.hThread)) };
+        if let Some(job) = job {
+            if let Err(e) = crate::pick::contain(job, &started) {
+                // It still ends when the dialog is done with; only a host that dies leaves it.
+                log::warn!("the process started as the user is not tied to this one: {e}");
+            }
+        }
+        if unsafe { ResumeThread(thread.0) } == u32::MAX {
+            let e = windows::core::Error::from_thread();
+            let _ = unsafe { TerminateProcess(HANDLE(started.as_raw_handle()), 1) };
+            return Err(e).context("letting the process started as the user run");
+        }
+        // The pipe ends when the process does, now that it holds the only writing end.
+        drop(write);
+        Ok((started, std::fs::File::from(read)))
+    }
+}
+
+struct AttributeList(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+struct Environment(*mut core::ffi::c_void);
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyEnvironmentBlock(self.0) };
     }
 }
 

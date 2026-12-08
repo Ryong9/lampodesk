@@ -83,7 +83,7 @@ impl SignalMsg {
 pub struct Envelope {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 43, 44, 45"
+        tags = "1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 43, 44, 45, 46"
     )]
     pub body: Option<Body>,
 }
@@ -143,6 +143,10 @@ pub enum Body {
     FileResult(FileResult),
     #[prost(message, tag = "45")]
     FileCancel(FileCancel),
+
+    // a file of the host, chosen at the host; the file itself then comes as above
+    #[prost(message, tag = "46")]
+    FilePick(FilePick),
 }
 
 /// viewer → host: first SPAKE2 message.
@@ -354,6 +358,25 @@ pub struct FileCancel {
     pub reason: String,
 }
 
+/// A file of the host, chosen there, for the viewer.
+///
+/// viewer → host, file channel: show a dialog on the host's screen to choose one file. The
+/// person at the viewer chooses it through the remote screen.
+///
+/// host → viewer: the same message, as soon as the dialog is up. Then, once a file is chosen,
+/// a [`FileOffer`] of the same id, and the transfer goes on as any other with the viewer
+/// receiving; or a [`FileResult`] that is not ok, when nothing was chosen or the dialog could
+/// not be shown. The viewer stops it, the dialog included, with a [`FileResult`] that is not ok.
+///
+/// A host that does not know this message ignores it: the viewer, not told that the dialog is
+/// up, gives up after a while.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct FilePick {
+    /// Chosen by the viewer: the transfer's id.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+}
+
 impl Envelope {
     pub fn new(body: Body) -> Self {
         Self { body: Some(body) }
@@ -429,6 +452,30 @@ mod tests {
         }
         let seen = <OldEnvelope as prost::Message>::decode(&bytes[..]).unwrap();
         assert_eq!(seen.body, None);
+    }
+
+    #[test]
+    fn a_peer_from_before_file_picking_skips_it() {
+        let pick = Envelope::new(Body::FilePick(FilePick { id: 7 }));
+        let bytes = pick.encode_bytes();
+        // Field 46, length-delimited: (46 << 3) | 2 = 370 as a varint; then { field 1, varint 7 }.
+        assert_eq!(&bytes[..], &[0xf2, 0x02, 0x02, 0x08, 7]);
+        assert_eq!(Envelope::decode_bytes(&bytes).unwrap(), pick);
+
+        // A build from before it knows the file messages up to 45.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldEnvelope {
+            #[prost(oneof = "OldBody", tags = "44, 45")]
+            body: Option<OldBody>,
+        }
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        enum OldBody {
+            #[prost(message, tag = "44")]
+            FileResult(FileResult),
+            #[prost(message, tag = "45")]
+            FileCancel(FileCancel),
+        }
+        assert_eq!(<OldEnvelope as prost::Message>::decode(&bytes[..]).unwrap().body, None);
     }
 
     #[test]

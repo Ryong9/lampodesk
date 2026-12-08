@@ -131,6 +131,11 @@ struct RunArgs {
 }
 
 fn main() -> Result<()> {
+    // The host's file dialog, in a process of its own: before anything else, logging included.
+    #[cfg(any(windows, target_os = "macos"))]
+    if std::env::args_os().nth(1).is_some_and(|first| first == lampodesk_host::pick::HELPER) {
+        std::process::exit(lampodesk_host::pick::helper_main());
+    }
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Run(RunArgs::default()));
     #[cfg(windows)]
@@ -643,9 +648,14 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
                     },
                     LogKind::ConsentDeclined => "right password, turned away at this machine".to_string(),
                     LogKind::ConsentUnanswered => "right password, nobody answered".to_string(),
-                    LogKind::FileReceived => {
+                    LogKind::FileReceived | LogKind::FileGiven => {
                         let kind = entry.file_kind.as_deref().filter(|kind| !kind.is_empty()).unwrap_or("no extension");
-                        let outcome = if entry.reason.is_some() { "file not received" } else { "file received" };
+                        let outcome = match (entry.kind == LogKind::FileGiven, entry.reason.is_some()) {
+                            (false, false) => "file received",
+                            (false, true) => "file not received",
+                            (true, false) => "file given",
+                            (true, true) => "file not given",
+                        };
                         let sha256 = entry.sha256.as_deref().map(|hash| format!(", sha256 {hash}")).unwrap_or_default();
                         format!("{outcome}: {} bytes, {kind}{sha256}", entry.bytes.unwrap_or(0))
                     }

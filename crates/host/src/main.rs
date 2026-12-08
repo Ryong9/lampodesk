@@ -71,6 +71,10 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    // The host's file dialog, in a process of its own: before anything else, logging included.
+    if std::env::args_os().nth(1).is_some_and(|first| first == lampodesk_host::pick::HELPER) {
+        std::process::exit(lampodesk_host::pick::helper_main());
+    }
     let cli = Cli::parse();
     lampodesk_core::logging::init("lampodesk-host", cli.log_file.as_deref());
     lampodesk_host::init_process();

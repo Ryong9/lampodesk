@@ -10,6 +10,11 @@
 //!
 //! The receiver never trusts the sender's file name beyond its final component, writes into a
 //! `.part` file, and only moves it into place once the size and SHA-256 both check out.
+//!
+//! Either side may send. The viewer sends what its user drops or picks; the host sends a file
+//! of its own only when the viewer asks for one with a `FilePick` and the file is chosen at the
+//! host's screen; it goes under the pick's id.
+//! A receiver stops a transfer by answering with a `FileResult` that is not ok.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -17,11 +22,18 @@ use std::fs::File;
 use std::fs::rename as move_without_link;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use lampodesk_proto::{self as proto, Body};
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use unicode_normalization::UnicodeNormalization;
+use webrtc::data_channel::DataChannel;
+
+use crate::peer;
 
 /// Payload bytes per chunk. Small enough for every SCTP implementation's message size limit.
 pub const CHUNK_BYTES: usize = 16 * 1024;
@@ -193,9 +205,9 @@ struct Incoming {
     kind: String,
 }
 
-/// What became of a file a receiver was offered, for whoever keeps a record of files. The
-/// file's name is not in it, nor where it was put: a record that outlives the file must not say
-/// what it was called.
+/// What became of a file a receiver was offered, or of one sent (see [`Received::sent`]), for
+/// whoever keeps a record of files. The file's name is not in it, nor where it was put: a record
+/// that outlives the file must not say what it was called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     /// The bytes that arrived: all of the file's when it arrived whole.
@@ -208,6 +220,17 @@ pub struct Received {
     pub sha256: Option<[u8; 32]>,
     /// Why it did not arrive whole; `None` when it did.
     pub failed: Option<String>,
+}
+
+impl Received {
+    /// The record of a file sent under `name`: `bytes` of it went out, and `outcome` is what
+    /// [`send`] returned.
+    pub fn sent(name: &str, bytes: u64, outcome: &Result<Delivered>) -> Self {
+        match outcome {
+            Ok(delivered) => Self { bytes, kind: kind_of(name), sha256: Some(delivered.sha256), failed: None },
+            Err(e) => Self { bytes, kind: kind_of(name), sha256: None, failed: Some(e.to_string()) },
+        }
+    }
 }
 
 /// The kind of a file by its (already cleaned) name: see [`Received::kind`].
@@ -419,6 +442,79 @@ impl FileReader {
     }
 }
 
+/// A file the receiver took whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivered {
+    /// The name the receiver gave the file.
+    pub stored: String,
+    /// The SHA-256 of what was sent, which the receiver checked.
+    pub sha256: [u8; 32],
+}
+
+/// Sends a file: `offer`, then what `reader` reads, then waits for the receiver's word. `replies` brings the receiver's answers about this
+/// transfer; `sent` is told the running total after every chunk. The data channel's bounded
+/// send buffer paces the reads, so memory use stays flat however large the file is.
+pub async fn send(
+    channel: &Arc<dyn DataChannel>,
+    mut reader: FileReader,
+    offer: Body,
+    replies: &mut mpsc::UnboundedReceiver<Body>,
+    cancel: &AtomicBool,
+    sent: &mut (dyn FnMut(u64) + Send),
+) -> Result<Delivered> {
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+    const RESULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let id = reader.id;
+    peer::send(channel, offer).await?;
+    match tokio::time::timeout(ACCEPT_TIMEOUT, replies.recv()).await {
+        Ok(Some(Body::FileAccept(_))) => {}
+        Ok(Some(Body::FileResult(refusal))) => bail!("{}", refusal.detail),
+        Ok(_) => bail!("the session ended"),
+        Err(_) => bail!("the other side did not answer"),
+    }
+    let mut total = 0u64;
+    loop {
+        let message = match reader.next_message() {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            // The receiver has the file open for writing; tell it the rest is not coming.
+            Err(e) => {
+                let _ = peer::send(channel, Body::FileCancel(proto::FileCancel { id, reason: "the file could not be read".into() })).await;
+                return Err(e);
+            }
+        };
+        // The receiver reports a failure as soon as it sees one; stop sending if it has.
+        if let Ok(Body::FileResult(early)) = replies.try_recv() {
+            bail!("{}", early.detail);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = peer::send(channel, Body::FileCancel(proto::FileCancel { id, reason: "cancelled".into() })).await;
+            bail!("cancelled");
+        }
+        let chunk = match &message {
+            Body::FileChunk(chunk) => chunk.data.len() as u64,
+            _ => 0,
+        };
+        if let Err(e) = peer::send(channel, message).await {
+            let _ = peer::send(channel, Body::FileCancel(proto::FileCancel { id, reason: "send failed".into() })).await;
+            return Err(e);
+        }
+        if chunk > 0 {
+            total += chunk;
+            sent(total);
+        }
+    }
+    match tokio::time::timeout(RESULT_TIMEOUT, replies.recv()).await {
+        Ok(Some(Body::FileResult(result))) if result.ok => {
+            Ok(Delivered { stored: result.detail, sha256: reader.hasher.finalize().into() })
+        }
+        Ok(Some(Body::FileResult(result))) => bail!("{}", result.detail),
+        Ok(_) => bail!("the session ended"),
+        Err(_) => bail!("the other side did not confirm the transfer"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +524,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_sent_file_is_recorded_by_its_kind_and_contents_and_never_its_name() {
+        let delivered = Ok(Delivered { stored: "Report (1).pdf".into(), sha256: [7; 32] });
+        let whole = Received::sent("Quarterly Report.PDF", 3, &delivered);
+        assert_eq!(whole, Received { bytes: 3, kind: "pdf".into(), sha256: Some([7; 32]), failed: None });
+        let refused = Received::sent("보고서", 0, &Err(anyhow::anyhow!("cancelled")));
+        assert_eq!(refused, Received { bytes: 0, kind: String::new(), sha256: None, failed: Some("cancelled".into()) });
     }
 
     #[test]

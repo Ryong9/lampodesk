@@ -84,8 +84,9 @@ impl History {
         self.changed(now);
     }
 
-    /// A file the viewer of `session` sent: what became of it, without its name.
-    pub fn file_received(&mut self, session: &str, file: &Received, now: u64) {
+    /// A file the viewer of `session` sent (`LogKind::FileReceived`) or took
+    /// (`LogKind::FileGiven`): what became of it, without its name.
+    pub fn file(&mut self, kind: LogKind, session: &str, file: &Received, now: u64) {
         // The address is the session's: the file came over the connection that is recorded.
         let address = self
             .records
@@ -96,7 +97,7 @@ impl History {
             .unwrap_or_default();
         self.records.push(Record {
             entry: LogEntry {
-                kind: LogKind::FileReceived,
+                kind,
                 at_unix: now,
                 address,
                 ongoing: false,
@@ -193,7 +194,7 @@ impl History {
         // Attempts that came to nothing first: sessions and the files that came with them are
         // what the log is for.
         self.records.retain(|r| {
-            let drop = excess > 0 && !matches!(r.entry.kind, LogKind::Session | LogKind::FileReceived);
+            let drop = excess > 0 && !matches!(r.entry.kind, LogKind::Session | LogKind::FileReceived | LogKind::FileGiven);
             excess -= drop as usize;
             !drop
         });
@@ -282,15 +283,19 @@ mod tests {
         let mut history = History::load(path.clone(), 1_000);
         history.session_started("s1", "203.0.113.24", 1_000);
         let whole = Received { bytes: 3_565_158, kind: "pdf".into(), sha256: Some([0xab; 32]), failed: None };
-        history.file_received("s1", &whole, 1_100);
+        history.file(LogKind::FileReceived, "s1", &whole, 1_100);
         let cut = Received { bytes: 512, kind: "x".repeat(40), sha256: None, failed: Some("cancelled".into()) };
-        history.file_received("s1", &cut, 1_200);
+        history.file(LogKind::FileReceived, "s1", &cut, 1_200);
         // A session the log does not know: the file is recorded, from nowhere it can name.
-        history.file_received("gone", &whole, 1_300);
+        history.file(LogKind::FileReceived, "gone", &whole, 1_300);
+        // One the viewer took from this machine is recorded the same way.
+        history.file(LogKind::FileGiven, "s1", &whole, 1_400);
 
         let entries = history.recent().entries;
-        assert_eq!(entries.len(), 4);
-        let (unknown, failed, arrived) = (&entries[0], &entries[1], &entries[2]);
+        assert_eq!(entries.len(), 5);
+        let given = &entries[0];
+        assert_eq!((given.kind, given.address.as_str(), given.bytes), (LogKind::FileGiven, "203.0.113.24", Some(3_565_158)));
+        let (unknown, failed, arrived) = (&entries[1], &entries[2], &entries[3]);
         assert_eq!((arrived.kind, arrived.address.as_str(), arrived.at_unix), (LogKind::FileReceived, "203.0.113.24", 1_100));
         assert_eq!((arrived.bytes, arrived.file_kind.as_deref(), arrived.reason.as_deref()), (Some(3_565_158), Some("pdf"), None));
         assert_eq!(arrived.sha256.as_deref(), Some("ab".repeat(32).as_str()));
@@ -298,11 +303,11 @@ mod tests {
         assert_eq!(failed.file_kind.as_deref().map(str::len), Some(LogReply::MAX_KIND_CHARS), "no room for a name in the kind");
         assert_eq!(unknown.address, "");
         // The session it came with is still shown connected, and both outlive the agent.
-        assert!(entries[3].ongoing);
+        assert!(entries[4].ongoing);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("file_received") && text.contains(&"ab".repeat(32)));
-        let again = History::load(path.clone(), 1_400);
-        assert_eq!(again.recent().entries[2], *arrived);
+        assert!(text.contains("file_received") && text.contains("file_given") && text.contains(&"ab".repeat(32)));
+        let again = History::load(path.clone(), 1_500);
+        assert_eq!(again.recent().entries[3], *arrived);
         cleanup(&path);
     }
 
@@ -311,7 +316,7 @@ mod tests {
         let path = path("file-prune");
         let mut history = History::load(path.clone(), 0);
         history.session_started("s1", "203.0.113.24", 1);
-        history.file_received("s1", &Received { bytes: 1, kind: "txt".into(), sha256: Some([1; 32]), failed: None }, 2);
+        history.file(LogKind::FileReceived, "s1", &Received { bytes: 1, kind: "txt".into(), sha256: Some([1; 32]), failed: None }, 2);
         for i in 0..(MAX_ENTRIES as u64 * 2) {
             history.auth_failed("198.51.100.7", 5, 3 + i);
         }

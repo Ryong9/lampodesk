@@ -303,7 +303,8 @@ impl Agent {
                 return;
             }
             // Nothing about the state changed, but controllers look at the log again.
-            BackendEvent::FileReceived { session, file } => inner.history.file_received(&session, &file, unix_now()),
+            BackendEvent::FileReceived { session, file } => inner.history.file(LogKind::FileReceived, &session, &file, unix_now()),
+            BackendEvent::FileGiven { session, file } => inner.history.file(LogKind::FileGiven, &session, &file, unix_now()),
             BackendEvent::ConsentRequested { session, address, timeout_secs } => {
                 let expires_unix = unix_now() + u64::from(timeout_secs);
                 inner.consents.push(ConsentInfo { session: session.clone(), address: address.clone(), expires_unix });

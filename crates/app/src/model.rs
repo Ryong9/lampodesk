@@ -183,8 +183,8 @@ impl LogFilter {
         match self {
             LogFilter::All => true,
             LogFilter::Connected => entry.kind == LogKind::Session,
-            LogFilter::Refused => !matches!(entry.kind, LogKind::Session | LogKind::FileReceived),
-            LogFilter::Files => entry.kind == LogKind::FileReceived,
+            LogFilter::Refused => !matches!(entry.kind, LogKind::Session | LogKind::FileReceived | LogKind::FileGiven),
+            LogFilter::Files => matches!(entry.kind, LogKind::FileReceived | LogKind::FileGiven),
         }
     }
 }
@@ -281,16 +281,21 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
         }
         LogKind::ConsentDeclined => (lang.pick("수락 거부", "Turned away").to_string(), Tone::Quiet, dash()),
         LogKind::ConsentUnanswered => (lang.pick("수락 응답 없음", "Not answered").to_string(), Tone::Quiet, dash()),
-        LogKind::FileReceived => {
+        LogKind::FileReceived | LogKind::FileGiven => {
             // The size and the kind, where a session has its length. The name is not recorded.
             let size = format_size(entry.bytes.unwrap_or(0));
             let size = match entry.file_kind.as_deref().filter(|kind| !kind.is_empty()) {
                 Some(kind) => format!("{size} · {kind}"),
                 None => size,
             };
+            let (done, failed) = if entry.kind == LogKind::FileGiven {
+                (lang.pick("파일 줌", "File given"), lang.pick("파일 주기 실패", "File not given"))
+            } else {
+                (lang.pick("파일 받음", "File received"), lang.pick("파일 받기 실패", "File not received"))
+            };
             match entry.reason {
-                None => (lang.pick("파일 받음", "File received").to_string(), Tone::Good, size),
-                Some(_) => (lang.pick("파일 받기 실패", "File not received").to_string(), Tone::Bad, size),
+                None => (done.to_string(), Tone::Good, size),
+                Some(_) => (failed.to_string(), Tone::Bad, size),
             }
         }
         LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
@@ -464,6 +469,13 @@ mod tests {
         let row = log_row(&cut, &now(), Lang::En);
         assert_eq!((row.result.as_str(), row.tone, row.duration.as_str()), ("File not received", Tone::Bad, "512 B"));
         assert_eq!(row.note.as_deref(), Some("cancelled"));
+        // A file of this machine the viewer took, worded the same way the other way round.
+        let given = log_row(&LogEntry { kind: LogKind::FileGiven, ..whole.clone() }, &now(), Lang::Ko);
+        assert_eq!((given.result.as_str(), given.tone, given.duration.as_str()), ("파일 줌", Tone::Good, "3.4 MB · pdf"));
+        let not_given = log_row(&LogEntry { kind: LogKind::FileGiven, ..cut.clone() }, &now(), Lang::Ko);
+        assert_eq!((not_given.result.as_str(), not_given.tone), ("파일 주기 실패", Tone::Bad));
+        assert!(LogFilter::Files.admits(&LogEntry { kind: LogKind::FileGiven, ..whole.clone() }));
+        assert!(!LogFilter::Refused.admits(&LogEntry { kind: LogKind::FileGiven, ..whole.clone() }));
         // An agent that says less than it might.
         let bare = log_row(&entry(LogKind::FileReceived, at(0, 5)), &now(), Lang::En);
         assert_eq!((bare.duration.as_str(), bare.note), ("0 B", None));
