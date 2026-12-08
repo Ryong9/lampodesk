@@ -490,32 +490,13 @@ impl Handler for Agent {
         HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: self.mode }
     }
 
-    /// An elevated agent hands viewers the keyboard and mouse of windows that run as
-    /// administrator. Who may connect, and through which server, is then not for a program
-    /// without those rights to decide: it would get them by connecting. Those settings are
-    /// changed from an elevated client, or after going back to an agent that is not elevated.
-    /// Everything else, the frame rate among it, stays open to every client of this user. The
-    /// worst it can do is stop sharing, which such a program could do to an agent without rights
-    /// anyway.
-    ///
-    /// The Windows service's agent also asks where a client runs: see [`service_admits`].
+    /// Who may ask for what. The controller of this PC's user changes everything, whatever the
+    /// rights of the agent or of the controller: a user's agent listens on that user's own
+    /// channel, so every client there is the user. The Windows service's agent is one for every
+    /// user of the PC, and asks where a client runs: see [`service_admits`].
     fn admit(&self, request: &Request, peer: Peer) -> Result<(), ControlError> {
         if self.mode == Mode::Service {
             service_admits(request, peer, lampodesk_control::session_id())?;
-        }
-        // The frame rate alone says nothing about who gets in, so any client may change it.
-        let decides_access = match request {
-            Request::SetSettings { settings } => settings.decides_access(),
-            Request::SetPassword { .. } | Request::Enroll { .. } => true,
-            _ => false,
-        };
-        if self.elevated && !peer.elevated && decides_access {
-            return Err(ControlError::new(
-                ControlError::NEEDS_ELEVATION,
-                "the agent runs with administrator rights, so its settings other than the frame rate, its password \
-                 and its server can only be changed with administrator rights too; switch it back to normal rights \
-                 to change them",
-            ));
         }
         Ok(())
     }
@@ -595,8 +576,8 @@ impl Handler for Agent {
     }
 }
 
-/// What the Windows service's agent lets a client ask, beyond what [`Agent::admit`] keeps for
-/// elevated clients. Its pipe lets in every user signed in at this machine, so a user in
+/// What the Windows service's agent lets a client ask. Its pipe lets in every user signed in at
+/// this machine, so a user in
 /// another session (fast user switching, Remote Desktop) reaches it too. `console` is the
 /// session this agent serves: the one at the screen, where the service started it.
 ///
@@ -604,8 +585,11 @@ impl Handler for Agent {
 ///   screen the viewer would see. An administrator in another session is not at the screen
 ///   either.
 /// * Switching sharing on or off and disconnecting a viewer are for the user at the screen, as
-///   the controller's switch and buttons do, or for an elevated client. Switching on uses only
-///   what an administrator set: the password, the server and what viewers may do.
+///   the controller's switch and buttons do, or for an elevated client.
+/// * Who may connect, and what they may do, is for the same two: the password, the server, the
+///   connection code, asking before letting a viewer in and what viewers may do. The controller
+///   at the screen changes them without administrator rights. A user in another session would
+///   otherwise choose who reaches the screen of the user at it. The frame rate is anyone's.
 /// * Ending the agent is for elevated clients, the service among them. The service starts it
 ///   again, so for anyone else it would only cut viewers off.
 fn service_admits(request: &Request, peer: Peer, console: Option<u32>) -> Result<(), ControlError> {
@@ -622,12 +606,25 @@ fn service_admits(request: &Request, peer: Peer, console: Option<u32>) -> Result
                  on or off or disconnect a viewer",
             ))
         }
+        Request::SetPassword { .. } | Request::Enroll { .. } if !at_console && !peer.elevated => {
+            Err(who_may_connect())
+        }
+        Request::SetSettings { settings } if settings.decides_access() && !at_console && !peer.elevated => {
+            Err(who_may_connect())
+        }
         Request::Shutdown if !peer.elevated => Err(ControlError::new(
             ControlError::NEEDS_ELEVATION,
             "the service's agent can only be ended with administrator rights; the service starts it again anyway",
         )),
         _ => Ok(()),
     }
+}
+
+fn who_may_connect() -> ControlError {
+    ControlError::new(
+        ControlError::NEEDS_ELEVATION,
+        "only the user signed in at this PC's screen, or a program run as administrator, can change the password,          the server and what viewers may do",
+    )
 }
 
 #[cfg(test)]
@@ -772,7 +769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_elevated_agent_keeps_who_gets_in_for_elevated_clients() {
+    async fn an_elevated_agent_takes_every_change_from_its_user() {
         let path = seeded("elevated", true);
         let fake = Fake::default();
         let agent = Agent::open_as(&path, Box::new(fake.clone()), true).unwrap();
@@ -793,12 +790,11 @@ mod tests {
             Request::SetPassword { password: Some("a new password".into()) },
             Request::Enroll { code: "LD1.abc".into() },
         ];
+        // The controller of this user runs without administrator rights, and changes them all.
         for request in &deciding {
-            assert_eq!(agent.admit(request, normal).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?}");
+            agent.admit(request, normal).unwrap();
             agent.admit(request, admin).unwrap();
         }
-        // Looking, switching off, disconnecting, answering, stopping and the frame rate stay open
-        // to everyone.
         for request in [
             Request::SetSettings { settings: SettingsPatch { fps: Some(120), ..Default::default() } },
             Request::Status,
@@ -857,6 +853,26 @@ mod tests {
             for peer in [elsewhere, unknown] {
                 assert_eq!(admits(&request, peer).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?} {peer:?}");
             }
+        }
+
+        // Who may connect, and what they may do: the user at the screen, without administrator
+        // rights, or an administrator. The frame rate is anyone's.
+        for request in [
+            Request::SetPassword { password: None },
+            Request::Enroll { code: "LD1.abc".into() },
+            Request::SetSettings { settings: SettingsPatch { require_consent: Some(false), ..Default::default() } },
+            Request::SetSettings { settings: SettingsPatch { signal_url: Some("wss://x".into()), ..Default::default() } },
+        ] {
+            for peer in [at_screen, admin_at_screen, admin_elsewhere, service] {
+                admits(&request, peer).unwrap();
+            }
+            for peer in [elsewhere, unknown] {
+                assert_eq!(admits(&request, peer).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?} {peer:?}");
+            }
+        }
+        let fps = Request::SetSettings { settings: SettingsPatch { fps: Some(60), ..Default::default() } };
+        for peer in [at_screen, elsewhere, unknown] {
+            admits(&fps, peer).unwrap();
         }
 
         for peer in [admin_at_screen, admin_elsewhere, service] {

@@ -146,7 +146,7 @@ UAC의 보안 데스크톱 정책을 켠 상태에서 Windows가 실제로 표�
 | `answer_consent` | 콘솔 세션의 클라이언트만. 다른 세션의 관리자와 세션 0의 서비스도 거절한다(뷰어가 볼 화면은 콘솔 사용자의 것) | `invalid` |
 | `set_sharing(true/false)`, `disconnect_session` | 콘솔 세션의 클라이언트, 또는 권한 상승한 클라이언트 | `needs_elevation` |
 | `shutdown` | 권한 상승한 클라이언트만(서비스 자신은 SYSTEM이라 해당). 서비스가 에이전트를 곧 다시 띄우므로 일반 사용자에게는 뷰어를 끊는 일만 된다 | `needs_elevation` |
-| `set_settings`(접속을 정하는 항목), `set_password`, `enroll` | 권한 상승한 클라이언트만(기존 관리자 권한 에이전트 규칙) | `needs_elevation` |
+| `set_settings`(접속을 정하는 항목), `set_password`, `enroll` | 콘솔 세션의 클라이언트, 또는 권한 상승한 클라이언트. 이 PC 화면 앞의 사용자는 일반 권한 컨트롤러로 바꾼다(2026-12-08, 사용자 결정) | `needs_elevation` |
 | `hello`, `status`, `get_settings`, `subscribe`, `recent_log`, 프레임 속도 | 모든 대화형 사용자(그대로) | |
 
 위 설계 표와 다른 점: `set_sharing(true)`를 콘솔 사용자에게도 허용한다. 컨트롤러는 보통 권한 상승 없이 실행되고 "원격 접속 받기" 스위치가 `set_sharing`을 보낸다. 관리자만 켤 수 있게 하면 콘솔 사용자는 이 스위치를 쓸 수 없다. 켜기는 관리자가 정한 비밀번호·서버·허용 항목만 사용한다. 컨트롤러의 "에이전트" 카드는 서비스 모드에서 끄기·다시 시작 버튼을 보이지 않으므로 `shutdown` 제한의 영향을 받지 않는다. "Windows 서비스" 카드의 설치·제거는 권한 상승한 별도 프로세스와 SCM이 하므로 역시 영향이 없다. 새 오류 코드 `permission_denied`는 사용자 확인 전이라 만들지 않고 기존 코드를 쓴다.
@@ -314,7 +314,7 @@ SCM 조회는 두 토큰 모두 성공했다. 서비스 생성 권한 검사는 
 | 입력 데스크톱 따라가기(캡처·입력 스레드) | 구현(`crates/host/src/desktop.rs`). SYSTEM에서 잠금 화면 표시·입력 확인 |
 | 서비스(`lampodesk-agent service run`, 이름 `lampodesk`, 콘솔 세션에 SYSTEM 에이전트 `run --service` 유지, 콘솔 세션이 바뀌면 다시 띄움) | 구현(`crates/agent/src/service.rs`). 실험 때는 `lampodesk-test`로 손으로 설치 |
 | 자체 설치·제거(`lampodesk-agent service install/uninstall/status`) | 구현. 아래 "설치 기능" 참고. 다시 설치할 때 이전 로그를 보존하고(2단계), 컨트롤러는 이번 시도의 실패 사유만 보인다(2026-12-08). 실제 PC 시험 전 |
-| 서비스 제어 통로 `\\.\pipe\lampodesk-agent` | 구현(`crates/control/src/local.rs`). 소유자 SYSTEM, 대화형 사용자(`IU`)는 읽기·쓰기만(인스턴스 생성 불가). 컨트롤러는 소유자가 SYSTEM인지 확인한다. 요청별 권한은 위 "지금 적용한 요청별 권한": 접속을 정하는 설정·비밀번호·서버는 권한 상승한 클라이언트만, 수락 응답은 콘솔 세션만, 공유 켜기·끄기와 세션 끊기는 콘솔 세션이나 권한 상승한 클라이언트, 에이전트 종료는 권한 상승한 클라이언트만. 단위 시험만 했고 다른 세션(빠른 사용자 전환, RDP)에서의 실제 시험 전 |
+| 서비스 제어 통로 `\\.\pipe\lampodesk-agent` | 구현(`crates/control/src/local.rs`). 소유자 SYSTEM, 대화형 사용자(`IU`)는 읽기·쓰기만(인스턴스 생성 불가). 컨트롤러는 소유자가 SYSTEM인지 확인한다. 요청별 권한은 위 "지금 적용한 요청별 권한": 접속을 정하는 설정·비밀번호·서버, 공유 켜기·끄기와 세션 끊기는 콘솔 세션이나 권한 상승한 클라이언트(2026-12-08부터 콘솔 사용자의 일반 권한 컨트롤러가 비밀번호와 설정을 바꾼다), 수락 응답은 콘솔 세션만, 에이전트 종료는 권한 상승한 클라이언트만. 단위 시험만 했고 다른 세션(빠른 사용자 전환, RDP)에서의 실제 시험 전 |
 | 컨트롤러: 서비스가 있으면 그 에이전트에 연결, "Windows 서비스" 카드(설치·제거 버튼) | 구현(`crates/app/src/link.rs`, `launch.rs`, `ui.rs`) |
 | 서비스 모드 파일 받기(사용자 권한) | 구현(`crates/host/src/files.rs`, `user.rs`). SYSTEM으로 도는 호스트는 콘솔 세션에 로그인한 사용자의 토큰(`WTSQueryUserToken`)으로 그 사용자의 다운로드 폴더(`SHGetKnownFolderPath`)를 찾고, 파일을 만들고 쓰고 지우는 일을 그 사용자로 가장해(`ImpersonateLoggedOnUser`) 한다. 다운로드를 SYSTEM만 쓰는 곳으로 돌려 두어도 그곳에 쓰이지 않고 거절된다. 로그인한 사용자가 없으면 "nobody is signed in at this host"로 거절한다. 사용자 모드의 관리자 권한 에이전트는 예전처럼 끈다. 실제 PC 시험 전 |
 | 서비스 모드 클립보드 | 구현(`ClipboardSync::start_while`, `desktop::input_is_ordinary`). 입력 데스크톱이 `Default`일 때만 읽고 쓴다. 잠금·로그인·UAC 화면(Winlogon)이나 로그인 전에는 읽지 않고, 뷰어가 보낸 것은 버린다. 사용자 모드에서도 같은 판정을 쓴다(잠금 중에는 어차피 열 수 없다). 실제 PC 시험 전 |
