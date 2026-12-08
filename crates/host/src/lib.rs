@@ -3,6 +3,10 @@
 //! The command-line tool `lampodesk-host` and the background agent both drive it through
 //! [`Host`]: start it with a configuration, watch what happens through [`HostEvent`]s, stop it.
 
+#[cfg(windows)]
+mod desktop;
+mod files;
+pub mod pick;
 pub mod input;
 pub mod permissions;
 pub mod video;
@@ -11,6 +15,8 @@ pub mod video;
 mod power;
 mod service;
 mod session;
+#[cfg(windows)]
+mod user;
 
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +49,9 @@ pub enum HostEvent {
     AuthFailed { address: String, recent_failures: u32 },
     /// The viewer of a session sent a file, or tried to: what became of it, without its name.
     FileReceived { session: String, file: lampodesk_core::transfer::Received },
+    /// The viewer of a session took a file of this machine, chosen at its screen, or the sending
+    /// failed part of the way: what became of it, without its name.
+    FileGiven { session: String, file: lampodesk_core::transfer::Received },
 }
 
 /// How a request for consent ended.

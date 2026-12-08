@@ -175,6 +175,9 @@ pub enum LogKind {
     ConsentUnanswered,
     /// A viewer that was connected sent a file to this machine, or tried to.
     FileReceived,
+    /// A viewer that was connected took a file of this machine, chosen at its screen, or the
+    /// sending failed. Recorded as a received file is.
+    FileGiven,
     /// Something a newer agent records and this build does not know.
     #[serde(other)]
     Other,
@@ -535,6 +538,8 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<LogEntry>(sent).unwrap(), file);
+        let given = LogEntry { kind: LogKind::FileGiven, ..file.clone() };
+        assert_eq!(serde_json::to_value(&given).unwrap()["kind"], "file_given");
 
         let reply: LogReply = serde_json::from_value(json!({
             "entries": [

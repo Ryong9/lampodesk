@@ -31,6 +31,8 @@ pub struct Agent {
     shutdown: tokio::sync::Notify,
     /// This agent runs with administrator rights. See [`Agent::admit`] for what that changes.
     elevated: bool,
+    /// Whether this is the agent of the Windows service, which runs as SYSTEM.
+    mode: Mode,
 }
 
 struct Inner {
@@ -95,11 +97,17 @@ impl Agent {
     /// if it was on when the agent last ran.
     #[cfg(test)]
     pub fn open(config_path: &Path, backend: Box<dyn HostBackend>) -> Result<Arc<Self>> {
-        Self::open_as(config_path, backend, false)
+        Self::open_in(config_path, backend, false, Mode::User)
     }
 
     /// [`Agent::open`] for an agent that runs with administrator rights, or not.
+    #[cfg(test)]
     pub fn open_as(config_path: &Path, backend: Box<dyn HostBackend>, elevated: bool) -> Result<Arc<Self>> {
+        Self::open_in(config_path, backend, elevated, Mode::User)
+    }
+
+    /// [`Agent::open_as`] for an agent that is the Windows service's ([`Mode::Service`]), or not.
+    pub fn open_in(config_path: &Path, backend: Box<dyn HostBackend>, elevated: bool, mode: Mode) -> Result<Arc<Self>> {
         let mut config = Config::load(config_path)?;
         config.check_host_password()?;
         if config.ensure_host_identity() {
@@ -125,6 +133,7 @@ impl Agent {
                 history,
             }),
             elevated,
+            mode,
         });
         if resume {
             agent.begin();
@@ -165,18 +174,21 @@ impl Agent {
             sessions: inner.sessions.clone(),
             consent_requests: inner.consents.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            mode: Mode::User,
+            mode: self.mode,
             elevated: self.elevated,
         }
     }
 
-    /// The configuration the host is started with. An elevated agent receives no files: it
-    /// would write them with administrator rights into a folder that the configuration, and
-    /// the user's own settings for where Downloads is, name. Programs without those rights can
-    /// change both, and would choose where.
+    /// The configuration the host is started with. An elevated agent of the user receives no
+    /// files: it would write them with administrator rights into a folder that the
+    /// configuration, and the user's own settings for where Downloads is, name. Programs
+    /// without those rights can change both, and would choose where. The service's agent runs as
+    /// SYSTEM, and its host writes them with the signed-in user's rights instead
+    /// (lampodesk_host's `user` module). Its host also shares the clipboard only on the ordinary
+    /// desktop, not on the lock or sign-in screen.
     fn host_config(&self, config: &Config) -> Config {
         let mut config = config.clone();
-        if self.elevated && config.host.allow_file_transfer {
+        if self.elevated && self.mode != Mode::Service && config.host.allow_file_transfer {
             log::info!("receiving files is off while the agent runs with administrator rights");
             config.host.allow_file_transfer = false;
         }
@@ -291,7 +303,8 @@ impl Agent {
                 return;
             }
             // Nothing about the state changed, but controllers look at the log again.
-            BackendEvent::FileReceived { session, file } => inner.history.file_received(&session, &file, unix_now()),
+            BackendEvent::FileReceived { session, file } => inner.history.file(LogKind::FileReceived, &session, &file, unix_now()),
+            BackendEvent::FileGiven { session, file } => inner.history.file(LogKind::FileGiven, &session, &file, unix_now()),
             BackendEvent::ConsentRequested { session, address, timeout_secs } => {
                 let expires_unix = unix_now() + u64::from(timeout_secs);
                 inner.consents.push(ConsentInfo { session: session.clone(), address: address.clone(), expires_unix });
@@ -474,7 +487,7 @@ impl Agent {
 #[async_trait::async_trait]
 impl Handler for Agent {
     fn hello(&self) -> HelloReply {
-        HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: Mode::User }
+        HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: self.mode }
     }
 
     /// An elevated agent hands viewers the keyboard and mouse of windows that run as
@@ -484,7 +497,12 @@ impl Handler for Agent {
     /// Everything else, the frame rate among it, stays open to every client of this user. The
     /// worst it can do is stop sharing, which such a program could do to an agent without rights
     /// anyway.
+    ///
+    /// The Windows service's agent also asks where a client runs: see [`service_admits`].
     fn admit(&self, request: &Request, peer: Peer) -> Result<(), ControlError> {
+        if self.mode == Mode::Service {
+            service_admits(request, peer, lampodesk_control::session_id())?;
+        }
         // The frame rate alone says nothing about who gets in, so any client may change it.
         let decides_access = match request {
             Request::SetSettings { settings } => settings.decides_access(),
@@ -574,6 +592,41 @@ impl Handler for Agent {
 
     fn events(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+}
+
+/// What the Windows service's agent lets a client ask, beyond what [`Agent::admit`] keeps for
+/// elevated clients. Its pipe lets in every user signed in at this machine, so a user in
+/// another session (fast user switching, Remote Desktop) reaches it too. `console` is the
+/// session this agent serves: the one at the screen, where the service started it.
+///
+/// * Letting a viewer in, or turning them away, is for the user at the screen: it is their
+///   screen the viewer would see. An administrator in another session is not at the screen
+///   either.
+/// * Switching sharing on or off and disconnecting a viewer are for the user at the screen, as
+///   the controller's switch and buttons do, or for an elevated client. Switching on uses only
+///   what an administrator set: the password, the server and what viewers may do.
+/// * Ending the agent is for elevated clients, the service among them. The service starts it
+///   again, so for anyone else it would only cut viewers off.
+fn service_admits(request: &Request, peer: Peer, console: Option<u32>) -> Result<(), ControlError> {
+    let at_console = console.is_some() && peer.session == console;
+    match request {
+        Request::AnswerConsent { .. } if !at_console => Err(ControlError::new(
+            ControlError::INVALID,
+            "only the user signed in at this PC's screen can let a viewer in or turn them away",
+        )),
+        Request::SetSharing { .. } | Request::DisconnectSession { .. } if !at_console && !peer.elevated => {
+            Err(ControlError::new(
+                ControlError::NEEDS_ELEVATION,
+                "only the user signed in at this PC's screen, or a program run as administrator, can switch sharing \
+                 on or off or disconnect a viewer",
+            ))
+        }
+        Request::Shutdown if !peer.elevated => Err(ControlError::new(
+            ControlError::NEEDS_ELEVATION,
+            "the service's agent can only be ended with administrator rights; the service starts it again anyway",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -729,8 +782,8 @@ mod tests {
         let saved = Config::load(&path).unwrap();
         assert!(saved.host.allow_file_transfer, "the setting itself is left alone for the next agent");
 
-        let normal = Peer { elevated: false };
-        let admin = Peer { elevated: true };
+        let normal = Peer { elevated: false, session: None };
+        let admin = Peer { elevated: true, session: None };
         let deciding = [
             Request::SetSettings { settings: SettingsPatch { allow_input: Some(false), ..Default::default() } },
             // The frame rate does not carry the rest along.
@@ -770,6 +823,79 @@ mod tests {
         }
         cleanup(&path);
         cleanup(&plain_path);
+    }
+
+    #[test]
+    fn the_service_agent_listens_to_the_user_at_the_screen() {
+        const CONSOLE: u32 = 1;
+        let at_screen = Peer { elevated: false, session: Some(CONSOLE) };
+        let admin_at_screen = Peer { elevated: true, session: Some(CONSOLE) };
+        let elsewhere = Peer { elevated: false, session: Some(2) };
+        let admin_elsewhere = Peer { elevated: true, session: Some(2) };
+        // The service, in session 0, as SYSTEM.
+        let service = Peer { elevated: true, session: Some(0) };
+        let unknown = Peer { elevated: false, session: None };
+        let admits = |request: &Request, peer: Peer| service_admits(request, peer, Some(CONSOLE));
+
+        let consent = Request::AnswerConsent { session: "s".into(), allow: true };
+        admits(&consent, at_screen).unwrap();
+        admits(&consent, admin_at_screen).unwrap();
+        for peer in [elsewhere, admin_elsewhere, service, unknown] {
+            assert_eq!(admits(&consent, peer).unwrap_err().code, ControlError::INVALID, "{peer:?}");
+        }
+        // Nobody is at the screen as far as this agent can tell.
+        assert!(service_admits(&consent, unknown, None).is_err());
+
+        for request in [
+            Request::SetSharing { on: true },
+            Request::SetSharing { on: false },
+            Request::DisconnectSession { session: "s".into() },
+        ] {
+            for peer in [at_screen, admin_at_screen, admin_elsewhere, service] {
+                admits(&request, peer).unwrap();
+            }
+            for peer in [elsewhere, unknown] {
+                assert_eq!(admits(&request, peer).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?} {peer:?}");
+            }
+        }
+
+        for peer in [admin_at_screen, admin_elsewhere, service] {
+            admits(&Request::Shutdown, peer).unwrap();
+        }
+        for peer in [at_screen, elsewhere, unknown] {
+            assert_eq!(admits(&Request::Shutdown, peer).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{peer:?}");
+        }
+
+        // Looking stays open to every signed-in user, as it is for the controller of each.
+        for request in [Request::Status, Request::GetSettings, Request::RecentLog] {
+            for peer in [at_screen, elsewhere, unknown] {
+                admits(&request, peer).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_service_agent_asks_where_a_client_runs() {
+        let consent = Request::AnswerConsent { session: "s".into(), allow: false };
+        let elsewhere = Peer { elevated: false, session: lampodesk_control::session_id().map(|here| here + 1) };
+        let here = Peer { elevated: false, session: lampodesk_control::session_id() };
+
+        let path = seeded("service-admits", false);
+        let agent = Agent::open_in(&path, Box::new(Fake::default()), true, Mode::Service).unwrap();
+        assert!(agent.admit(&consent, elsewhere).is_err());
+        assert!(agent.admit(&Request::Shutdown, here).is_err());
+        // The test runs where the service's agent would be the one at the screen. Only Windows
+        // has sessions to be in.
+        assert_eq!(agent.admit(&consent, here).is_ok(), cfg!(windows));
+        assert_eq!(agent.admit(&Request::SetSharing { on: true }, here).is_ok(), cfg!(windows));
+
+        // The pipe of a user's agent lets in that user only, wherever they are.
+        let user_path = seeded("user-admits", false);
+        let user = Agent::open(&user_path, Box::new(Fake::default())).unwrap();
+        user.admit(&consent, elsewhere).unwrap();
+        user.admit(&Request::Shutdown, elsewhere).unwrap();
+        cleanup(&path);
+        cleanup(&user_path);
     }
 
     #[cfg(unix)]

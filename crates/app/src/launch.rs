@@ -144,7 +144,7 @@ fn agent_args(command: &[&str]) -> Vec<std::ffi::OsString> {
 /// prompt for administrator rights and nothing was started; call it off the window's thread.
 pub fn start_agent(rights: Rights) -> Result<bool> {
     match rights {
-        Rights::Normal => spawn_agent(&agent_args(&[])).map(|()| true),
+        Rights::Normal => spawn_agent(&agent_args(&run_args(false))).map(|()| true),
         // Taking over is the same as starting when no agent runs, and settles the one that may
         // have come up meanwhile.
         Rights::Administrator => restart_agent(rights),
@@ -196,8 +196,36 @@ fn spawn_agent(args: &[std::ffi::OsString]) -> Result<()> {
     Ok(())
 }
 
-/// The arguments of an agent that takes over from the one that runs.
-const REPLACE_ARGS: [&str; 2] = ["run", "--replace"];
+/// The arguments that run this user's agent, one that takes over from the running one if
+/// `replace`. On Windows the service shares the PC, and the agent runs as this user's only when
+/// told so.
+fn run_args(replace: bool) -> Vec<&'static str> {
+    let mut args = vec!["run"];
+    if replace {
+        args.push("--replace");
+    }
+    if cfg!(windows) {
+        args.push(USER_MODE);
+    }
+    args
+}
+
+/// The controller's argument, and the agent's, for running this user's agent on Windows
+/// instead of the service. macOS has nothing else.
+pub const USER_MODE: &str = "--user-mode";
+
+static USER_MODE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets, once, whether this controller starts and keeps this user's agent.
+pub fn set_user_mode(on: bool) {
+    let _ = USER_MODE_ON.set(on);
+}
+
+/// Whether this controller starts and keeps this user's agent: always on macOS, on Windows only
+/// when started with [`USER_MODE`]. Otherwise it only installs, removes and talks to the service.
+pub fn user_mode() -> bool {
+    !cfg!(windows) || USER_MODE_ON.get().copied().unwrap_or(false)
+}
 
 /// How an agent that takes over from the running one is started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +241,7 @@ pub enum Rights {
 /// call it off the window's thread. `Ok(false)` means the user said no there; nothing was
 /// started and the running agent goes on as it was.
 pub fn restart_agent(rights: Rights) -> Result<bool> {
-    let args = agent_args(&REPLACE_ARGS);
+    let args = agent_args(&run_args(true));
     match rights {
         Rights::Normal => spawn_agent(&args).map(|()| true),
         Rights::Administrator => start_elevated(&sibling("lampodesk-agent"), &command_line(&args)),
@@ -256,6 +284,117 @@ fn start_elevated(program: &Path, args: &str) -> Result<bool> {
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
         Err(e) => Err(anyhow::anyhow!(e)).with_context(|| format!("starting {} as administrator", program.display())),
     }
+}
+
+/// Installing or removing the Windows service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceChange {
+    Install,
+    Uninstall,
+}
+
+/// Has the agent beside this program install or remove the Windows service, as administrator,
+/// and waits until it is done. Windows asks the user first; `Ok(false)` means they said no and
+/// nothing changed. Call it off the window's thread.
+///
+/// This PC's ID and password move to the service from the configuration of the agent this
+/// window starts, and back to it on removal.
+pub fn change_service(change: ServiceChange) -> Result<bool> {
+    let place = AGENT_PLACE.get().cloned().unwrap_or_default();
+    let mut args: Vec<std::ffi::OsString> = vec!["service".into()];
+    match change {
+        ServiceChange::Install => {
+            args.push("install".into());
+            if let Some(config) = place.config {
+                args.push("--from-config".into());
+                args.push(config.into_os_string());
+            }
+        }
+        ServiceChange::Uninstall => {
+            args.push("uninstall".into());
+            if let Some(config) = place.config {
+                args.push("--to-config".into());
+                args.push(config.into_os_string());
+            }
+        }
+    }
+    let attempt = attempt_name();
+    args.push("--attempt".into());
+    args.push(attempt.clone().into());
+    match run_elevated(&sibling("lampodesk-agent"), &command_line(&args))? {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(code) => {
+            Err(anyhow::anyhow!(install_failure(&attempt).unwrap_or_else(|| format!("the agent ended with code {code}"))))
+        }
+    }
+}
+
+/// A name for one install or removal, unlike any other this machine has seen: this process
+/// and the time to the nanosecond. The agent marks its line in `install.log` with it.
+fn attempt_name() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
+/// Why the install or removal called `attempt` failed, as the agent wrote it to its
+/// `install.log`. Nothing when it wrote no line for it, as when it failed before the log folder
+/// was there: a line of an earlier attempt says nothing about this one.
+fn install_failure(attempt: &str) -> Option<String> {
+    let dir = std::env::var_os("ProgramData").map(PathBuf::from)?;
+    let text = std::fs::read_to_string(dir.join("lampodesk").join("logs").join("install.log")).ok()?;
+    failure_of(&text, attempt)
+}
+
+/// The reason on the last line of `log` marked `attempt`, if that line says it failed. The
+/// agent writes `<time> [<attempt>] failed: <why>` or `<time> [<attempt>] ok: ...`.
+fn failure_of(log: &str, attempt: &str) -> Option<String> {
+    let mark = format!(" [{attempt}] ");
+    let outcome = log.lines().rev().find_map(|line| line.split_once(&mark).map(|(_, outcome)| outcome))?;
+    outcome.strip_prefix("failed: ").map(str::to_string)
+}
+
+/// Runs `program` as administrator and waits for it: its exit code, or `None` when the user said
+/// no to Windows' prompt.
+#[cfg(windows)]
+fn run_elevated(program: &Path, args: &str) -> Result<Option<u32>> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let (verb, file, parameters) = (HSTRING::from("runas"), HSTRING::from(program.as_os_str()), HSTRING::from(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => {}
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(e) => return Err(anyhow::anyhow!(e)).with_context(|| format!("starting {} as administrator", program.display())),
+    }
+    if info.hProcess.is_invalid() {
+        anyhow::bail!("Windows did not say how {} went", program.display());
+    }
+    let mut code = 0u32;
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let read = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        read.context("reading how the agent ended")?;
+    }
+    Ok(Some(code))
+}
+
+#[cfg(not(windows))]
+fn run_elevated(_program: &Path, _args: &str) -> Result<Option<u32>> {
+    anyhow::bail!("the service is only on Windows")
 }
 
 /// Only Windows has a prompt to run a program as administrator.
@@ -305,6 +444,29 @@ mod tests {
         set_wants_administrator(false).unwrap();
         assert!(!wants_administrator());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_this_attempts_failure_is_shown() {
+        let log = "\
+1765000000 failed: installing the service: from the command line\n\
+1765000100 [11-1] failed: installing the service: creating C:\\ProgramData\\lampodesk: access is denied\n\
+1765000200 [22-2] ok: removing the service\n\
+1765000300 [33-3] failed: installing the service: starting the service: timed out\n";
+        assert_eq!(failure_of(log, "11-1").as_deref(), Some("installing the service: creating C:\\ProgramData\\lampodesk: access is denied"));
+        assert_eq!(failure_of(log, "33-3").as_deref(), Some("installing the service: starting the service: timed out"));
+        // It went well.
+        assert_eq!(failure_of(log, "22-2"), None);
+        // The agent wrote nothing for it, as when the log folder was not there yet: the failure
+        // of the attempt before it is not this one's.
+        assert_eq!(failure_of(log, "44-4"), None);
+        assert_eq!(failure_of("", "44-4"), None);
+        // One attempt's name does not match another's that starts the same.
+        assert_eq!(failure_of(log, "3"), None);
+
+        // Kept whole by the agent, which drops anything but letters, digits and `-`.
+        let name = attempt_name();
+        assert!(name.chars().all(|c| c.is_ascii_digit() || c == '-'), "{name}");
     }
 
     #[test]

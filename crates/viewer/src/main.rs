@@ -13,6 +13,7 @@ mod render;
 mod rtp;
 mod session;
 mod system_keys;
+mod words;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -54,6 +55,9 @@ enum Command {
         /// Test hook: send this file to the host once the picture is up.
         #[arg(long, hide = true)]
         test_send_file: Option<PathBuf>,
+        /// Test hook: ask the host for a file chosen at its screen once the picture is up.
+        #[arg(long, hide = true)]
+        test_pick: bool,
         /// Test hook: move the remote pointer to X,Y (each 0..1) once the picture is up.
         #[arg(long, hide = true, value_parser = parse_point)]
         test_pointer: Option<(f32, f32)>,
@@ -96,7 +100,7 @@ fn main() -> Result<()> {
     // A viewer showing a 4K screen uses well under a gigabyte.
     lampodesk_guard::watch("lampodesk-viewer", 3072);
     match cli.command {
-        Command::Connect { id, view_only, test_pointer, test_send_file } => {
+        Command::Connect { id, view_only, test_pointer, test_send_file, test_pick } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
             lampodesk_core::logging::ended(connect(
                 config_path,
@@ -104,6 +108,7 @@ fn main() -> Result<()> {
                 view_only,
                 test_pointer,
                 test_send_file,
+                test_pick,
                 cli.software_decoder,
                 cli.snapshot,
                 cli.exit_after,
@@ -162,6 +167,7 @@ fn connect(
     view_only: bool,
     test_pointer: Option<(f32, f32)>,
     test_send_file: Option<PathBuf>,
+    test_pick: bool,
     force_software: bool,
     snapshot: Option<(PathBuf, u64)>,
     exit_after: Option<u64>,
@@ -210,6 +216,7 @@ fn connect(
         view_only,
         test_pointer,
         test_send_file,
+        test_pick,
         snapshot,
         exit_after,
         test_minimize_after,
@@ -334,6 +341,7 @@ fn play(
         view_only: true,
         test_pointer: None,
         test_send_file: None,
+        test_pick: false,
         snapshot,
         exit_after,
         test_minimize_after,

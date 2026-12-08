@@ -179,10 +179,10 @@ mod native {
 }
 
 /// The command line Windows runs at login: the controller, quoted for a path with spaces, told to
-/// start the agent.
+/// start this user's agent.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn run_command(program: &str) -> String {
-    format!("\"{program}\" {START_AGENT}")
+    format!("\"{program}\" {START_AGENT} {}", launch::USER_MODE)
 }
 
 #[cfg(test)]
@@ -193,7 +193,7 @@ mod tests {
     fn the_windows_command_survives_spaces_in_the_path() {
         assert_eq!(
             run_command(r"C:\Program Files\lampodesk\lampodesk.exe"),
-            r#""C:\Program Files\lampodesk\lampodesk.exe" --start-agent"#
+            r#""C:\Program Files\lampodesk\lampodesk.exe" --start-agent --user-mode"#
         );
     }
 

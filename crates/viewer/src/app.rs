@@ -19,7 +19,7 @@ use lampodesk_icon::Link;
 use crate::cursor;
 use crate::decode::Frame;
 use crate::input;
-use crate::overlay::{Action, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
+use crate::overlay::{Action, Again, OverlayUi, TransferUpdate, View, TOOLBAR_HEIGHT};
 use crate::prefs::{self, Prefs};
 use crate::pipeline::Shared;
 use crate::render::{Overlay, Renderer};
@@ -34,8 +34,8 @@ pub enum UiEvent {
     /// Connection status for the title bar, and how the connection is for the icon.
     Status(String, Link),
     /// A short-lived message for the title bar (file transfer progress and results).
-    Notice(String),
-    /// News about a file being sent, for the file panel.
+    Notice(crate::words::Notice),
+    /// News about a file going either way, for the file panel.
     Transfer(TransferUpdate),
     /// The session is over; show the reason and close.
     Quit(String),
@@ -53,8 +53,10 @@ pub enum Outgoing {
     Control(proto::Body),
     /// A file dropped on the window, or chosen in the file panel, to be sent to the host.
     File(std::path::PathBuf),
-    /// Stop sending the file with this transfer id.
+    /// Stop the transfer with this id, whichever way it goes.
     CancelFile(u64),
+    /// Ask the host for a file, chosen at its screen; see [`proto::FilePick`].
+    Pick,
 }
 
 pub struct Options {
@@ -67,6 +69,8 @@ pub struct Options {
     pub snapshot: Option<(PathBuf, u64)>,
     /// Test hook: once the picture is up, send this file to the host.
     pub test_send_file: Option<std::path::PathBuf>,
+    /// Test hook: once the picture is up, ask the host for a file chosen at its screen.
+    pub test_pick: bool,
     /// Test hook: once the picture is up, move the remote pointer to this normalised position.
     pub test_pointer: Option<(f32, f32)>,
     /// Close the window after this many presented pictures.
@@ -392,12 +396,9 @@ impl App {
                     self.send_file(path);
                 }
             }
-            Action::Retry(path) => self.send_file(path),
-            Action::Cancel(id) => {
-                if let Some(tx) = &self.options.input {
-                    let _ = tx.send(Outgoing::CancelFile(id));
-                }
-            }
+            Action::Retry(Again::Send(path)) => self.send_file(path),
+            Action::Retry(Again::Pick) | Action::PickRemote => self.send_about_files(Outgoing::Pick),
+            Action::Cancel(id) => self.send_about_files(Outgoing::CancelFile(id)),
             Action::NextSystemKeys => {
                 self.prefs.system_keys = self.prefs.system_keys.next();
                 self.save_prefs();
@@ -505,8 +506,13 @@ impl App {
     /// Files go out whether or not the window is view-only: that switch is about the mouse
     /// and the keyboard.
     fn send_file(&self, path: PathBuf) {
+        self.send_about_files(Outgoing::File(path));
+    }
+
+    /// Anything about files goes whether or not the window is view-only, as files do.
+    fn send_about_files(&self, message: Outgoing) {
         if let Some(tx) = &self.options.input {
-            let _ = tx.send(Outgoing::File(path));
+            let _ = tx.send(message);
         }
     }
 
@@ -543,6 +549,9 @@ impl App {
 
         if let (Some(path), 30) = (&self.options.test_send_file, self.presented) {
             self.send_file(path.clone());
+        }
+        if self.options.test_pick && self.presented == 30 {
+            self.send_about_files(Outgoing::Pick);
         }
         if let (Some((x, y)), 30) = (self.options.test_pointer, self.presented) {
             self.send(Outgoing::Pointer(proto::Body::MouseMove(proto::MouseMove { x, y })));
@@ -768,7 +777,9 @@ impl ApplicationHandler<UiEvent> for App {
                 if let Some(window) = &self.window { window.request_redraw(); }
             }
             UiEvent::Notice(notice) => {
-                self.notice = notice;
+                // In the panel's language, which is English where no Korean font was found.
+                let korean = self.overlay.as_ref().map_or_else(crate::words::korean, OverlayUi::korean);
+                self.notice = notice.say(korean);
                 self.update_title();
             }
             UiEvent::Transfer(update) => {

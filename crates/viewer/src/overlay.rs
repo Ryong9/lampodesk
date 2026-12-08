@@ -1,4 +1,5 @@
-//! The session toolbar and the file panel, drawn over the remote picture.
+//! The session toolbar and the file panel, drawn over the remote picture. The panel sends files
+//! to the remote machine and takes files from it, each chosen in a window on its screen.
 //!
 //! In a normal window the toolbar sits above the picture and the file panel beside it, so
 //! neither hides any of the remote screen. In full screen the picture takes the whole display,
@@ -19,6 +20,7 @@ use winit::window::{CursorIcon, Window};
 
 use crate::prefs::SystemKeys;
 use crate::render::Overlay;
+use crate::words::reason_in;
 
 /// Height of the toolbar and width of the file panel, in logical points.
 pub const TOOLBAR_HEIGHT: f32 = 48.0;
@@ -59,12 +61,29 @@ const BAD_TINT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xE8);
 const DANGER: Color32 = Color32::from_rgb(0xF2, 0xB8, 0xB5);
 const DANGER_INK: Color32 = Color32::from_rgb(0x5C, 0x0F, 0x0B);
 
-/// News about one file being sent, from the session.
+/// News about one file going either way, from the session.
 #[derive(Debug, Clone)]
 pub enum TransferUpdate {
-    Started { id: u64, path: PathBuf, name: String, total: u64 },
+    Started { id: u64, name: String, total: u64, again: Again },
     Progress { id: u64, sent: u64 },
+    /// A file of the remote machine, chosen there, is on its way: its name and size.
+    Offered { id: u64, name: String, total: u64 },
     Finished { id: u64, result: Result<(), String> },
+}
+
+/// What a transfer was, to do it again: a file of this machine sent, or one of the remote
+/// machine asked for, to be chosen there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Again {
+    Send(PathBuf),
+    Pick,
+}
+
+/// What the panel shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tab {
+    Send,
+    Fetch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +96,7 @@ enum TransferState {
 #[derive(Debug, Clone)]
 struct Transfer {
     id: u64,
-    path: PathBuf,
+    again: Again,
     name: String,
     total: u64,
     sent: u64,
@@ -95,8 +114,8 @@ struct Transfers(Vec<Transfer>);
 impl Transfers {
     fn apply(&mut self, update: TransferUpdate) {
         match update {
-            TransferUpdate::Started { id, path, name, total } => {
-                self.0.insert(0, Transfer { id, path, name, total, sent: 0, state: TransferState::Sending });
+            TransferUpdate::Started { id, name, total, again } => {
+                self.0.insert(0, Transfer { id, again, name, total, sent: 0, state: TransferState::Sending });
                 while self.0.len() > MAX_LISTED {
                     // Never one that is still being sent: its progress and its end are yet to come.
                     let Some(oldest_done) = self.0.iter().rposition(|t| t.state != TransferState::Sending) else { break };
@@ -106,6 +125,12 @@ impl Transfers {
             TransferUpdate::Progress { id, sent } => {
                 if let Some(transfer) = self.0.iter_mut().find(|t| t.id == id) {
                     transfer.sent = sent.min(transfer.total);
+                }
+            }
+            TransferUpdate::Offered { id, name, total } => {
+                if let Some(transfer) = self.0.iter_mut().find(|t| t.id == id) {
+                    transfer.name = name;
+                    transfer.total = total;
                 }
             }
             TransferUpdate::Finished { id, result } => {
@@ -124,6 +149,17 @@ impl Transfers {
 
     fn sending(&self) -> usize {
         self.0.iter().filter(|t| t.state == TransferState::Sending).count()
+    }
+
+    /// Whether a file is being chosen at the remote machine, and has not been offered yet.
+    fn picking(&self) -> bool {
+        self.0.iter().any(Transfer::picking)
+    }
+}
+
+impl Transfer {
+    fn picking(&self) -> bool {
+        self.again == Again::Pick && self.state == TransferState::Sending && self.name.is_empty()
     }
 }
 
@@ -241,8 +277,10 @@ pub enum Action {
     /// The next of the settings for when the keys Windows keeps for itself are taken.
     NextSystemKeys,
     PickFiles,
-    Retry(PathBuf),
+    Retry(Again),
     Cancel(u64),
+    /// Choose a file of the remote machine at its screen, and take it; see [`proto::FilePick`].
+    PickRemote,
     /// The full-screen tab was dragged to this share of the window's height; worth remembering.
     HandleMoved(f32),
 }
@@ -290,6 +328,7 @@ pub struct OverlayUi {
     pending: Vec<Action>,
     pointer: Option<winit::dpi::PhysicalPosition<f64>>,
     transfers: Transfers,
+    tab: Tab,
 }
 
 impl OverlayUi {
@@ -321,7 +360,13 @@ impl OverlayUi {
             pending: Vec::new(),
             pointer: None,
             transfers: Transfers::default(),
+            tab: Tab::Send,
         }
+    }
+
+    /// Whether the interface speaks Korean.
+    pub fn korean(&self) -> bool {
+        self.korean
     }
 
     fn t(&self, ko: &'static str, en: &'static str) -> &'static str {
@@ -642,10 +687,10 @@ impl OverlayUi {
                     }
                     let sending = self.transfers.sending();
                     let files = match (self.korean, sending) {
-                        (true, 0) => "파일 보내기".to_string(),
-                        (true, n) => format!("파일 보내기 ({n})"),
-                        (false, 0) => "Send files".to_string(),
-                        (false, n) => format!("Send files ({n})"),
+                        (true, 0) => "파일 전송".to_string(),
+                        (true, n) => format!("파일 전송 ({n})"),
+                        (false, 0) => "Files".to_string(),
+                        (false, n) => format!("Files ({n})"),
                     };
                     if ui.add(bar_button(&files, self.panel_open)).clicked() {
                         self.panel_open = !self.panel_open;
@@ -661,7 +706,14 @@ impl OverlayUi {
         ui.visuals_mut().override_text_color = Some(INK);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.t("원격 PC로 파일 보내기", "Send files to the remote PC")).size(17.0).strong());
+            for (tab, text) in [(Tab::Send, self.t("보내기", "Send")), (Tab::Fetch, self.t("받기", "Receive"))] {
+                let on = self.tab == tab;
+                let label = RichText::new(text).size(16.0).strong().color(if on { Color32::WHITE } else { INK });
+                let button = Button::new(label).fill(if on { ACCENT } else { SURFACE }).stroke(Stroke::new(1.0, if on { ACCENT } else { LINE }));
+                if ui.add(button).clicked() {
+                    self.tab = tab;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(Button::new(self.t("닫기", "Close")).fill(SURFACE).stroke(Stroke::new(1.0, LINE))).clicked() {
                     self.panel_open = false;
@@ -669,6 +721,89 @@ impl OverlayUi {
             });
         });
 
+        match self.tab {
+            Tab::Send => self.send_area(ui, actions),
+            Tab::Fetch => self.fetch_area(ui, actions),
+        }
+
+        ui.label(RichText::new(self.t("이번 세션의 전송", "Transfers in this session")).color(MUTED).small());
+        if self.transfers.0.is_empty() {
+            ui.label(RichText::new(self.t("아직 주고받은 파일이 없습니다.", "No files yet.")).color(MUTED));
+        }
+        let picking = self.transfers.picking();
+        ScrollArea::vertical().id_salt("transfers").auto_shrink([false, false]).show(ui, |ui| {
+            for transfer in &self.transfers.0 {
+                let receiving = transfer.again == Again::Pick;
+                let failed = matches!(transfer.state, TransferState::Failed(_));
+                Frame::new()
+                    .fill(if failed { BAD_TINT } else { SURFACE })
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if transfer.name.is_empty() {
+                            ui.label(RichText::new(self.t("원격 PC의 파일", "A file of the remote PC")).strong());
+                        } else {
+                            ui.label(RichText::new(&transfer.name).strong());
+                        }
+                        match &transfer.state {
+                            TransferState::Sending if transfer.picking() => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(self.t("원격 PC 화면에 뜬 창에서 파일을 고르세요", "Choose the file in the window on the remote screen"))
+                                            .color(MUTED)
+                                            .small(),
+                                    );
+                                });
+                                if ui.add(Button::new(self.t("취소", "Cancel")).fill(SURFACE).stroke(Stroke::new(1.0, LINE))).clicked() {
+                                    actions.push(Action::Cancel(transfer.id));
+                                }
+                            }
+                            TransferState::Sending => {
+                                let done = if transfer.total == 0 { 1.0 } else { transfer.sent as f32 / transfer.total as f32 };
+                                let direction =
+                                    if receiving { self.t("받는 중", "Receiving") } else { self.t("보내는 중", "Sending") };
+                                ui.label(
+                                    RichText::new(format!("{direction} · {} / {}", human_size(transfer.sent), human_size(transfer.total)))
+                                        .color(MUTED)
+                                        .small(),
+                                );
+                                ui.add(ProgressBar::new(done).desired_height(8.0).fill(ACCENT));
+                                if ui.add(Button::new(self.t("취소", "Cancel")).fill(SURFACE).stroke(Stroke::new(1.0, LINE))).clicked() {
+                                    actions.push(Action::Cancel(transfer.id));
+                                }
+                            }
+                            TransferState::Done => {
+                                let done = if receiving {
+                                    self.t("받음 · 이 PC의 다운로드 폴더", "Received · this computer's Downloads")
+                                } else {
+                                    self.t("보냄", "Sent")
+                                };
+                                ui.label(RichText::new(format!("{done} · {}", human_size(transfer.total))).color(GOOD).small());
+                            }
+                            TransferState::Failed(reason) => {
+                                let reason = reason_in(reason, self.korean);
+                                ui.label(RichText::new(format!("{} · {reason}", self.t("실패", "Failed"))).color(BAD).small());
+                                let again = Button::new(RichText::new(self.t("다시 시도", "Try again")).color(BAD))
+                                    .fill(SURFACE)
+                                    .stroke(Stroke::new(1.0, BAD));
+                                // One pick at a time, as on the Receive tab: the host shows one dialog.
+                                let ready = !(receiving && picking);
+                                if ui.add_enabled(ready, again).clicked() {
+                                    actions.push(Action::Retry(transfer.again.clone()));
+                                }
+                            }
+                        }
+                    });
+            }
+        });
+    }
+}
+
+impl OverlayUi {
+    fn send_area(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         Frame::new().fill(GROUND).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(16)).show(
             ui,
             |ui| {
@@ -690,55 +825,35 @@ impl OverlayUi {
                 });
             },
         );
+    }
 
-        ui.label(RichText::new(self.t("이번 세션의 전송", "Transfers in this session")).color(MUTED).small());
-        if self.transfers.0.is_empty() {
-            ui.label(RichText::new(self.t("아직 보낸 파일이 없습니다.", "Nothing sent yet.")).color(MUTED));
-        }
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for transfer in &self.transfers.0 {
-                let failed = matches!(transfer.state, TransferState::Failed(_));
-                Frame::new()
-                    .fill(if failed { BAD_TINT } else { SURFACE })
-                    .stroke(Stroke::new(1.0, LINE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&transfer.name).strong());
-                        match &transfer.state {
-                            TransferState::Sending => {
-                                let done = if transfer.total == 0 { 1.0 } else { transfer.sent as f32 / transfer.total as f32 };
-                                ui.label(
-                                    RichText::new(format!("{} / {}", human_size(transfer.sent), human_size(transfer.total)))
-                                        .color(MUTED)
-                                        .small(),
-                                );
-                                ui.add(ProgressBar::new(done).desired_height(8.0).fill(ACCENT));
-                                if ui.add(Button::new(self.t("취소", "Cancel")).fill(SURFACE).stroke(Stroke::new(1.0, LINE))).clicked() {
-                                    actions.push(Action::Cancel(transfer.id));
-                                }
-                            }
-                            TransferState::Done => {
-                                ui.label(
-                                    RichText::new(format!("{} · {}", self.t("완료", "Done"), human_size(transfer.total)))
-                                        .color(GOOD)
-                                        .small(),
-                                );
-                            }
-                            TransferState::Failed(reason) => {
-                                ui.label(RichText::new(format!("{} · {reason}", self.t("실패", "Failed"))).color(BAD).small());
-                                let again = Button::new(RichText::new(self.t("다시 시도", "Try again")).color(BAD))
-                                    .fill(SURFACE)
-                                    .stroke(Stroke::new(1.0, BAD));
-                                if ui.add(again).clicked() {
-                                    actions.push(Action::Retry(transfer.path.clone()));
-                                }
-                            }
-                        }
-                    });
-            }
-        });
+    /// A file of the remote machine, chosen in a window that comes up on its screen.
+    fn fetch_area(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let picking = self.transfers.picking();
+        Frame::new().fill(GROUND).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(16)).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.label(self.t(
+                        "원격 PC 화면에 파일 열기 창이 뜹니다. 거기서 파일 하나를 고르고 [보내기]를 누르세요.",
+                        "An Open window comes up on the remote screen. Choose one file there and press Send.",
+                    ));
+                    let pick = Button::new(RichText::new(self.t("원격 PC에서 파일 고르기", "Choose a file on the remote PC")).color(Color32::WHITE).strong())
+                        .fill(ACCENT)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(0.0, 38.0));
+                    if ui.add_enabled(!picking, pick).clicked() {
+                        actions.push(Action::PickRemote);
+                    }
+                    ui.label(
+                        RichText::new(self.t("받은 파일은 이 PC의 다운로드 폴더에 저장됩니다.", "Received files go to this computer's Downloads folder."))
+                            .color(MUTED)
+                            .small(),
+                    );
+                });
+            },
+        );
     }
 }
 
@@ -783,7 +898,7 @@ mod tests {
     use super::*;
 
     fn started(id: u64, total: u64) -> TransferUpdate {
-        TransferUpdate::Started { id, path: PathBuf::from(format!("/tmp/{id}.bin")), name: format!("{id}.bin"), total }
+        TransferUpdate::Started { id, name: format!("{id}.bin"), total, again: Again::Send(PathBuf::from(format!("/tmp/{id}.bin"))) }
     }
 
     #[test]

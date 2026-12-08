@@ -5,7 +5,7 @@
 //! authentication messages.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,9 +13,9 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use lampodesk_core::auth::{HostAuth, Transcript};
 use lampodesk_core::clipboard::ClipboardSync;
-use lampodesk_core::transfer::FileReceiver;
 use lampodesk_core::config::Config;
 use lampodesk_core::peer::{self, Bitrates, Peer};
+use lampodesk_core::transfer;
 use lampodesk_proto::{self as proto, channel, Body, Envelope, SdpKind, SignalMsg};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
@@ -30,6 +30,8 @@ use webrtc::peer_connection::{
     PeerConnectionEventHandler, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
 };
 
+use crate::files::Files;
+use crate::pick::NotPicked;
 use crate::input::{self, Injector};
 use crate::video::{self, VideoControl, VideoEvent, VideoSettings};
 use crate::{ConsentOutcome, Events, HostEvent};
@@ -574,7 +576,14 @@ pub(crate) async fn run(
     // Encoded frames and stream events of the running capture, straight from its bounded queue.
     let mut frames: Option<mpsc::Receiver<VideoEvent>> = None;
     let mut clipboard: Option<ClipboardSync> = None;
-    let mut files: Option<FileReceiver> = None;
+    let mut files: Option<Files> = None;
+    // What an offered file is refused with while there is no receiver.
+    let mut files_off = String::from("file transfer is disabled on this host");
+    // The host's files on their way to the viewer: where the viewer's answers about each go.
+    let mut giving: HashMap<u64, mpsc::UnboundedSender<Body>> = HashMap::new();
+    // Their tasks, each from its dialog on. Stopped when the session ends, by being dropped, which
+    // closes a dialog still open.
+    let mut giving_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut takeover: Option<InputOwner<'_>> = None;
     let mut signaling_open = true;
     let deadline = tokio::time::sleep(AUTH_TIMEOUT);
@@ -759,12 +768,100 @@ pub(crate) async fn run(
                                     (None, Body::FileOffer(offer)) => Some(Body::FileResult(proto::FileResult {
                                         id: offer.id,
                                         ok: false,
-                                        detail: "file transfer is disabled on this host".to_string(),
+                                        detail: files_off.clone(),
                                     })),
                                     (None, _) => None,
                                 };
                                 if let Some(reply) = reply {
                                     peer::send(&file, reply).await?;
+                                }
+                            }
+                            (AuthState::Authenticated, Body::FilePick(pick)) if label == channel::FILE => {
+                                while giving_tasks.try_join_next().is_some() {}
+                                giving.retain(|_, to_task| !to_task.is_closed());
+                                let id = pick.id;
+                                let refuse = move |detail: String| Body::FileResult(proto::FileResult { id, ok: false, detail });
+                                match files.as_ref().and_then(Files::shelf) {
+                                    None => peer::send(&file, refuse(not_given(files.is_some(), &files_off))).await?,
+                                    Some(_) if giving.contains_key(&id) => peer::send(&file, refuse("duplicate transfer id".into())).await?,
+                                    Some(_) if giving.len() >= MAX_GIVING => peer::send(&file, refuse("too many transfers in progress".into())).await?,
+                                    Some(shelf) => {
+                                        let (to_task, mut replies) = mpsc::unbounded_channel();
+                                        giving.insert(id, to_task);
+                                        let (file, session, shared) = (file.clone(), session.clone(), shared.clone());
+                                        giving_tasks.spawn(async move {
+                                            let picker = shelf.clone();
+                                            let picking = tokio::task::spawn_blocking(move || picker.pick())
+                                                .await
+                                                .unwrap_or_else(|_| Err("the host cannot show a file dialog now".into()));
+                                            let picking = match picking {
+                                                Ok(picking) => picking,
+                                                Err(detail) => {
+                                                    let _ = peer::send(&file, refuse(detail)).await;
+                                                    return;
+                                                }
+                                            };
+                                            log::info!("[{session}] the viewer asked for a file; a dialog is open at the host");
+                                            // The dialog is up: the viewer waits for it, not for an answer.
+                                            if peer::send(&file, Body::FilePick(proto::FilePick { id })).await.is_err() {
+                                                return;
+                                            }
+                                            // While the dialog is open the viewer only says it gave up.
+                                            let gave_up = async {
+                                                while let Some(reply) = replies.recv().await {
+                                                    if matches!(reply, Body::FileResult(_)) {
+                                                        break;
+                                                    }
+                                                }
+                                            };
+                                            let path = match picking.chosen(gave_up).await {
+                                                Ok(path) => path,
+                                                Err(NotPicked::GaveUp) => {
+                                                    log::info!("[{session}] the viewer stopped waiting for a file");
+                                                    return;
+                                                }
+                                                Err(NotPicked::Because(detail)) => {
+                                                    log::info!("[{session}] no file was given: {detail}");
+                                                    let _ = peer::send(&file, refuse(detail)).await;
+                                                    return;
+                                                }
+                                            };
+                                            let opened = tokio::task::spawn_blocking(move || shelf.open(&path, id))
+                                                .await
+                                                .unwrap_or_else(|_| Err("the host could not open the file".into()));
+                                            let (reader, offer) = match opened {
+                                                Ok(opened) => opened,
+                                                Err(detail) => {
+                                                    let _ = peer::send(&file, refuse(detail)).await;
+                                                    return;
+                                                }
+                                            };
+                                            let (name, size) = match &offer {
+                                                Body::FileOffer(offer) => (offer.name.clone(), offer.size),
+                                                _ => (String::new(), 0),
+                                            };
+                                            // The viewer stops a transfer with its answer; nothing here does.
+                                            let never = AtomicBool::new(false);
+                                            let mut record = GivenRecord { shared, session: session.clone(), name, gone: 0, told: false };
+                                            let outcome = transfer::send(&file, reader, offer, &mut replies, &never, &mut |total| record.gone = total).await;
+                                            match &outcome {
+                                                Ok(_) => log::info!("[{session}] gave the viewer a file of {size} bytes"),
+                                                Err(e) => log::info!("[{session}] a file of {size} bytes was not given: {e:#}"),
+                                            }
+                                            record.tell(&outcome);
+                                        });
+                                    }
+                                }
+                            }
+                            // The viewer's answers about a file this host is giving it.
+                            (AuthState::Authenticated, body @ (Body::FileAccept(_) | Body::FileResult(_))) if label == channel::FILE => {
+                                let id = match &body {
+                                    Body::FileAccept(accept) => accept.id,
+                                    Body::FileResult(result) => result.id,
+                                    _ => continue,
+                                };
+                                if let Some(to_task) = giving.get(&id) {
+                                    let _ = to_task.send(body);
                                 }
                             }
                             (AuthState::Authenticated, body) => {
@@ -806,18 +903,29 @@ pub(crate) async fn run(
 
                         if config.host.allow_clipboard {
                             let to_session = events_tx.clone();
-                            match ClipboardSync::start(move |text| {
+                            // Only on the ordinary desktop: not the lock or sign-in screen, which
+                            // a host running as SYSTEM sees too, and not before anybody signs in.
+                            #[cfg(windows)]
+                            let open = crate::desktop::input_is_ordinary;
+                            #[cfg(not(windows))]
+                            let open = || true;
+                            match ClipboardSync::start_while(move |text| {
                                 let _ = to_session.send(Event::LocalClipboard(text));
-                            }) {
+                            }, open) {
                                 Ok(sync) => clipboard = Some(sync),
                                 Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
                             }
                         }
                         if config.host.allow_file_transfer {
                             let (shared, session) = (shared.clone(), session.clone());
-                            files = Some(FileReceiver::recording(Config::download_dir(&config.host.download_dir), move |file| {
+                            // Only a viewer that may use this machine may take its files: one that
+                            // may only watch could otherwise carry them off unseen.
+                            match Files::open(&config.host.download_dir, config.host.allow_input, move |file| {
                                 shared.events.send(HostEvent::FileReceived { session: session.clone(), file });
-                            }));
+                            }) {
+                                Ok(receiver) => files = Some(receiver),
+                                Err(reason) => files_off = reason,
+                            }
                         }
                         let negotiated = sender
                             .get_parameters()
@@ -933,6 +1041,46 @@ pub(crate) async fn run(
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+/// A file of this host on its way to the viewer, for the connection log: told once, when the
+/// sending ends, or when the session ends first and the task giving it is dropped.
+struct GivenRecord {
+    shared: Arc<Shared>,
+    session: String,
+    name: String,
+    /// The bytes sent so far.
+    gone: u64,
+    told: bool,
+}
+
+impl GivenRecord {
+    fn tell(&mut self, outcome: &Result<transfer::Delivered>) {
+        if std::mem::replace(&mut self.told, true) {
+            return;
+        }
+        let file = transfer::Received::sent(&self.name, self.gone, outcome);
+        self.shared.events.send(HostEvent::FileGiven { session: self.session.clone(), file });
+    }
+}
+
+impl Drop for GivenRecord {
+    fn drop(&mut self) {
+        self.tell(&Err(anyhow!("the session ended")));
+    }
+}
+
+/// Files of this host being given to the viewer at once, a dialog to choose one included.
+const MAX_GIVING: usize = 4;
+
+/// Why the viewer may not have the host's files: `files_off` when there are no files at all,
+/// else because it may not use this machine.
+fn not_given(files: bool, files_off: &str) -> String {
+    if files {
+        "this host gives its files only to a viewer that may control it".to_string()
+    } else {
+        files_off.to_string()
     }
 }
 

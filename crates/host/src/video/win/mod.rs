@@ -398,12 +398,45 @@ impl Reopen {
 
 /// Builds the capture stage, retrying for a while: right after a mode change, a UAC prompt or a
 /// session switch the desktop is briefly not duplicable.
+///
+/// While the screen is on a secure desktop (locked, signing in, a UAC prompt) it waits without a
+/// limit instead, for as long as the session lasts: that is the screen of a machine somebody may
+/// unlock, not a failure. A process of the signed-in user cannot show that desktop or type on it,
+/// and its input meanwhile reaches nothing. A SYSTEM process moves to that desktop instead and
+/// shows it (see [`crate::desktop`]).
 fn build_stage(settings: &VideoSettings, fps: u32, control: &VideoControl, bitrate: u32) -> Result<Stage> {
-    let started = Instant::now();
+    let mut started = Instant::now();
     let mut delay = Duration::from_millis(50);
+    let mut secure_since: Option<Instant> = None;
     loop {
+        // A SYSTEM process moves to the input desktop, whichever it is, and captures it.
+        let on_input_desktop = crate::desktop::follow_input();
+        // While the desktop cannot even be opened, a new device and duplication would fail the
+        // same way. They are not made over and over: on some drivers each one leaks a little.
+        if secure_since.is_some() && !on_input_desktop {
+            if control.stopped() {
+                return Err(anyhow!("the screen was on a secure desktop until the session ended"));
+            }
+            std::thread::sleep(SECURE_DESKTOP_POLL);
+            continue;
+        }
         match Stage::new(settings, fps, control, bitrate) {
-            Ok(stage) => return Ok(stage),
+            Ok(stage) => {
+                if let Some(since) = secure_since {
+                    log::info!("the screen came back from a secure desktop after {} s", since.elapsed().as_secs());
+                }
+                return Ok(stage);
+            }
+            Err(e) if !control.stopped() && on_secure_desktop(&e) => {
+                if secure_since.is_none() {
+                    log::info!("the screen is on a secure desktop (locked, signing in, or a UAC prompt); waiting for it");
+                    secure_since = Some(Instant::now());
+                }
+                // The usual retries count from when the desktop is back.
+                started = Instant::now();
+                delay = Duration::from_millis(50);
+                std::thread::sleep(SECURE_DESKTOP_POLL);
+            }
             Err(e) if started.elapsed() < Duration::from_secs(15) && !control.stopped() => {
                 log::debug!("capture not available yet: {e:#}");
                 std::thread::sleep(delay);
@@ -412,6 +445,18 @@ fn build_stage(settings: &VideoSettings, fps: u32, control: &VideoControl, bitra
             Err(e) => return Err(e).context("starting screen capture"),
         }
     }
+}
+
+/// How often a secure desktop is looked at to see whether the screen is back.
+const SECURE_DESKTOP_POLL: Duration = Duration::from_millis(500);
+
+/// Whether capture failed because the screen is on a desktop this process may not see:
+/// `DuplicateOutput` answers access denied for the secure desktop, and only for it.
+fn on_secure_desktop(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
+        .any(|cause| cause.code() == windows::Win32::Foundation::E_ACCESSDENIED)
 }
 
 /// How many times a second display `index` is refreshed in the mode it is in. `None` when the
@@ -559,6 +604,16 @@ mod tests {
             format!("{:#}", marked((120, false))),
             "the encoder does not take 2560x1600 at 120 pictures a second: ProcessOutput failed"
         );
+    }
+
+    #[test]
+    fn only_access_denied_means_a_secure_desktop() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+        let denied: Result<()> = Err(windows::core::Error::from(E_ACCESSDENIED)).context("DuplicateOutput");
+        assert!(on_secure_desktop(&denied.unwrap_err()), "the lock screen, sign-in or a UAC prompt");
+        let other: Result<()> = Err(windows::core::Error::from(E_FAIL)).context("DuplicateOutput");
+        assert!(!on_secure_desktop(&other.unwrap_err()), "any other failure keeps its time limit");
+        assert!(!on_secure_desktop(&anyhow!("no display")));
     }
 
     #[test]
