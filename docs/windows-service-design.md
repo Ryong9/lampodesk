@@ -137,6 +137,22 @@ UAC의 보안 데스크톱 정책을 켠 상태에서 Windows가 실제로 표�
 
 `HelloReply.mode`와 `Status.mode`에 이미 `Service`가 있다. JSON 요청, 성공 응답, 이벤트, `PROTOCOL=1`은 그대로 쓸 수 있다. 바뀌어야 하는 것은 현재 `Handler::handle(request)`에 없는 호출자 문맥과, `server.rs`가 직접 처리하는 구독의 권한 검사·이벤트 필터다. 기존 `ControlError { code, message }`의 새 코드 값 `permission_denied`는 사용자에게 제안한 상태이며 확정 후에만 구현한다. 기존 클라이언트는 문장을 표시할 수 있다. 관리자 가능 여부 필드나 macOS 권한 필드는 이번에 추가하지 않는다.
 
+**지금 적용한 요청별 권한 (2026-12-08)**
+
+서비스 파이프는 대화형 사용자(`IU`) 모두를 받으므로, 빠른 사용자 전환이나 RDP로 다른 세션에 로그인한 사용자도 서비스 에이전트에 요청을 보낼 수 있다. 에이전트는 연결마다 클라이언트의 Windows 세션(`GetNamedPipeClientSessionId`)과 권한 상승 여부를 `Peer`에 받고, 자기가 맡은 콘솔 세션(서비스가 에이전트를 띄운 세션, 에이전트 프로세스의 세션 ID)과 비교한다. 규칙은 `crates/agent/src/agent.rs`의 `service_admits`에 있고 서비스 모드 에이전트에만 적용한다. 사용자 모드 에이전트의 파이프는 그 사용자만 받으므로 규칙이 그대로다.
+
+| 요청 | 받는 클라이언트 | 거절 코드 |
+|---|---|---|
+| `answer_consent` | 콘솔 세션의 클라이언트만. 다른 세션의 관리자와 세션 0의 서비스도 거절한다(뷰어가 볼 화면은 콘솔 사용자의 것) | `invalid` |
+| `set_sharing(true/false)`, `disconnect_session` | 콘솔 세션의 클라이언트, 또는 권한 상승한 클라이언트 | `needs_elevation` |
+| `shutdown` | 권한 상승한 클라이언트만(서비스 자신은 SYSTEM이라 해당). 서비스가 에이전트를 곧 다시 띄우므로 일반 사용자에게는 뷰어를 끊는 일만 된다 | `needs_elevation` |
+| `set_settings`(접속을 정하는 항목), `set_password`, `enroll` | 권한 상승한 클라이언트만(기존 관리자 권한 에이전트 규칙) | `needs_elevation` |
+| `hello`, `status`, `get_settings`, `subscribe`, `recent_log`, 프레임 속도 | 모든 대화형 사용자(그대로) | |
+
+위 설계 표와 다른 점: `set_sharing(true)`를 콘솔 사용자에게도 허용한다. 컨트롤러는 보통 권한 상승 없이 실행되고 "원격 접속 받기" 스위치가 `set_sharing`을 보낸다. 관리자만 켤 수 있게 하면 콘솔 사용자는 이 스위치를 쓸 수 없다. 켜기는 관리자가 정한 비밀번호·서버·허용 항목만 사용한다. 컨트롤러의 "에이전트" 카드는 서비스 모드에서 끄기·다시 시작 버튼을 보이지 않으므로 `shutdown` 제한의 영향을 받지 않는다. "Windows 서비스" 카드의 설치·제거는 권한 상승한 별도 프로세스와 SCM이 하므로 역시 영향이 없다. 새 오류 코드 `permission_denied`는 사용자 확인 전이라 만들지 않고 기존 코드를 쓴다.
+
+남은 일: 다른 세션의 사용자도 `status`, `subscribe`, `recent_log`로 접속 중인 뷰어와 수락 대기 주소, 접속 기록을 볼 수 있다(비밀은 원래 응답에 없다). 위 설계 표대로 콘솔 사용자·관리자로 좁힐지는 사용자가 정한다.
+
 ## 설정과 비밀번호 보관
 
 | 대상 | 위치·권한과 동작 |
@@ -297,8 +313,8 @@ SCM 조회는 두 토큰 모두 성공했다. 서비스 생성 권한 검사는 
 | 사용자 모드: 보안 데스크톱 동안 세션 유지 | 구현(`crates/host/src/video/win/mod.rs`의 `build_stage`). Windows에서 잠근 채 유지 확인 |
 | 입력 데스크톱 따라가기(캡처·입력 스레드) | 구현(`crates/host/src/desktop.rs`). SYSTEM에서 잠금 화면 표시·입력 확인 |
 | 서비스(`lampodesk-agent service run`, 이름 `lampodesk`, 콘솔 세션에 SYSTEM 에이전트 `run --service` 유지, 콘솔 세션이 바뀌면 다시 띄움) | 구현(`crates/agent/src/service.rs`). 실험 때는 `lampodesk-test`로 손으로 설치 |
-| 자체 설치·제거(`lampodesk-agent service install/uninstall/status`) | 구현. 아래 "설치 기능" 참고. 실제 PC 시험 전 |
-| 서비스 제어 통로 `\\.\pipe\lampodesk-agent` | 구현(`crates/control/src/local.rs`). 소유자 SYSTEM, 대화형 사용자(`IU`)는 읽기·쓰기만(인스턴스 생성 불가). 컨트롤러는 소유자가 SYSTEM인지 확인한다. 요청별 권한은 기존 관리자 권한 에이전트 규칙 그대로(접속을 정하는 설정·비밀번호·서버는 권한 상승한 클라이언트만) |
+| 자체 설치·제거(`lampodesk-agent service install/uninstall/status`) | 구현. 아래 "설치 기능" 참고. 다시 설치할 때 이전 로그를 보존하고(2단계), 컨트롤러는 이번 시도의 실패 사유만 보인다(2026-12-08). 실제 PC 시험 전 |
+| 서비스 제어 통로 `\\.\pipe\lampodesk-agent` | 구현(`crates/control/src/local.rs`). 소유자 SYSTEM, 대화형 사용자(`IU`)는 읽기·쓰기만(인스턴스 생성 불가). 컨트롤러는 소유자가 SYSTEM인지 확인한다. 요청별 권한은 위 "지금 적용한 요청별 권한": 접속을 정하는 설정·비밀번호·서버는 권한 상승한 클라이언트만, 수락 응답은 콘솔 세션만, 공유 켜기·끄기와 세션 끊기는 콘솔 세션이나 권한 상승한 클라이언트, 에이전트 종료는 권한 상승한 클라이언트만. 단위 시험만 했고 다른 세션(빠른 사용자 전환, RDP)에서의 실제 시험 전 |
 | 컨트롤러: 서비스가 있으면 그 에이전트에 연결, "Windows 서비스" 카드(설치·제거 버튼) | 구현(`crates/app/src/link.rs`, `launch.rs`, `ui.rs`) |
 | 서비스 모드 파일 받기(사용자 권한) | 구현(`crates/host/src/files.rs`, `user.rs`). SYSTEM으로 도는 호스트는 콘솔 세션에 로그인한 사용자의 토큰(`WTSQueryUserToken`)으로 그 사용자의 다운로드 폴더(`SHGetKnownFolderPath`)를 찾고, 파일을 만들고 쓰고 지우는 일을 그 사용자로 가장해(`ImpersonateLoggedOnUser`) 한다. 다운로드를 SYSTEM만 쓰는 곳으로 돌려 두어도 그곳에 쓰이지 않고 거절된다. 로그인한 사용자가 없으면 "nobody is signed in at this host"로 거절한다. 사용자 모드의 관리자 권한 에이전트는 예전처럼 끈다. 실제 PC 시험 전 |
 | 서비스 모드 클립보드 | 구현(`ClipboardSync::start_while`, `desktop::input_is_ordinary`). 입력 데스크톱이 `Default`일 때만 읽고 쓴다. 잠금·로그인·UAC 화면(Winlogon)이나 로그인 전에는 읽지 않고, 뷰어가 보낸 것은 버린다. 사용자 모드에서도 같은 판정을 쓴다(잠금 중에는 어차피 열 수 없다). 실제 PC 시험 전 |
@@ -307,12 +323,12 @@ SCM 조회는 두 토큰 모두 성공했다. 서비스 생성 권한 검사는 
 
 ## 설치 기능 (자체 설치, 2026-12-07)
 
-컨트롤러 설정의 "Windows 서비스" 카드나 명령 `lampodesk-agent service install`로 설치한다. 둘 다 Windows가 관리자 권한을 한 번 묻는다. 컨트롤러는 권한 상승한 에이전트를 창 없이 실행하고 끝날 때까지 기다린 뒤, 실패하면 `install.log`의 마지막 줄을 보여 준다.
+컨트롤러 설정의 "Windows 서비스" 카드나 명령 `lampodesk-agent service install`로 설치한다. 둘 다 Windows가 관리자 권한을 한 번 묻는다. 컨트롤러는 권한 상승한 에이전트를 창 없이 실행하고 끝날 때까지 기다린 뒤, 실패하면 `install.log`에서 이번 시도의 사유를 보여 준다. 컨트롤러는 시도마다 이름(프로세스 ID와 나노초 시각)을 지어 숨은 옵션 `--attempt`로 넘기고, 에이전트는 결과 줄에 `<시각> [<시도>] failed: <사유>` 또는 `<시각> [<시도>] ok: …`로 적는다. 컨트롤러는 그 시도가 표시된 줄만 읽는다. 로그 폴더가 생기기 전에 실패해 줄이 없으면 "the agent ended with code N"을 보여 주고, 이전 시도의 사유는 쓰지 않는다.
 
 | 순서 | 설치(`service install [--from-config 파일]`) |
 |---|---|
 | 1 | 권한 상승 확인. 이 사용자의 에이전트에 종료를 요청한다(같은 ID). |
-| 2 | 서비스가 이미 있으면 멈춘다(갱신). 없으면 `%ProgramData%\lampodesk`를 지우고 새로 만든다: 일반 사용자는 ProgramData에 폴더를 미리 만들 수 있으므로 남아 있던 것은 믿지 않는다. |
+| 2 | 서비스가 이미 있으면 멈춘다(갱신). 없으면 남아 있던 `%ProgramData%\lampodesk`를 살핀다(`keep_or_set_aside`). 일반 사용자는 ProgramData에 폴더를 미리 만들 수 있다. 소유자가 SYSTEM·Administrators·TrustedInstaller이고 그 밖의 계정에는 읽기·실행만 허용하는 폴더(이전 설치가 만들고 제거가 `logs`와 함께 남긴 것)는 그대로 두어 이전 로그를 이어 쓴다. 그 밖의 것(사용자가 만든 폴더, 사용자가 쓸 수 있는 폴더, 링크·접합점)은 지우지 않고 `%ProgramData%\lampodesk.before-<유닉스 시각>`으로 옮겨 안의 로그를 보존하고, 서비스는 그 안의 어떤 것도 쓰지 않는다. 옮길 수 없으면 설치가 실패한다. 남아 있던 `service` 폴더는 지운다: 기기 ID는 5단계에서 사용자 설정으로부터 받는다. |
 | 3 | `%ProgramData%\lampodesk`(소유자 Administrators, SYSTEM·Administrators 모든 권한, Users 읽기), 그 아래 `logs`(같은 권한, 사용자가 로그를 읽을 수 있음), `service`(SYSTEM·Administrators만). 상속을 막고 소유자까지 정한다. |
 | 4 | 이 프로그램을 `%ProgramFiles%\lampodesk\lampodesk-agent.exe`로 복사한다. 관리자만 바꿀 수 있는 곳이어야 SYSTEM이 실행해도 된다. |
 | 5 | 서비스 설정이 없으면 `--from-config`(기본: 이 사용자의 설정)를 `service\config.toml`로 복사한다. 기기 ID·소유 토큰·비밀번호·서버가 그대로 옮겨 간다. 옮길 것이 없으면 아무것도 만들지 않고, 서비스 에이전트가 처음 시작할 때 평소처럼 ID를 만들거나 받는다. 사용자 설정 파일은 지우지 않는다. |
