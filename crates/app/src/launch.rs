@@ -318,19 +318,40 @@ pub fn change_service(change: ServiceChange) -> Result<bool> {
             }
         }
     }
+    let attempt = attempt_name();
+    args.push("--attempt".into());
+    args.push(attempt.clone().into());
     match run_elevated(&sibling("lampodesk-agent"), &command_line(&args))? {
         None => Ok(false),
         Some(0) => Ok(true),
-        Some(code) => Err(anyhow::anyhow!(install_failure().unwrap_or_else(|| format!("the agent ended with code {code}")))),
+        Some(code) => {
+            Err(anyhow::anyhow!(install_failure(&attempt).unwrap_or_else(|| format!("the agent ended with code {code}"))))
+        }
     }
 }
 
-/// Why the last install or removal failed, as the agent wrote it to its `install.log`.
-fn install_failure() -> Option<String> {
+/// A name for one install or removal, unlike any other this machine has seen: this process
+/// and the time to the nanosecond. The agent marks its line in `install.log` with it.
+fn attempt_name() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
+/// Why the install or removal called `attempt` failed, as the agent wrote it to its
+/// `install.log`. Nothing when it wrote no line for it, as when it failed before the log folder
+/// was there: a line of an earlier attempt says nothing about this one.
+fn install_failure(attempt: &str) -> Option<String> {
     let dir = std::env::var_os("ProgramData").map(PathBuf::from)?;
     let text = std::fs::read_to_string(dir.join("lampodesk").join("logs").join("install.log")).ok()?;
-    let line = text.lines().last()?;
-    line.split_once(" failed: ").map(|(_, why)| why.to_string())
+    failure_of(&text, attempt)
+}
+
+/// The reason on the last line of `log` marked `attempt`, if that line says it failed. The
+/// agent writes `<time> [<attempt>] failed: <why>` or `<time> [<attempt>] ok: ...`.
+fn failure_of(log: &str, attempt: &str) -> Option<String> {
+    let mark = format!(" [{attempt}] ");
+    let outcome = log.lines().rev().find_map(|line| line.split_once(&mark).map(|(_, outcome)| outcome))?;
+    outcome.strip_prefix("failed: ").map(str::to_string)
 }
 
 /// Runs `program` as administrator and waits for it: its exit code, or `None` when the user said
@@ -423,6 +444,29 @@ mod tests {
         set_wants_administrator(false).unwrap();
         assert!(!wants_administrator());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_this_attempts_failure_is_shown() {
+        let log = "\
+1765000000 failed: installing the service: from the command line\n\
+1765000100 [11-1] failed: installing the service: creating C:\\ProgramData\\lampodesk: access is denied\n\
+1765000200 [22-2] ok: removing the service\n\
+1765000300 [33-3] failed: installing the service: starting the service: timed out\n";
+        assert_eq!(failure_of(log, "11-1").as_deref(), Some("installing the service: creating C:\\ProgramData\\lampodesk: access is denied"));
+        assert_eq!(failure_of(log, "33-3").as_deref(), Some("installing the service: starting the service: timed out"));
+        // It went well.
+        assert_eq!(failure_of(log, "22-2"), None);
+        // The agent wrote nothing for it, as when the log folder was not there yet: the failure
+        // of the attempt before it is not this one's.
+        assert_eq!(failure_of(log, "44-4"), None);
+        assert_eq!(failure_of("", "44-4"), None);
+        // One attempt's name does not match another's that starts the same.
+        assert_eq!(failure_of(log, "3"), None);
+
+        // Kept whole by the agent, which drops anything but letters, digits and `-`.
+        let name = attempt_name();
+        assert!(name.chars().all(|c| c.is_ascii_digit() || c == '-'), "{name}");
     }
 
     #[test]

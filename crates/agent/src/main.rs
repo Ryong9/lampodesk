@@ -96,12 +96,19 @@ enum ServiceAction {
         /// The configuration to take this PC's ID and password from. Defaults to this user's.
         #[arg(long)]
         from_config: Option<PathBuf>,
+        /// What the controller that started this calls this attempt, written with its outcome
+        /// to install.log so that it finds this attempt's and no earlier one's.
+        #[arg(long, hide = true)]
+        attempt: Option<String>,
     },
     /// Remove the service. This PC's ID and password go back to a user's configuration.
     Uninstall {
         /// The configuration to hand this PC's ID and password back to. Defaults to this user's.
         #[arg(long)]
         to_config: Option<PathBuf>,
+        /// As for `install`.
+        #[arg(long, hide = true)]
+        attempt: Option<String>,
     },
     /// Say whether the service is installed and running.
     Status,
@@ -224,17 +231,17 @@ fn service_command(action: ServiceAction) -> Result<()> {
             lampodesk_core::logging::init_with_records("lampodesk-service", Some(&logs.join("service-output.log")), &logs);
             lampodesk_core::logging::ended(service::run())
         }
-        ServiceAction::Install { from_config } => {
+        ServiceAction::Install { from_config, attempt } => {
             lampodesk_core::logging::init("lampodesk-agent", None);
             // The agent that shared this PC until now goes first: it holds the same ID.
             stop_user_agent();
             let from = from_config.unwrap_or_else(Config::default_path);
-            record_install("installing", service::install(Some(&from)))
+            record_install("installing", attempt.as_deref(), service::install(Some(&from)))
         }
-        ServiceAction::Uninstall { to_config } => {
+        ServiceAction::Uninstall { to_config, attempt } => {
             lampodesk_core::logging::init("lampodesk-agent", None);
             let to = to_config.unwrap_or_else(Config::default_path);
-            record_install("removing", service::uninstall(Some(&to)))
+            record_install("removing", attempt.as_deref(), service::uninstall(Some(&to)))
         }
         ServiceAction::Status => {
             match service::state() {
@@ -264,19 +271,39 @@ fn stop_user_agent() {
 }
 
 /// Keeps the outcome where the controller, which started this without a window, can read it:
-/// the last line of `install.log` in the service's log folder.
+/// a line of `install.log` in the service's log folder, marked with the controller's name for
+/// this attempt. An install that fails before the folder is there writes nothing, and the
+/// controller then finds no line of its attempt rather than an earlier one's.
 #[cfg(windows)]
-fn record_install(what: &str, result: Result<()>) -> Result<()> {
+fn record_install(what: &str, attempt: Option<&str>, result: Result<()>) -> Result<()> {
     use std::io::Write;
-    let line = match &result {
-        Ok(()) => format!("{} ok: {what} the service\n", unix_now()),
-        Err(e) => format!("{} failed: {what} the service: {e:#}\n", unix_now()),
-    };
+    let line = install_line(unix_now(), attempt, what, result.as_ref().err());
     let path = service::log_dir().join("install.log");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(line.as_bytes());
     }
     result
+}
+
+/// One line of `install.log`:
+///
+/// ```text
+/// 1765000000 [4242-1765000000123456789] failed: installing the service: <why>
+/// 1765000000 ok: removing the service
+/// ```
+///
+/// The bracketed attempt is there when a controller gave one, and the controller reads the line
+/// of its attempt (`install_failure` in the app). Only letters, digits and `-` of it are kept, so
+/// that it cannot break the line; the reason is kept on one line too.
+#[cfg(any(windows, test))]
+fn install_line(time: u64, attempt: Option<&str>, what: &str, error: Option<&anyhow::Error>) -> String {
+    let attempt: String =
+        attempt.unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
+    let marked = if attempt.is_empty() { String::new() } else { format!(" [{attempt}]") };
+    match error {
+        None => format!("{time}{marked} ok: {what} the service\n"),
+        Some(e) => format!("{time}{marked} failed: {what} the service: {}\n", format!("{e:#}").replace(['\r', '\n'], " ")),
+    }
 }
 
 #[cfg(windows)]
@@ -684,4 +711,26 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_install_line_names_its_attempt_and_stays_one_line() {
+        assert_eq!(install_line(7, Some("4242-99"), "installing", None), "7 [4242-99] ok: installing the service\n");
+        let why = anyhow::anyhow!("access is denied").context(r"creating C:\ProgramData\lampodesk");
+        assert_eq!(
+            install_line(7, Some("4242-99"), "installing", Some(&why)),
+            "7 [4242-99] failed: installing the service: creating C:\\ProgramData\\lampodesk: access is denied\n"
+        );
+        // From the command line, without a controller.
+        assert_eq!(install_line(7, None, "removing", None), "7 ok: removing the service\n");
+        // Nothing given can end the line or fake another attempt's mark.
+        assert_eq!(install_line(7, Some("] failed: x\n9 [y"), "removing", None), "7 [failedx9y] ok: removing the service\n");
+        assert_eq!(install_line(7, Some(" \n"), "removing", None), "7 ok: removing the service\n");
+        let broken = anyhow::anyhow!("one\r\ntwo");
+        assert_eq!(install_line(7, None, "removing", Some(&broken)), "7 failed: removing the service: one  two\n");
+    }
 }
