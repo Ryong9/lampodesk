@@ -122,6 +122,11 @@ mod imp {
         false
     }
 
+    /// Only Windows keeps sign-ins in sessions of their own.
+    pub(super) fn session_id() -> Option<u32> {
+        None
+    }
+
     pub(super) struct Listener {
         listener: UnixListener,
     }
@@ -196,11 +201,12 @@ mod imp {
         SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, RevertToSelf, TokenIntegrityLevel, TokenUser,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, RevertToSelf, TokenIntegrityLevel, TokenSessionId,
+        TokenUser,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     };
-    use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, ImpersonateNamedPipeClient};
+    use windows::Win32::System::Pipes::{GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient};
     use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
     use super::*;
@@ -338,6 +344,32 @@ mod imp {
             Err(e) => {
                 log::warn!("could not tell whether this process is elevated; taking it as not: {e:#}");
                 false
+            }
+        }
+    }
+
+    /// The Windows session this process runs in.
+    pub(super) fn session_id() -> Option<u32> {
+        let read = process_token().and_then(|token| token_information(token.0, TokenSessionId));
+        match read {
+            // A DWORD at the start of the buffer.
+            Ok(buffer) => Some(unsafe { *buffer.as_ptr().cast::<u32>() }),
+            Err(e) => {
+                log::warn!("could not tell which Windows session this process runs in: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// The Windows session of the client on a connected pipe instance, as the kernel recorded
+    /// it when the client opened the pipe.
+    fn client_session(pipe: &NamedPipeServer) -> Option<u32> {
+        let mut session = 0u32;
+        match unsafe { GetNamedPipeClientSessionId(HANDLE(pipe.as_raw_handle()), &mut session) } {
+            Ok(()) => Some(session),
+            Err(e) => {
+                log::warn!("could not tell which Windows session a control client runs in: {e}");
+                None
             }
         }
     }
@@ -553,7 +585,8 @@ mod imp {
                         continue;
                     }
                 };
-                tokio::spawn(crate::serve_connection(connected, handler.clone(), crate::Peer { elevated }));
+                let session = client_session(&connected);
+                tokio::spawn(crate::serve_connection(connected, handler.clone(), crate::Peer { elevated, session }));
             }
         }
     }
@@ -603,6 +636,10 @@ mod imp {
         false
     }
 
+    pub(super) fn session_id() -> Option<u32> {
+        None
+    }
+
     pub(super) struct Listener;
 
     pub(super) async fn listen(_endpoint: &Path) -> Result<Listener> {
@@ -624,6 +661,11 @@ mod imp {
 /// or above). Always false elsewhere.
 pub fn elevated() -> bool {
     imp::elevated()
+}
+
+/// The Windows session this process runs in. `None` on other systems.
+pub fn session_id() -> Option<u32> {
+    imp::session_id()
 }
 
 /// The agent's end of the control channel, taken but not yet served.
@@ -806,11 +848,11 @@ mod tests {
         assert!(listen(&service_endpoint()).await.is_err());
     }
 
-    /// Remembers whether the last client it was asked about was elevated, and refuses
+    /// Remembers who the last client it was asked about was, and refuses
     /// `set_sharing` from one that is not.
     struct Gatekeeper {
         events: broadcast::Sender<Event>,
-        seen: std::sync::Mutex<Option<bool>>,
+        seen: std::sync::Mutex<Option<crate::Peer>>,
     }
 
     #[async_trait::async_trait]
@@ -820,7 +862,7 @@ mod tests {
         }
 
         fn admit(&self, request: &Request, peer: crate::Peer) -> Result<(), ControlError> {
-            *self.seen.lock().unwrap() = Some(peer.elevated);
+            *self.seen.lock().unwrap() = Some(peer);
             match request {
                 Request::SetSharing { .. } if !peer.elevated => Err(ControlError::new(ControlError::NEEDS_ELEVATION, "no")),
                 _ => Ok(()),
@@ -837,7 +879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_agent_is_told_whether_a_client_runs_elevated_and_may_refuse_it() {
+    async fn the_agent_is_told_whether_a_client_runs_elevated_and_where_and_may_refuse_it() {
         let path = endpoint("peer");
         clean(&path);
         let gate = Arc::new(Gatekeeper { events: broadcast::channel(4).0, seen: Default::default() });
@@ -850,8 +892,12 @@ mod tests {
 
         let client = connect(&path).await.unwrap();
         client.request(Request::Status).await.unwrap();
-        // This test runs as whatever it was started as; the agent must see the same.
-        assert_eq!(*gate.seen.lock().unwrap(), Some(elevated()));
+        // This test runs as whatever it was started as, in the session it was started in; the
+        // agent must see the same.
+        let seen = gate.seen.lock().unwrap().expect("the agent was asked");
+        assert_eq!(seen.elevated, elevated());
+        assert_eq!(seen.session, session_id());
+        assert_eq!(session_id().is_some(), cfg!(windows));
         let asked = client.set_sharing(true).await;
         if elevated() {
             asked.unwrap();

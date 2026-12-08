@@ -20,6 +20,10 @@ pub struct Peer {
     /// high or above, as it is for an app started with "Run as administrator". Always false on
     /// other systems.
     pub elevated: bool,
+    /// The Windows session the client runs in: the one of a user's sign-in, which fast user
+    /// switching and Remote Desktop keep apart from the one at the screen. As Windows saw it when
+    /// the client connected. `None` on other systems, or when Windows could not say.
+    pub session: Option<u32>,
 }
 
 /// What the agent does with requests. `hello` and `subscribe` are handled by the connection.

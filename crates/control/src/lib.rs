@@ -26,7 +26,7 @@ mod wire;
 pub mod viewer_progress;
 
 pub use client::Client;
-pub use local::{agent_process_id, connect, default_endpoint, elevated, listen, serve, service_endpoint, service_installed, Listener, SERVICE_NAME};
+pub use local::{agent_process_id, connect, default_endpoint, elevated, listen, serve, service_endpoint, service_installed, session_id, Listener, SERVICE_NAME};
 pub use server::{serve_connection, Handler, Peer};
 pub use wire::*;
 
