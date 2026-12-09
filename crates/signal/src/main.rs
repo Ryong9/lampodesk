@@ -207,8 +207,6 @@ enum KeyAction {
     List,
     /// Stop a key from letting anything in, for good.
     Revoke { id: String },
-    /// Let a device key be taken by the next device that shows it.
-    Unbind { id: String },
     /// Print the connection code of a shared key again.
     Code { id: String },
     /// Remove the records of revoked keys.
@@ -448,10 +446,6 @@ fn key_command(file: &std::path::Path, action: KeyAction) -> Result<()> {
         KeyAction::Revoke { id } => {
             let record = store.revoke(&id)?;
             println!("Key {} (\"{}\") is revoked. A running server drops its connections within {}s.", record.id, record.name, KEY_SWEEP.as_secs());
-        }
-        KeyAction::Unbind { id } => {
-            let record = store.unbind(&id)?;
-            println!("Key {} (\"{}\") belongs to the next device that enters its code.", record.id, record.name);
         }
         KeyAction::Code { id } => println!("{}", store.code(&id)?),
         KeyAction::Prune => println!("Removed the records of {} revoked keys.", store.prune()?),
@@ -1084,14 +1078,16 @@ mod tests {
         assert!(ended.is_ok(), "the revoked key's connection was not ended");
         assert_eq!(connect(&url, &headers).await.unwrap_err(), (401, "key-invalid".into()));
 
-        // A shared key's code can be asked for again; untying is for device keys.
+        // A shared key's code can be asked for again.
         let (_, shared) = http(addr, "POST", "/api/keys", &own, r#"{"name":"everyone","shared":true}"#).await;
         let shared: serde_json::Value = serde_json::from_str(&shared).unwrap();
         let shared_id = shared["id"].as_str().unwrap();
         let (status, again) = http(addr, "GET", &format!("/api/keys/{shared_id}/code"), &own, "").await;
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&again).unwrap()["code"], shared["code"]);
-        assert_eq!(http(addr, "POST", &format!("/api/keys/{shared_id}/unbind"), &own, "").await.0, 400);
+        // A key is not untied from its device: a device key's code is not shown again, so nobody
+        // could take it after.
+        assert_eq!(http(addr, "POST", &format!("/api/keys/{shared_id}/unbind"), &own, "").await.0, 404);
         let (status, pruned) = http(addr, "POST", "/api/prune", &own, "").await;
         assert_eq!(status, 200);
         assert!(!pruned.contains("Kim's laptop") && pruned.contains("everyone"));

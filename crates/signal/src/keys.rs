@@ -499,21 +499,6 @@ impl Store {
         })
     }
 
-    /// Lets a device key be taken by the next device that shows it: for a machine that was
-    /// set up again and lost its secret.
-    pub fn unbind(&mut self, id: &str) -> Result<KeyRecord> {
-        self.change_one(id, |record| {
-            if record.kind != Kind::Device {
-                bail!("key {} is shared; it belongs to no device", record.id);
-            }
-            if record.revoked {
-                bail!("key {} was revoked", record.id);
-            }
-            record.device = None;
-            Ok(())
-        })
-    }
-
     /// The connection code of a shared key, to hand to someone new.
     pub fn code(&mut self, id: &str) -> Result<String> {
         self.refresh();
@@ -624,14 +609,9 @@ mod tests {
         // Its code was shown once.
         assert!(store.code(&record.id).is_err());
 
-        // Untied, the next device to show it is its owner, and the first one is the stranger.
-        store.unbind(&record.id).unwrap();
-        assert_eq!(store.check(Some(&key), Some(&second), addr()).unwrap(), record.id);
-        assert_eq!(store.check(Some(&key), Some(&first), addr()), Err(Denied::OtherDevice));
-
         store.revoke(&record.id).unwrap();
+        assert_eq!(store.check(Some(&key), Some(&first), addr()), Err(Denied::Invalid));
         assert_eq!(store.check(Some(&key), Some(&second), addr()), Err(Denied::Invalid));
-        assert!(store.unbind(&record.id).is_err());
     }
 
     #[test]
@@ -730,8 +710,6 @@ mod tests {
         assert!(store.add("two\nlines", Kind::Device).is_err());
         assert!(store.add(&"x".repeat(MAX_NAME_CHARS + 1), Kind::Device).is_err());
         assert!(store.revoke("no-such-key").is_err());
-        let shared = store.list()[0].id.clone();
-        assert!(store.unbind(&shared).is_err(), "a shared key has no owner to let go of");
 
         std::fs::write(&path, b"{ not json").unwrap();
         assert!(Store::open(&path).is_err());

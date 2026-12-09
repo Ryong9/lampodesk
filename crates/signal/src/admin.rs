@@ -308,13 +308,6 @@ fn work(gate: &Gate, method: &Method, parts: &[String], body: &[u8]) -> (Reply, 
             }
             Err(e) => (failed(e), None),
         },
-        (&Method::POST, ["keys", id, "unbind"]) => match store.unbind(id) {
-            Ok(record) => {
-                log::info!("the administrator's page untied key {} (\"{}\") from its device", record.id, record.name);
-                (json(StatusCode::OK, &Issued { id: record.id, name: record.name, code: String::new() }), None)
-            }
-            Err(e) => (failed(e), None),
-        },
         (&Method::GET, ["keys", id, "code"]) => {
             let answer = match store.code(id) {
                 Ok(code) => {
