@@ -1139,6 +1139,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_id_is_one_devices_by_its_key_and_a_copy_of_its_configuration_is_given_another() {
+        let first = lampodesk_enroll::proof::DeviceKey::from_seed(&[1; 32]).unwrap().public();
+        let second = lampodesk_enroll::proof::DeviceKey::from_seed(&[2; 32]).unwrap().public();
+        let registry = serde_json::json!({"devices":[first, second]});
+        let state = State {
+            devices: Some(("test".into(), device_policy::Policy::parse(registry.to_string().as_bytes()).unwrap())),
+            ..State::default()
+        };
+        let state = Arc::new(Mutex::new(state));
+        let token = "t".repeat(32);
+        let register = |device_id: &str, reassign: bool| SignalMsg::Register { device_id: device_id.into(), token: token.clone(), reassign };
+        let (mut tx, mut rx) = Tx::new();
+        let mut answer = || SignalMsg::from_json(&rx.try_recv().unwrap()).unwrap();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let owner = |key: &str| format!("v2:{key}:{}", token_hash(&token));
+
+        tx.device_public = Some(first.clone());
+        handle(1, addr, register("123456789", true), &state, &tx).await;
+        assert_eq!(answer(), SignalMsg::Registered { device_id: None });
+
+        // The same id and the same token from a device with another key: a configuration that
+        // was copied to a second machine. The token alone does not make the id its own.
+        tx.device_public = Some(second.clone());
+        handle(2, addr, register("123456789", false), &state, &tx).await;
+        assert_eq!(answer(), SignalMsg::Error { reason: "device id is owned by another host".into() });
+        handle(2, addr, register("123456789", true), &state, &tx).await;
+        let SignalMsg::Registered { device_id: Some(given) } = answer() else { panic!("no id was given") };
+        assert_ne!(given, "123456789");
+        {
+            let st = state.lock().await;
+            assert_eq!(st.owners.get("123456789"), Some(&owner(&first)), "the first device keeps its id");
+            assert_eq!(st.owners.get(&given), Some(&owner(&second)), "the id given is tied to the key it was given to");
+            assert_eq!(st.hosts.get("123456789"), Some(&1), "and the first device stays online under it");
+            assert_eq!(st.hosts.get(&given), Some(&2));
+        }
+
+        // Each is known by its own id from then on, and neither by the other's.
+        handle(2, addr, register(&given, true), &state, &tx).await;
+        assert_eq!(answer(), SignalMsg::Registered { device_id: None });
+        tx.device_public = Some(first);
+        handle(1, addr, register(&given, false), &state, &tx).await;
+        assert_eq!(answer(), SignalMsg::Error { reason: "device id is owned by another host".into() });
+        assert_eq!(state.lock().await.owners.len(), 2);
+    }
+
+    #[tokio::test]
     async fn an_id_is_forgotten_when_its_machine_has_not_connected_for_long() {
         let mut state = State { forget_after_days: 180, ..Default::default() };
         for id in ["100000001", "100000002", "100000003", "100000004"] {
