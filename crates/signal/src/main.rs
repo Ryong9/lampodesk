@@ -235,6 +235,9 @@ type ConnId = u64;
 #[derive(Clone)]
 struct Tx {
     device_public: Option<String>,
+    /// Let in by a device key, which is tied to this device's signing key: the key vouches for
+    /// the device, and the device registry is not asked.
+    own_key: bool,
     /// Messages as they go on the wire.
     queue: mpsc::Sender<String>,
     /// The bytes waiting in `queue`.
@@ -257,6 +260,7 @@ impl Tx {
         let (queue, rx) = mpsc::channel(OUTGOING_QUEUE);
         let tx = Self {
             device_public: None,
+            own_key: false,
             queue,
             queued: Arc::new(AtomicUsize::new(0)),
             overflowed: Arc::new(Notify::new()),
@@ -299,7 +303,9 @@ struct Session {
 
 #[derive(Default)]
 struct State {
-    /// Present for every production server. A missing or broken policy denies all routes.
+    /// Present for every production server: its public address, which devices sign, and the
+    /// devices the administrator registered. A device that came with a device key of its own
+    /// needs no entry there. A missing or broken registry denies every other device.
     devices: Option<(String, device_policy::Policy)>,
     next_conn: ConnId,
     conns: HashMap<ConnId, Tx>,
@@ -346,7 +352,7 @@ impl State {
     }
 
     fn verified_device(&self, tx: &Tx) -> bool {
-        self.devices.as_ref().is_none_or(|(_, registry)| tx.device_public.as_deref().is_some_and(|k| registry.known(k)))
+        self.devices.as_ref().is_none_or(|(_, registry)| tx.own_key || tx.device_public.as_deref().is_some_and(|k| registry.known(k)))
     }
 
     /// Where the days ids were last used are kept.
@@ -455,7 +461,10 @@ impl State {
 }
 
 fn init(file: &std::path::Path, public_url: &str, mode: KeyMode) -> Result<()> {
-    eprintln!("Device registry: {} (register each device public key once).", keys::beside(file, ".devices.json").display());
+    eprintln!(
+        "Device registry: {} (only for devices that use a shared key; a device key registers its device by itself).",
+        keys::beside(file, ".devices.json").display()
+    );
     let (_, code) = keys::Store::create(file, public_url, matches!(mode, KeyMode::Shared))?;
     println!("Key file: {}", file.display());
     println!("Start the server with: lampodesk-signal --keys {}", file.display());
@@ -628,7 +637,10 @@ async fn main() -> Result<()> {
     if let Some(path) = &policy_path {
         let audience = gate.store().expect("keyed server").public_url().to_owned();
         let policy = device_policy::Policy::load(path).unwrap_or_else(|e| {
-            log::warn!("device policy at {} unavailable; denying registrations and connections: {e}", path.display());
+            log::warn!(
+                "no usable device registry at {}: only devices that come with a device key of their own are served ({e})",
+                path.display()
+            );
             device_policy::Policy::default()
         });
         state.devices = Some((audience, policy));
@@ -671,7 +683,7 @@ async fn main() -> Result<()> {
                 tokio::time::sleep(KEY_SWEEP).await;
                 let valid = reload_device_policy(&state, path.clone()).await;
                 if !valid && previously_valid {
-                    log::warn!("device policy unreadable or invalid; denying new connections");
+                    log::warn!("device registry unreadable or invalid; denying the devices it registered");
                 }
                 previously_valid = valid;
             }
@@ -828,24 +840,32 @@ async fn serve(stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<State>>, ga
     )
     .await
     .context("no handshake in time")??;
-    let (public, key) = if let Some(server) = audience {
+    let (public, key, own_key) = if let Some(server) = audience {
         let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next()).await?.transpose()?;
         let Some(Message::Text(text)) = reply else { anyhow::bail!("device proof required") };
         let public = proof::verify(&server, &nonce, text.as_str())?.to_owned();
-        let known = state.lock().await.devices.as_ref().is_some_and(|(_, policy)| policy.known(&public));
-        if !known {
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::text(proof::REFUSED))).await??;
-            anyhow::bail!("unknown device public key");
-        }
-        let key = gate.admit(&pending.take().context("missing device admission")?, addr)
-            .map_err(|_| anyhow::anyhow!("device enrollment refused"))?;
+        let registered = state.lock().await.devices.as_ref().is_some_and(|(_, policy)| policy.known(&public));
+        // The key was looked at on the request, before anything was proved. Now that the device
+        // has shown its signing key, a device key is tied to it: on the key's first use that
+        // is the enrolment, and from then on no other device comes in by that key.
+        let request = pending.take().context("missing device admission")?;
+        let (key, own_key) = match gate.admit_device(&request, addr, keys::Proven { public: &public, registered }) {
+            Ok(admitted) => admitted,
+            // Told, so that the app stops asking: neither changes by trying again.
+            Err(denied @ (keys::Denied::OtherDevice | keys::Denied::UnknownDevice)) => {
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::text(proof::REFUSED))).await??;
+                anyhow::bail!("device refused: {denied:?}");
+            }
+            Err(denied) => anyhow::bail!("device enrollment refused: {denied:?}"),
+        };
         tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::text(proof::ACCEPTED))).await??;
-        (Some(public), key)
-    } else { (None, None) };
+        (Some(public), Some(key), own_key)
+    } else { (None, None, false) };
     let (mut sink, mut source) = ws.split();
 
     let (mut tx, mut rx) = Tx::with_key(key);
     tx.device_public = public;
+    tx.own_key = own_key;
     let overflowed = tx.overflowed.clone();
     let revoked = tx.revoked.clone();
     let queued = tx.queued.clone();
@@ -1451,11 +1471,10 @@ mod tests {
         assert!(registers(&mut other, second_id).await);
         let (_, refused) = device(&url, &credential, &unknown).await;
         assert_eq!(refused, proof::REFUSED);
+        // A device key vouches for its device: the registry is not asked about it.
         let (_, fresh) = store.add("single device", keys::Kind::Device).unwrap();
         let one = key_header_value(&ConnectionCode::decode(&fresh).unwrap().key);
-        assert_eq!(device(&url, &one, &unknown).await.1, proof::REFUSED);
-        assert_eq!(device(&url, &one, &viewer_key).await.1, proof::ACCEPTED,
-            "unsuccessful public-key authorization must not consume an unused per-device code");
+        assert_eq!(device(&url, &one, &unknown).await.1, proof::ACCEPTED);
         let (mut viewer, ok) = device(&url, &credential, &viewer_key).await;
         assert_eq!(ok, proof::ACCEPTED);
         let SignalMsg::Accepted { session } = request(&mut viewer, id).await else { panic!("allowed viewer refused") };
@@ -1565,6 +1584,83 @@ mod tests {
         })
         .await
         .expect("the revoked device's host is off the server");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_key_enrols_the_device_that_first_uses_its_code() {
+        use lampodesk_enroll::{key_header_value, new_secret, proof, ConnectionCode};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Error;
+
+        /// Err is the status the request was refused with; otherwise what the server said to
+        /// the proof.
+        async fn device(url: &str, credential: &str, secret: &str, signer: &proof::DeviceKey) -> Result<(Client, String), u16> {
+            let mut request = url.into_client_request().unwrap();
+            request.headers_mut().insert(lampodesk_enroll::KEY_HEADER, credential.parse().unwrap());
+            request.headers_mut().insert(lampodesk_enroll::DEVICE_HEADER, secret.parse().unwrap());
+            let (mut socket, response) = match tokio_tungstenite::connect_async(request).await {
+                Ok(connected) => connected,
+                Err(Error::Http(response)) => return Err(response.status().as_u16()),
+                Err(other) => panic!("neither connected nor refused: {other}"),
+            };
+            let nonce = response.headers()[proof::HEADER].to_str().unwrap();
+            socket.send(Message::text(signer.prove(url, nonce).unwrap())).await.unwrap();
+            let verdict = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            Ok((socket, verdict.to_string()))
+        }
+
+        let file = key_file("enrols");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (mut store, _) = keys::Store::create(&file, &url, false).unwrap();
+        let mut code = |name: &str| {
+            let (record, code) = store.add(name, keys::Kind::Device).unwrap();
+            (record.id, key_header_value(&ConnectionCode::decode(&code).unwrap().key))
+        };
+        let ((host_id, host_code), (_, viewer_code), (_, old_code)) = (code("host"), code("viewer"), code("from before"));
+        let gate = Arc::new(access::Gate::new(Some(keys::Store::open(&file).unwrap())));
+        // Nobody is registered: whoever comes in below comes in by a code alone.
+        let state = Arc::new(Mutex::new(State { devices: Some((url.clone(), device_policy::Policy::default())), ..Default::default() }));
+        let (g, s) = (gate.clone(), state.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, addr)) = listener.accept().await {
+                tokio::spawn(serve(stream, addr, s.clone(), g.clone()));
+            }
+        });
+        let signer = |seed: u8| proof::DeviceKey::from_seed(&[seed; 32]).unwrap();
+        let (host_secret, viewer_secret) = (new_secret(), new_secret());
+
+        // Entering the code is the whole enrolment.
+        let (mut host, verdict) = device(&url, &host_code, &host_secret, &signer(1)).await.unwrap();
+        assert_eq!(verdict, proof::ACCEPTED);
+        assert!(registers(&mut host, "123456789").await);
+        // The code is that device's from then on: it comes back by it,
+        assert_eq!(device(&url, &host_code, &host_secret, &signer(1)).await.unwrap().1, proof::ACCEPTED);
+        // and nobody else does. Not another installation that got hold of the code,
+        assert_eq!(device(&url, &host_code, &new_secret(), &signer(2)).await.unwrap_err(), 403);
+        // and not a copy of the first one's settings without its signing key.
+        assert_eq!(device(&url, &host_code, &host_secret, &signer(2)).await.unwrap().1, proof::REFUSED);
+        assert_eq!(device(&url, &host_code, &host_secret, &signer(1)).await.unwrap().1, proof::ACCEPTED, "a stranger's try took nothing");
+
+        // Two devices that each came by a code of their own are introduced to each other.
+        let (mut viewer, verdict) = device(&url, &viewer_code, &viewer_secret, &signer(3)).await.unwrap();
+        assert_eq!(verdict, proof::ACCEPTED);
+        viewer.send(Message::text(SignalMsg::Connect { device_id: "123456789".into() }.to_json())).await.unwrap();
+        let answer = viewer.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(SignalMsg::from_json(answer.as_str()).unwrap(), SignalMsg::Accepted { .. }));
+
+        // A key taken before servers asked for a signing key has its device's secret only. It
+        // is tied to the signing key that device proves next.
+        let old_secret = new_secret();
+        let taken = keys::Store::open(&file).unwrap().check(lampodesk_enroll::key_from_header(&old_code), Some(&old_secret), "127.0.0.1".parse().unwrap());
+        assert!(taken.is_ok());
+        assert_eq!(device(&url, &old_code, &old_secret, &signer(4)).await.unwrap().1, proof::ACCEPTED);
+        assert_eq!(device(&url, &old_code, &old_secret, &signer(5)).await.unwrap().1, proof::REFUSED);
+
+        // Revoking the key is all it takes to put the device out.
+        keys::Store::open(&file).unwrap().revoke(&host_id).unwrap();
+        assert_eq!(device(&url, &host_code, &host_secret, &signer(1)).await.unwrap_err(), 401);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     /// One request to the administrator's page, as a browser or anything else would make it.
