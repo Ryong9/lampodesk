@@ -8,6 +8,12 @@
 //! file copied whole to another machine carries both. What it stops is someone who only got
 //! hold of the code.
 //!
+//! A device key is tied to a second thing as well: the public signing key the device proved to
+//! have when it first came with the key. That is what makes entering the code all there is to
+//! enrolling a device. The server takes the signing key of whoever uses the code first, and
+//! from then on the code lets in that device and no other. A shared key ties nothing, so the
+//! devices that use one are still written down by the administrator (`device_policy`).
+//!
 //! The file is the only place keys are kept, and more than one program writes it: the server
 //! (tying a key to a device, noting when a key was used) and the `key` commands an
 //! administrator runs beside it. Every change takes a lock, reads the file as it is then, and
@@ -63,6 +69,11 @@ pub struct KeyRecord {
     /// SHA-256 of the secret of the device a device key belongs to. None until it is first used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<String>,
+    /// The public signing key of the device a device key belongs to. None until that device
+    /// first proves it has the key's other half; a key taken before servers asked for that
+    /// gets it the next time its device comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public: Option<String>,
     pub created: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used: Option<u64>,
@@ -101,8 +112,19 @@ pub enum Denied {
     Invalid,
     /// A device key that another device has.
     OtherDevice,
+    /// A shared key, shown by a device the administrator has not written down.
+    UnknownDevice,
     /// The key could not be looked into or written down just now. Not the caller's fault.
     Busy,
+}
+
+/// A device that has proved, on this connection, that it holds a signing key.
+#[derive(Clone, Copy)]
+pub struct Proven<'a> {
+    /// The public half of that key.
+    pub public: &'a str,
+    /// Whether the administrator has written this device down in the device registry.
+    pub registered: bool,
 }
 
 pub struct Store {
@@ -365,10 +387,21 @@ impl Store {
     /// device on its first use.
     #[cfg(test)]
     pub fn check(&mut self, key: Option<&str>, device: Option<&str>, addr: IpAddr) -> Result<String, Denied> {
-        self.check_access(key, device, addr, true)
+        self.check_access(key, device, addr, true, None)
     }
 
-    pub(super) fn check_access(&mut self, key: Option<&str>, device: Option<&str>, addr: IpAddr, bind: bool) -> Result<String, Denied> {
+    /// `bind` is false for the look at the request alone, which writes nothing down. `proven`
+    /// is the signing key the device has proved by then, on a server that asks for one: a
+    /// device key is tied to it as it is to the device's secret, and a shared key is let in
+    /// only for a device the administrator registered.
+    pub(super) fn check_access(
+        &mut self,
+        key: Option<&str>,
+        device: Option<&str>,
+        addr: IpAddr,
+        bind: bool,
+        proven: Option<Proven>,
+    ) -> Result<String, Denied> {
         self.refresh();
         let key = key.ok_or(Denied::Required)?;
         if !valid_secret(key) {
@@ -386,48 +419,72 @@ impl Store {
         if record.revoked {
             return Err(Denied::Invalid);
         }
-        let (id, kind, owner) = (record.id.clone(), record.kind, record.device.clone());
-        if kind == Kind::Device {
-            // A device key shown without a device's secret is an app that cannot be told from
-            // any other, which is what this kind of key is there to prevent.
-            let device = device.filter(|d| valid_secret(d)).ok_or(Denied::Invalid)?;
-            let device_hash = sha256_hex(device);
-            match owner {
-                Some(owner) if same(&owner, &device_hash) => {}
-                Some(_) => {
+        let (id, kind, owner, signer) = (record.id.clone(), record.kind, record.device.clone(), record.public.clone());
+        match kind {
+            Kind::Device => {
+                // A device key shown without a device's secret is an app that cannot be told from
+                // any other, which is what this kind of key is there to prevent.
+                let device = device.filter(|d| valid_secret(d)).ok_or(Denied::Invalid)?;
+                let device_hash = sha256_hex(device);
+                let public = proven.map(|proven| proven.public);
+                let mine = owner.as_deref().is_none_or(|owner| same(owner, &device_hash))
+                    && signer.as_deref().zip(public).is_none_or(|(signer, public)| same(signer, public));
+                if !mine {
                     *self.strangers.entry(id).or_default() += 1;
                     return Err(Denied::OtherDevice);
                 }
-                None if bind => self.bind(&id, &device_hash)?,
-                None => {}
+                // Something of this device is not written down yet: its secret on the key's
+                // first use, its signing key the first time it proves one.
+                if bind && (owner.is_none() || (signer.is_none() && public.is_some())) {
+                    self.bind(&id, &device_hash, public)?;
+                }
             }
+            // Nothing ties a shared key to a device, so the device itself has to be known.
+            Kind::Shared if proven.is_some_and(|proven| !proven.registered) => return Err(Denied::UnknownDevice),
+            Kind::Shared => {}
         }
-        if bind { self.used.insert(id.clone(), (now(), addr.to_string())); }
+        if bind {
+            self.used.insert(id.clone(), (now(), addr.to_string()));
+        }
         Ok(id)
     }
 
-    /// Writes down that the key is this device's. Decided against the file as it is under the
-    /// lock: two devices enrolling at once do not both get it.
-    fn bind(&mut self, id: &str, device_hash: &str) -> Result<(), Denied> {
+    /// Whether `id` is a key that belongs to one device.
+    pub(super) fn is_device_key(&self, id: &str) -> bool {
+        self.file.keys.iter().any(|k| k.id == id && k.kind == Kind::Device)
+    }
+
+    /// Writes down that the key is this device's: its secret, and its signing key when it has
+    /// proved one. Decided against the file as it is under the lock: two devices enrolling at
+    /// once do not both get it.
+    fn bind(&mut self, id: &str, device_hash: &str, public: Option<&str>) -> Result<(), Denied> {
         let bound = self.change(|file| {
             let record = file.keys.iter_mut().find(|k| k.id == id).context("the key is gone")?;
             if record.revoked {
                 bail!("the key was revoked");
             }
-            match &record.device {
-                Some(owner) => Ok(same(owner, device_hash)),
-                None => {
-                    record.device = Some(device_hash.to_string());
-                    Ok(true)
-                }
+            let mine = record.device.as_deref().is_none_or(|owner| same(owner, device_hash))
+                && record.public.as_deref().zip(public).is_none_or(|(signer, public)| same(signer, public));
+            if !mine {
+                return Ok(None);
             }
+            let first = record.device.is_none();
+            record.device = Some(device_hash.to_string());
+            if record.public.is_none() {
+                record.public = public.map(str::to_string);
+            }
+            Ok(Some(first))
         });
         match bound {
-            Ok(true) => {
+            Ok(Some(true)) => {
                 log::info!("key {id} now belongs to the device that enrolled with it");
                 Ok(())
             }
-            Ok(false) => Err(Denied::OtherDevice),
+            Ok(Some(false)) => {
+                log::info!("key {id} is now tied to its device's signing key");
+                Ok(())
+            }
+            Ok(None) => Err(Denied::OtherDevice),
             // Not written down is not let in: the next device would be taken for the first.
             // But it is the server that could not write, and the app is told so, not that its
             // key is bad.
@@ -457,6 +514,7 @@ impl Store {
                 hash: sha256_hex(&key),
                 secret: (kind == Kind::Shared).then(|| key.clone()),
                 device: None,
+                public: None,
                 created: now(),
                 last_used: None,
                 last_addr: None,
@@ -618,6 +676,37 @@ mod tests {
         store.revoke(&record.id).unwrap();
         assert_eq!(store.check(Some(&key), Some(&first), addr()), Err(Denied::Invalid));
         assert_eq!(store.check(Some(&key), Some(&second), addr()), Err(Denied::Invalid));
+    }
+
+    #[test]
+    fn a_device_key_is_tied_to_the_signing_key_its_device_proves() {
+        let path = temp("signer");
+        let (mut store, _) = Store::create(&path, URL, false).unwrap();
+        let (record, code) = store.add("a", Kind::Device).unwrap();
+        let (key, device) = (key_of(&code), new_secret());
+        let proven = |public| Some(Proven { public, registered: false });
+        let mut show = |device: &str, bind, proven| store.check_access(Some(&key), Some(device), addr(), bind, proven);
+
+        // Looking at the request ties nothing, with or without a signing key.
+        assert_eq!(show(&device, false, None), Ok(record.id.clone()));
+        assert_eq!(show(&device, false, proven("first")), Ok(record.id.clone()));
+        // The first device to prove a signing key with the key has it, registered or not,
+        assert_eq!(show(&device, true, proven("first")), Ok(record.id.clone()));
+        assert_eq!(show(&device, true, proven("first")), Ok(record.id.clone()));
+        // and no other signing key comes in by it, even with the device's secret.
+        assert_eq!(show(&device, true, proven("second")), Err(Denied::OtherDevice));
+        assert_eq!(show(&new_secret(), true, proven("first")), Err(Denied::OtherDevice));
+        // What was tied is in the file: a server started afresh holds to it.
+        let mut again = Store::open(&path).unwrap();
+        assert_eq!(again.check_access(Some(&key), Some(&device), addr(), true, proven("second")), Err(Denied::OtherDevice));
+        assert_eq!(again.check_access(Some(&key), Some(&device), addr(), true, proven("first")), Ok(record.id));
+
+        // A shared key ties nothing, so its devices are the ones the administrator registered.
+        let (shared, code) = again.add("everybody", Kind::Shared).unwrap();
+        let key = key_of(&code);
+        let registered = |registered| Some(Proven { public: "third", registered });
+        assert_eq!(again.check_access(Some(&key), Some(&device), addr(), true, registered(false)), Err(Denied::UnknownDevice));
+        assert_eq!(again.check_access(Some(&key), Some(&device), addr(), true, registered(true)), Ok(shared.id));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use lampodesk_enroll::{key_from_header, refusal, DEVICE_HEADER, KEY_HEADER, REFU
 pub use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{self, StatusCode};
 
-use crate::keys::{Denied, Store};
+use crate::keys::{Denied, Proven, Store};
 
 pub struct Gate {
     /// None on a server that serves anybody.
@@ -34,6 +34,7 @@ impl Gate {
     /// Decides whether the request becomes a connection. On a server that keeps keys, returns
     /// the id of the key it was let in by.
     // The refusal is the response the WebSocket library sends, in the type it asks for.
+    #[cfg(test)]
     #[allow(clippy::result_large_err)]
     pub fn admit(&self, request: &Request, addr: SocketAddr) -> Result<Option<String>, ErrorResponse> {
         self.check(request, addr, true)
@@ -42,6 +43,24 @@ impl Gate {
     #[allow(clippy::result_large_err)]
     pub fn precheck(&self, request: &Request, addr: SocketAddr) -> Result<Option<String>, ErrorResponse> {
         self.check(request, addr, false)
+    }
+
+    /// Lets in a device that has proved its signing key, by the key and the secret its request
+    /// showed. A device key becomes that device's on its first use and lets no other in after;
+    /// a shared key lets in the devices the administrator registered. Returns the key's id,
+    /// and whether the key is the device's own.
+    pub fn admit_device(&self, request: &Request, addr: SocketAddr, proven: Proven) -> Result<(String, bool), Denied> {
+        let text = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
+        let key = text(KEY_HEADER).and_then(key_from_header).ok_or(Denied::Invalid)?;
+        let device = text(DEVICE_HEADER);
+        off_the_runtime(|| match self.store() {
+            Some(mut store) => {
+                let id = store.check_access(Some(key), device, addr.ip(), true, Some(proven))?;
+                let own = store.is_device_key(&id);
+                Ok((id, own))
+            }
+            None => Err(Denied::Busy),
+        })
     }
 
     #[allow(clippy::result_large_err)]
@@ -69,14 +88,15 @@ impl Gate {
         // Tying a key to its device writes the file. That is not done on a thread the other
         // connections are waiting for.
         let checked = off_the_runtime(|| match self.store() {
-            Some(mut store) => store.check_access(Some(key), device, addr.ip(), bind),
+            Some(mut store) => store.check_access(Some(key), device, addr.ip(), bind, None),
             None => Err(Denied::Busy),
         });
         match checked {
             Ok(id) => Ok(Some(id)),
             Err(Denied::Required) => Err(refuse(StatusCode::UNAUTHORIZED, refusal::KEY_REQUIRED)),
             Err(Denied::Invalid) => Err(refuse(StatusCode::UNAUTHORIZED, refusal::KEY_INVALID)),
-            Err(Denied::OtherDevice) => Err(refuse(StatusCode::FORBIDDEN, refusal::OTHER_DEVICE)),
+            // The second is not decided on the request alone: no signing key is proved yet.
+            Err(Denied::OtherDevice | Denied::UnknownDevice) => Err(refuse(StatusCode::FORBIDDEN, refusal::OTHER_DEVICE)),
             Err(Denied::Busy) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, refusal::UNAVAILABLE)),
         }
     }
