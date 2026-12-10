@@ -16,10 +16,12 @@ use egui::{
     Painter, Panel, Pos2, ProgressBar, Rect, RichText, ScrollArea, Stroke, StrokeKind, TextStyle, Ui, Vec2,
 };
 use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Window};
 
 use crate::prefs::SystemKeys;
 use crate::render::Overlay;
+use crate::shortcuts::{self, Chord, Function, Refusal, Shortcuts};
 use crate::words::reason_in;
 
 /// Height of the toolbar and width of the file panel, in logical points.
@@ -46,6 +48,8 @@ const BAR: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x25);
 const BAR_LINE: Color32 = Color32::from_rgb(0x2E, 0x33, 0x3D);
 const BAR_INK: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
 const BAR_MUTED: Color32 = Color32::from_rgb(0xC9, 0xCE, 0xD8);
+const BAR_HOVER: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x3A);
+const BAR_PRESSED: Color32 = Color32::from_rgb(0x34, 0x3A, 0x48);
 const BAR_ON: Color32 = Color32::from_rgb(0x3A, 0x40, 0x70);
 const BAR_ON_LINE: Color32 = Color32::from_rgb(0x8C, 0x96, 0xE8);
 const HANDLE_LINE: Color32 = Color32::from_rgb(0x8A, 0x90, 0xA0);
@@ -58,6 +62,10 @@ const ACCENT: Color32 = Color32::from_rgb(0x33, 0x40, 0xB8);
 const GOOD: Color32 = Color32::from_rgb(0x0B, 0x6B, 0x4F);
 const BAD: Color32 = Color32::from_rgb(0x8C, 0x1D, 0x18);
 const BAD_TINT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xE8);
+const ACCENT_TINT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xFB);
+/// Width of the shortcut settings, and of the names of the functions in them.
+const SHORTCUTS_WIDTH: f32 = 520.0;
+const FUNCTION_WIDTH: f32 = 150.0;
 const DANGER: Color32 = Color32::from_rgb(0xF2, 0xB8, 0xB5);
 const DANGER_INK: Color32 = Color32::from_rgb(0x5C, 0x0F, 0x0B);
 
@@ -274,8 +282,13 @@ pub enum Action {
     ToggleFullscreen,
     Disconnect,
     ToggleViewOnly,
-    /// The next of the settings for when the keys Windows keeps for itself are taken.
-    NextSystemKeys,
+    /// When the keys Windows keeps for itself are taken from now on.
+    SetSystemKeys(SystemKeys),
+    /// The shortcuts from now on; worth remembering.
+    SetShortcuts(Shortcuts),
+    /// The shortcut settings opened or closed: while they are open the keyboard is theirs, and
+    /// nothing may stay held on the remote machine.
+    KeyboardMoved,
     PickFiles,
     Retry(Again),
     Cancel(u64),
@@ -296,6 +309,7 @@ pub struct View<'a> {
     /// When the keys the viewer's system keeps for itself are sent to the remote machine;
     /// `None` where the viewer cannot take them.
     pub system_keys: Option<SystemKeys>,
+    pub shortcuts: &'a Shortcuts,
 }
 
 pub struct Painted {
@@ -329,6 +343,15 @@ pub struct OverlayUi {
     pointer: Option<winit::dpi::PhysicalPosition<f64>>,
     transfers: Transfers,
     tab: Tab,
+    /// A menu of the toolbar is open, as of the last frame: a press beside it closes it and is
+    /// not for the remote screen.
+    menu_open: bool,
+    /// The shortcut settings are open. They have the keyboard then.
+    shortcuts_open: bool,
+    /// The function the next combination pressed is given to.
+    recording: Option<Function>,
+    /// Why the last combination pressed was not taken.
+    shortcut_note: Option<String>,
 }
 
 impl OverlayUi {
@@ -361,6 +384,10 @@ impl OverlayUi {
             pointer: None,
             transfers: Transfers::default(),
             tab: Tab::Send,
+            menu_open: false,
+            shortcuts_open: false,
+            recording: None,
+            shortcut_note: None,
         }
     }
 
@@ -483,6 +510,10 @@ impl OverlayUi {
         if fullscreen && self.handle.pressed() {
             return true;
         }
+        // The settings cover the remote screen, and a press beside an open menu closes it.
+        if self.shortcuts_open || self.menu_open {
+            return true;
+        }
         let Some(pointer) = self.pointer(window) else { return false };
         let size = self.size(window);
         if fullscreen && self.handle.hit_rect(size, self.handle_inset(fullscreen)).contains(pointer) {
@@ -557,7 +588,11 @@ impl OverlayUi {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("handle")));
                 self.paint_handle(&painter, size, view.fullscreen);
             }
+            if self.shortcuts_open {
+                self.shortcut_settings(ui.ctx(), view, &mut actions);
+            }
         });
+        self.menu_open = egui::Popup::is_any_open(&self.ctx);
 
         let pixels_per_point = output.pixels_per_point;
         // The platform output would have egui set the mouse cursor; the cursor in this window
@@ -639,13 +674,7 @@ impl OverlayUi {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, view: &View<'_>, actions: &mut Vec<Action>) {
-        let bar_button = |text: &str, on: bool| {
-            Button::new(RichText::new(text).color(BAR_INK))
-                .fill(if on { BAR_ON } else { BAR })
-                .stroke(Stroke::new(1.0, BAR_LINE))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(0.0, 34.0))
-        };
+        bar_style(ui.visuals_mut());
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new(view.status).color(BAR_INK).strong());
             if !view.stats.is_empty() {
@@ -667,24 +696,10 @@ impl OverlayUi {
                 }
                 if view.in_session {
                     let mode = if view.view_only { self.t("보기 전용 켜짐", "View only: on") } else { self.t("보기 전용 꺼짐", "View only: off") };
-                    if ui.add(bar_button(mode, view.view_only).selected(view.view_only)).clicked() {
+                    if ui.add(bar_button(mode, view.view_only)).clicked() {
                         actions.push(Action::ToggleViewOnly);
                     }
-                    if let Some(mode) = view.system_keys {
-                        let text = match mode {
-                            SystemKeys::FullScreen => self.t("시스템 키: 전체 화면에서", "System keys: in full screen"),
-                            SystemKeys::Always => self.t("시스템 키: 항상", "System keys: always"),
-                            SystemKeys::Never => self.t("시스템 키: 보내지 않음", "System keys: never"),
-                        };
-                        let tip = self.t(
-                            "Windows 키, Alt+Tab, Alt+Esc, Ctrl+Esc, Alt+Space를 원격으로 보낼 때. 누를 때마다 바뀝니다",
-                            "When the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc and Alt+Space go to the remote machine. Click to change",
-                        );
-                        let on = mode != SystemKeys::Never;
-                        if ui.add(bar_button(text, on).selected(on)).on_hover_text(tip).clicked() {
-                            actions.push(Action::NextSystemKeys);
-                        }
-                    }
+                    self.keyboard_button(ui, view, actions);
                     let sending = self.transfers.sending();
                     let files = match (self.korean, sending) {
                         (true, 0) => "파일 전송".to_string(),
@@ -700,10 +715,239 @@ impl OverlayUi {
         });
     }
 
+    /// The toolbar's way to the keyboard's settings. Where the system's own keys can be taken
+    /// it is a menu with that setting in it; elsewhere it opens the shortcuts at once.
+    fn keyboard_button(&mut self, ui: &mut Ui, view: &View<'_>, actions: &mut Vec<Action>) {
+        let Some(mode) = view.system_keys else {
+            if ui.add(bar_button(self.t("단축키", "Shortcuts"), self.shortcuts_open)).clicked() {
+                self.open_shortcuts(actions);
+            }
+            return;
+        };
+        let label = (
+            RichText::new(self.t("키보드", "Keyboard")).color(BAR_INK),
+            RichText::new("▼").color(BAR_MUTED).size(9.0),
+        );
+        let button = Button::new(label).selected(self.menu_open).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 34.0));
+        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+            ui.set_min_width(250.0);
+            if ui.button(self.t("단축키 설정…", "Shortcuts…")).clicked() {
+                self.open_shortcuts(actions);
+            }
+            ui.separator();
+            ui.label(
+                RichText::new(self.t("시스템 키 보내기 (Windows 키, Alt+Tab 등)", "Send the system's keys (Windows key, Alt+Tab, …)"))
+                    .small()
+                    .color(BAR_MUTED),
+            );
+            for choice in SystemKeys::ALL {
+                let text = match choice {
+                    SystemKeys::FullScreen => self.t("전체 화면에서", "In full screen"),
+                    SystemKeys::Always => self.t("항상", "Always"),
+                    SystemKeys::Never => self.t("보내지 않음", "Never"),
+                };
+                if ui.radio(mode == choice, text).clicked() && mode != choice {
+                    actions.push(Action::SetSystemKeys(choice));
+                }
+            }
+        });
+    }
+
+    fn open_shortcuts(&mut self, actions: &mut Vec<Action>) {
+        if !self.shortcuts_open {
+            self.shortcuts_open = true;
+            actions.push(Action::KeyboardMoved);
+        }
+    }
+
+    fn close_shortcuts(&mut self, actions: &mut Vec<Action>) {
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            self.recording = None;
+            self.shortcut_note = None;
+            actions.push(Action::KeyboardMoved);
+        }
+    }
+
+    /// Whether the keyboard is the shortcut settings' for now, and not the remote machine's.
+    pub fn takes_keyboard(&self) -> bool {
+        self.shortcuts_open
+    }
+
+    /// A key pressed while the settings have the keyboard: Esc steps back, and a combination
+    /// pressed after "Add" is given to the function it was asked for.
+    pub fn key_pressed(&mut self, modifiers: ModifiersState, key: PhysicalKey, shortcuts: &Shortcuts) {
+        if key == PhysicalKey::Code(KeyCode::Escape) {
+            match self.recording.take() {
+                Some(_) => self.shortcut_note = None,
+                None => {
+                    let mut actions = std::mem::take(&mut self.pending);
+                    self.close_shortcuts(&mut actions);
+                    self.pending = actions;
+                }
+            }
+            return;
+        }
+        let Some(function) = self.recording else { return };
+        // Held on the way to the combination: it is not pressed yet.
+        if shortcuts::is_modifier(key) {
+            return;
+        }
+        let mut changed = shortcuts.clone();
+        let taken = Chord::pressed(modifiers, key).ok_or((Refusal::NotAKey, None)).and_then(|chord| {
+            changed.add(function, chord).map_err(|why| (why, Some(chord)))
+        });
+        match taken {
+            Ok(()) => {
+                self.recording = None;
+                self.shortcut_note = None;
+                self.pending.push(Action::SetShortcuts(changed));
+            }
+            Err((why, chord)) => self.shortcut_note = Some(self.refusal(why, chord)),
+        }
+    }
+
+    /// Why a combination was not taken, for the person who pressed it.
+    fn refusal(&self, why: Refusal, chord: Option<Chord>) -> String {
+        let keys = chord.map(|chord| chord.label()).unwrap_or_default();
+        let system = if cfg!(target_os = "macos") { "macOS" } else { "Windows" };
+        match (why, self.korean) {
+            (Refusal::NotAKey, true) => "이 키는 단축키로 쓸 수 없습니다.".into(),
+            (Refusal::NotAKey, false) => "This key cannot be a shortcut.".into(),
+            (Refusal::FullScreen, true) => format!("{keys}: 전체 화면에 고정된 단축키입니다."),
+            (Refusal::FullScreen, false) => format!("{keys} is the fixed shortcut for full screen."),
+            (Refusal::KeptBySystem, true) => format!("{keys}: {system}가 먼저 처리하는 조합입니다."),
+            (Refusal::KeptBySystem, false) => format!("{keys} is acted on by {system} before this window is given it."),
+            (Refusal::Types, true) => format!("{keys}: 글자를 입력하는 키입니다. Ctrl이나 Alt와 함께 누르세요."),
+            (Refusal::Types, false) => format!("{keys} types something. Press it with Ctrl or Alt."),
+            (Refusal::Taken, true) => format!("{keys}: 이미 쓰고 있는 단축키입니다."),
+            (Refusal::Taken, false) => format!("{keys} is a shortcut already."),
+            (Refusal::Full, true) => format!("한 기능에 {}개까지 넣을 수 있습니다.", shortcuts::MOST),
+            (Refusal::Full, false) => format!("A function has {} shortcuts at most.", shortcuts::MOST),
+        }
+    }
+
+    /// Opens or closes the file panel, as its button does. In full screen the panel comes with
+    /// the toolbar.
+    pub fn toggle_files(&mut self, fullscreen: bool) {
+        self.panel_open = !self.panel_open;
+        if self.panel_open && fullscreen {
+            self.toolbar_open = true;
+        }
+    }
+
+    /// The shortcut settings, over the remote screen: every function with its combinations.
+    fn shortcut_settings(&mut self, ctx: &egui::Context, view: &View<'_>, actions: &mut Vec<Action>) {
+        let frame = Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(22, 18));
+        let modal = egui::Modal::new(egui::Id::unique("shortcuts")).frame(frame).show(ctx, |ui| {
+            *ui.visuals_mut() = egui::Visuals::light();
+            ui.visuals_mut().override_text_color = Some(INK);
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+            ui.set_width(SHORTCUTS_WIDTH);
+            let mut close = false;
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(self.t("단축키 설정", "Shortcuts")).size(17.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(self.t("바꾸면 바로 적용되고 저장됩니다.", "A change counts at once and is kept.")).small().color(MUTED));
+                });
+            });
+            ui.add_space(4.0);
+
+            let own_key = match (cfg!(target_os = "macos"), self.korean) {
+                (true, true) => "오른쪽 Command",
+                (true, false) => "Right Command",
+                (false, true) => "한/영 키",
+                (false, false) => "Hangul/English key",
+            };
+            let fixed = self.t("고정", "Fixed");
+            let rows = [
+                (self.t("한/영 전환", "Hangul/English"), Some(Function::Hangul), Some(own_key.to_string())),
+                (self.t("전체 화면", "Full screen"), None, Some(Chord::full_screen().label())),
+                (self.t("보기 전용 켜기·끄기", "View only on and off"), Some(Function::ViewOnly), None),
+                (self.t("파일 전송", "Files"), Some(Function::Files), None),
+                (self.t("접속 끊기", "Disconnect"), Some(Function::Disconnect), None),
+            ];
+            for (name, function, built_in) in rows {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    ui.allocate_ui_with_layout(Vec2::new(FUNCTION_WIDTH, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(FUNCTION_WIDTH);
+                        ui.label(name);
+                    });
+                    if let Some(built_in) = &built_in {
+                        chip(ui, built_in, GROUND, LINE, false);
+                    }
+                    let Some(function) = function else {
+                        ui.label(RichText::new(fixed).small().color(MUTED));
+                        return;
+                    };
+                    for chord in view.shortcuts.of(function) {
+                        if chip(ui, &chord.label(), GROUND, LINE, true) {
+                            let mut changed = view.shortcuts.clone();
+                            changed.remove(function, *chord);
+                            actions.push(Action::SetShortcuts(changed));
+                            self.shortcut_note = None;
+                        }
+                    }
+                    if self.recording == Some(function) {
+                        chip(ui, self.t("키 조합을 누르세요 · Esc 취소", "Press the keys · Esc cancels"), ACCENT_TINT, ACCENT, false);
+                    } else if view.shortcuts.of(function).len() < shortcuts::MOST {
+                        let add = Button::new(RichText::new(self.t("+ 추가", "+ Add")).color(ACCENT)).fill(SURFACE).stroke(Stroke::new(1.0, LINE));
+                        if ui.add(add).clicked() {
+                            self.recording = Some(function);
+                            self.shortcut_note = None;
+                        }
+                    }
+                });
+            }
+            ui.separator();
+
+            if let Some(note) = &self.shortcut_note {
+                ui.label(RichText::new(note).small().color(BAD));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(self.t(
+                        "여기서 정한 조합은 원격 PC 대신 뷰어가 받아 처리합니다.",
+                        "A combination set here is carried out by the viewer and not sent to the remote PC.",
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let done = Button::new(RichText::new(self.t("닫기", "Close")).color(Color32::WHITE).strong()).fill(ACCENT);
+                    if ui.add(done).clicked() {
+                        close = true;
+                    }
+                    let reset = Button::new(self.t("기본값으로", "Defaults")).fill(SURFACE).stroke(Stroke::new(1.0, LINE));
+                    if ui.add(reset).clicked() && *view.shortcuts != Shortcuts::default() {
+                        actions.push(Action::SetShortcuts(Shortcuts::default()));
+                        self.recording = None;
+                        self.shortcut_note = None;
+                    }
+                });
+            });
+            close
+        });
+        if modal.inner || modal.should_close() {
+            self.close_shortcuts(actions);
+        }
+    }
+
     fn file_panel(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         // The panel is light on a dark toolbar's theme.
         *ui.visuals_mut() = egui::Visuals::light();
         ui.visuals_mut().override_text_color = Some(INK);
+        // As in the toolbar: outlines of one width, so that a button keeps its size under the
+        // pointer.
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
 
         ui.horizontal(|ui| {
             for (tab, text) in [(Tab::Send, self.t("보내기", "Send")), (Tab::Fetch, self.t("받기", "Receive"))] {
@@ -858,6 +1102,41 @@ impl OverlayUi {
 }
 
 /// An arrowhead `half` wide on each side of `at`, pointing `towards` (a unit vector).
+/// The toolbar's colours for a button at rest, under the pointer and pressed, so that it lights
+/// up there. An outline given to a button itself is drawn in every state, while egui takes the
+/// width of the state's own outline out of the padding: with outlines of different widths a
+/// button changed size under the pointer. Here every state has one of the same width.
+fn bar_style(visuals: &mut egui::Visuals) {
+    visuals.selection.bg_fill = BAR_ON;
+    for (state, fill, line) in [
+        (&mut visuals.widgets.inactive, BAR, BAR_LINE),
+        (&mut visuals.widgets.hovered, BAR_HOVER, HANDLE_LINE),
+        (&mut visuals.widgets.active, BAR_PRESSED, BAR_ON_LINE),
+    ] {
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::new(1.0, line);
+        state.expansion = 0.0;
+    }
+}
+
+/// A key combination as the shortcut settings show it. Returns whether its "remove" was pressed.
+fn chip(ui: &mut Ui, text: &str, fill: Color32, line: Color32, removable: bool) -> bool {
+    let mut remove = false;
+    Frame::new().fill(fill).stroke(Stroke::new(1.0, line)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new(text).size(13.0));
+        if removable {
+            remove = ui.add(Button::new(RichText::new("×").size(13.0).color(MUTED)).frame(false)).clicked();
+        }
+    });
+    remove
+}
+
+/// A button of the toolbar; `on` for one that shows a setting that is on.
+fn bar_button(text: &str, on: bool) -> Button<'_> {
+    Button::new(RichText::new(text).color(BAR_INK)).selected(on).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 34.0))
+}
+
 fn chevron(painter: &Painter, at: Pos2, half: f32, towards: Vec2, stroke: Stroke) {
     let across = Vec2::new(-towards.y, towards.x) * half;
     let back = at - towards * (half / 2.0);
@@ -937,6 +1216,58 @@ mod tests {
         assert_eq!(transfers.0[0].id, MAX_LISTED as u64 + 50, "the newest is still first");
         assert!(transfers.0.iter().any(|t| t.id == 0), "the one still being sent is kept, old as it is");
         assert_eq!(transfers.sending(), 1);
+    }
+
+    /// What a frame painted as boxes, with a button of the toolbar in it and the pointer there
+    /// or not: their bounds and fills.
+    fn boxes(ctx: &egui::Context, on: bool, events: Vec<egui::Event>) -> (Rect, Vec<(Rect, Color32)>) {
+        fn collect(shape: &egui::Shape, into: &mut Vec<(Rect, Color32)>) {
+            match shape {
+                egui::Shape::Rect(rect) => into.push((rect.visual_bounding_rect(), rect.fill)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+                _ => {}
+            }
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 100.0))),
+            events,
+            ..Default::default()
+        };
+        let mut at = Rect::NOTHING;
+        let mut output = ctx.run_ui(raw, |ui| {
+            bar_style(ui.visuals_mut());
+            at = ui.add(bar_button("Full screen", on)).rect;
+        });
+        // Nothing here draws them.
+        output.textures_delta.clear();
+        let mut found = Vec::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut found));
+        (at, found)
+    }
+
+    #[test]
+    fn a_toolbar_button_keeps_its_size_under_the_pointer_and_lights_up() {
+        for on in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(egui::Theme::Dark);
+            let (at, rest) = boxes(&ctx, on, Vec::new());
+            assert_eq!(rest.len(), 1, "one box, the button's: {rest:?}");
+            boxes(&ctx, on, vec![egui::Event::PointerMoved(at.center())]);
+            let (_, under) = boxes(&ctx, on, Vec::new());
+            boxes(&ctx, on, vec![egui::Event::PointerButton {
+                pos: at.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }]);
+            let (_, pressed) = boxes(&ctx, on, Vec::new());
+
+            assert_eq!(under[0].0, rest[0].0, "under the pointer, on: {on}");
+            assert_eq!(pressed[0].0, rest[0].0, "pressed, on: {on}");
+            // One that is on keeps the colour that says so.
+            assert_eq!(under[0].1 != rest[0].1, !on, "{:?} {:?}", under[0].1, rest[0].1);
+            assert_eq!(pressed[0].1 != under[0].1, !on);
+        }
     }
 
     #[test]

@@ -157,6 +157,25 @@ impl HeldKeys {
         emit(proto::Key { usb, down });
     }
 
+    /// Presses the host's Hangul/English key for a shortcut such as Shift+Space. The host
+    /// still holds the Shift or Ctrl of the shortcut, which it was sent as they went down: they
+    /// are let go there first, so that it gets the key as the keyboard's own key gives it.
+    /// Their release here is then not sent, being of keys no longer held. Alt stays held: let
+    /// go with nothing pressed since, it would open the menu of the window in front there.
+    pub fn press_hangul(&mut self, macos_host: bool, mut emit: impl FnMut(proto::Key)) {
+        use winit::keyboard::KeyCode::{ControlLeft, ControlRight, ShiftLeft, ShiftRight};
+        for held in [ShiftLeft, ShiftRight, ControlLeft, ControlRight] {
+            let held = PhysicalKey::Code(held);
+            if self.holds(held) {
+                self.update(held, &Key::Unidentified(winit::keyboard::NativeKey::Unidentified), false, false, macos_host, &mut emit);
+            }
+        }
+        // Pressed and let go: every press is a switch, and nothing is left held.
+        for down in [true, false] {
+            emit(proto::Key { usb: USB_LANG1, down });
+        }
+    }
+
     /// Whether this key is held, as far as the host knows.
     pub fn holds(&self, physical: PhysicalKey) -> bool {
         self.0.contains_key(&physical)
@@ -386,6 +405,34 @@ mod tests {
             keys.update_on(false, physical.into(), &unknown, down, repeat, false, |k| sent.push((k.usb, k.down)));
         }
         assert_eq!(sent, [(0x07_00e2, true), (0x07_002b, true), (0x07_002b, true), (0x07_002b, false), (0x07_00e2, false)]);
+    }
+
+    #[test]
+    fn a_shortcut_for_hangul_lets_go_of_its_shift_and_presses_the_key_once() {
+        const SHIFT: u32 = 0x07_00e1;
+        const ALT: u32 = 0x07_00e2;
+        let unknown = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        for macos in [false, true] {
+            let mut held = HeldKeys::default();
+            let mut sent = Vec::new();
+            let mut emit = |key: proto::Key| sent.push((key.usb, key.down));
+            // Shift+Space: Shift went to the host as it went down, Space is not sent.
+            held.update_on(true, PhysicalKey::Code(KeyCode::ShiftLeft), &unknown, true, false, macos, &mut emit);
+            held.press_hangul(macos, &mut emit);
+            // Shift repeats while it is held, and is let go in the end.
+            held.update_on(true, PhysicalKey::Code(KeyCode::ShiftLeft), &unknown, true, true, macos, &mut emit);
+            held.update_on(true, PhysicalKey::Code(KeyCode::ShiftLeft), &unknown, false, false, macos, &mut emit);
+            assert_eq!(sent, [(SHIFT, true), (SHIFT, false), (USB_LANG1, true), (USB_LANG1, false)], "macos host: {macos}");
+            assert!(held.is_empty());
+        }
+        // Alt is left as it is, and let go when the hand lets go.
+        let mut held = HeldKeys::default();
+        let mut sent = Vec::new();
+        let mut emit = |key: proto::Key| sent.push((key.usb, key.down));
+        held.update_on(true, PhysicalKey::Code(KeyCode::AltLeft), &unknown, true, false, false, &mut emit);
+        held.press_hangul(false, &mut emit);
+        held.update_on(true, PhysicalKey::Code(KeyCode::AltLeft), &unknown, false, false, false, &mut emit);
+        assert_eq!(sent, [(ALT, true), (USB_LANG1, true), (USB_LANG1, false), (ALT, false)]);
     }
 
     #[test]

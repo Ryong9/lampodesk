@@ -11,7 +11,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NativeKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NativeKey, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use lampodesk_icon::Link;
@@ -23,6 +23,7 @@ use crate::overlay::{Action, Again, OverlayUi, TransferUpdate, View, TOOLBAR_HEI
 use crate::prefs::{self, Prefs};
 use crate::pipeline::Shared;
 use crate::render::{Overlay, Renderer};
+use crate::shortcuts::{Chord, Function};
 use crate::input_source::{self, InputSource};
 use crate::system_keys::{self, SystemKeys};
 
@@ -152,18 +153,8 @@ struct App {
     remote_cursor_size: (u16, u16),
 }
 
-/// The shortcut that enters and leaves full screen. It is chosen not to collide with anything
-/// the remote machine needs: `Esc`, in particular, belongs to the remote side.
 /// How often to look whether the window still has the keyboard, while something is held.
 const FRONT_CHECK_EVERY: Duration = Duration::from_millis(250);
-
-fn is_fullscreen_shortcut(modifiers: ModifiersState, key: PhysicalKey) -> bool {
-    if cfg!(target_os = "macos") {
-        modifiers.control_key() && modifiers.super_key() && key == PhysicalKey::Code(KeyCode::KeyF)
-    } else {
-        modifiers.control_key() && modifiers.alt_key() && key == PhysicalKey::Code(KeyCode::Enter)
-    }
-}
 
 pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
     let mut builder = EventLoop::<UiEvent>::with_user_event();
@@ -314,6 +305,7 @@ impl App {
             view_only: self.options.view_only,
             in_session: self.options.input.is_some(),
             system_keys: cfg!(windows).then_some(self.prefs.system_keys),
+            shortcuts: &self.prefs.shortcuts,
         };
         let painted = overlay.paint(&window, &view);
         if let Some(renderer) = self.renderer.as_mut() {
@@ -399,9 +391,18 @@ impl App {
             Action::Retry(Again::Send(path)) => self.send_file(path),
             Action::Retry(Again::Pick) | Action::PickRemote => self.send_about_files(Outgoing::Pick),
             Action::Cancel(id) => self.send_about_files(Outgoing::CancelFile(id)),
-            Action::NextSystemKeys => {
-                self.prefs.system_keys = self.prefs.system_keys.next();
+            Action::SetSystemKeys(mode) => {
+                self.prefs.system_keys = mode;
                 self.save_prefs();
+                self.update_system_keys();
+            }
+            Action::SetShortcuts(shortcuts) => {
+                self.prefs.shortcuts = shortcuts;
+                self.save_prefs();
+            }
+            Action::KeyboardMoved => {
+                // To the shortcut settings or back: nothing stays held on the host meanwhile.
+                self.release_all();
                 self.update_system_keys();
             }
             Action::HandleMoved(handle_at) => {
@@ -412,6 +413,38 @@ impl App {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+
+    /// Carries out a shortcut. The key that ended it was not sent; the modifiers held with it
+    /// were, as any key is.
+    fn shortcut(&mut self, event_loop: &ActiveEventLoop, function: Function) {
+        match function {
+            Function::Hangul => self.press_hangul(),
+            Function::ViewOnly if self.options.input.is_some() => self.act(event_loop, Action::ToggleViewOnly),
+            Function::Files if self.options.input.is_some() => {
+                let fullscreen = self.fullscreen;
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.toggle_files(fullscreen);
+                }
+            }
+            Function::Disconnect => self.act(event_loop, Action::Disconnect),
+            // Without a session there is nothing to stop sending to, and no files to send.
+            Function::ViewOnly | Function::Files => {}
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Presses the remote machine's Hangul/English key for a shortcut.
+    fn press_hangul(&mut self) {
+        if self.options.view_only {
+            return;
+        }
+        let Some(tx) = &self.options.input else { return };
+        self.held_keys.press_hangul(self.shared.macos_host(), |key| {
+            let _ = tx.send(Outgoing::Control(proto::Body::Key(key)));
+        });
     }
 
     fn save_prefs(&self) {
@@ -429,6 +462,7 @@ impl App {
         let Some(window) = &self.window else { return };
         let on = self.prefs.system_keys.taken(self.fullscreen)
             && self.focused
+            && !self.overlay.as_ref().is_some_and(OverlayUi::takes_keyboard)
             && self.shared.authenticated()
             && self.options.input.is_some()
             && !self.options.view_only;
@@ -917,11 +951,32 @@ impl ApplicationHandler<UiEvent> for App {
                     log::debug!("not sending {:?}: held before the window had the keyboard", event.physical_key);
                     return;
                 }
+                // The shortcut settings have the keyboard while they are open.
+                if let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.takes_keyboard()) {
+                    if down && !event.repeat {
+                        overlay.key_pressed(self.modifiers, event.physical_key, &self.prefs.shortcuts);
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 // Handled here and not sent on; its release is dropped below because the press
                 // was never recorded as held.
-                if down && !event.repeat && is_fullscreen_shortcut(self.modifiers, event.physical_key) {
-                    self.set_fullscreen(!self.fullscreen);
-                    return;
+                let chord = Chord::pressed(self.modifiers, event.physical_key).filter(|_| down);
+                if let Some(chord) = chord {
+                    if chord == Chord::full_screen() {
+                        if !event.repeat {
+                            self.set_fullscreen(!self.fullscreen);
+                        }
+                        return;
+                    }
+                    if let Some(function) = self.prefs.shortcuts.find(chord) {
+                        if !event.repeat {
+                            self.shortcut(event_loop, function);
+                        }
+                        return;
+                    }
                 }
                 if self.options.view_only { return; }
                 let Some(tx) = &self.options.input else { return };

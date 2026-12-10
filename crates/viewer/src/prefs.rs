@@ -7,22 +7,27 @@
 use std::path::{Path, PathBuf};
 
 use crate::overlay::HANDLE_DEFAULT;
+use crate::shortcuts::{Function, Shortcuts};
 
 const HANDLE_KEY: &str = "fullscreen_handle";
 const SYSTEM_KEYS_KEY: &str = "system_keys";
+/// What the key of a function's shortcuts starts with: `shortcut_hangul` and so on.
+const SHORTCUT_KEY: &str = "shortcut_";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
     /// Where the full-screen tab sits along the right edge, as a share of the height.
     pub handle_at: f32,
     /// When the keys Windows keeps for itself (the Windows key, Alt+Tab and the like) are
     /// taken from it and sent to the remote machine.
     pub system_keys: SystemKeys,
+    /// The key combinations the viewer keeps for itself.
+    pub shortcuts: Shortcuts,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { handle_at: HANDLE_DEFAULT, system_keys: SystemKeys::FullScreen }
+        Self { handle_at: HANDLE_DEFAULT, system_keys: SystemKeys::FullScreen, shortcuts: Shortcuts::default() }
     }
 }
 
@@ -46,14 +51,7 @@ impl SystemKeys {
         }
     }
 
-    /// The next setting, for a button that goes round them.
-    pub fn next(self) -> Self {
-        match self {
-            Self::FullScreen => Self::Always,
-            Self::Always => Self::Never,
-            Self::Never => Self::FullScreen,
-        }
-    }
+    pub const ALL: [Self; 3] = [Self::FullScreen, Self::Always, Self::Never];
 
     fn name(self) -> &'static str {
         match self {
@@ -64,7 +62,7 @@ impl SystemKeys {
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        [Self::FullScreen, Self::Always, Self::Never].into_iter().find(|mode| mode.name() == name)
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
     }
 }
 
@@ -94,11 +92,15 @@ pub fn save(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
 }
 
 fn format(prefs: &Prefs) -> String {
-    format!(
+    let mut text = format!(
         "# Written by lampodesk-viewer.\n{HANDLE_KEY} = {:.4}\n{SYSTEM_KEYS_KEY} = {}\n",
         prefs.handle_at,
         prefs.system_keys.name()
-    )
+    );
+    for function in Function::ALL {
+        text.push_str(&format!("{SHORTCUT_KEY}{} = \"{}\"\n", function.name(), prefs.shortcuts.stored(function)));
+    }
+    text
 }
 
 /// The file is `key = value` lines, which is also TOML; the viewer has no other use for a TOML
@@ -116,7 +118,12 @@ fn parse(text: &str) -> Prefs {
                 Some(mode) => prefs.system_keys = mode,
                 None => log::warn!("ignoring {SYSTEM_KEYS_KEY} = {}: not fullscreen, always or never", value.trim()),
             },
-            _ => {}
+            key => {
+                let function = key.strip_prefix(SHORTCUT_KEY).and_then(|name| Function::ALL.into_iter().find(|f| f.name() == name));
+                if let Some(function) = function {
+                    prefs.shortcuts.read(function, value.trim().trim_matches('"'));
+                }
+            }
         }
     }
     prefs
@@ -134,11 +141,20 @@ mod tests {
         assert_eq!(file, dir.join("viewer-window.toml"));
 
         assert_eq!(load(&file), Prefs::default(), "no file yet");
-        for system_keys in [SystemKeys::FullScreen, SystemKeys::Always, SystemKeys::Never] {
-            let prefs = Prefs { handle_at: 0.6875, system_keys };
+        let mut shortcuts = Shortcuts::default();
+        for system_keys in SystemKeys::ALL {
+            let prefs = Prefs { handle_at: 0.6875, system_keys, shortcuts: shortcuts.clone() };
             save(&file, &prefs).unwrap();
             assert_eq!(load(&file), prefs);
+            // One more each time round: none, one of one function, two of two.
+            let (function, line) = if shortcuts == Shortcuts::default() {
+                (Function::Hangul, "Shift+Space")
+            } else {
+                (Function::Disconnect, "Ctrl+Shift+F12, Ctrl+Alt+Q")
+            };
+            shortcuts.read(function, line);
         }
+        assert_eq!(load(&file).shortcuts.stored(Function::Hangul), "Shift+Space");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -157,18 +173,20 @@ mod tests {
         }
         assert_eq!(
             parse("# note\nother = 1\n fullscreen_handle=0.25 \nsystem_keys = never"),
-            Prefs { handle_at: 0.25, system_keys: SystemKeys::Never }
+            Prefs { handle_at: 0.25, system_keys: SystemKeys::Never, shortcuts: Shortcuts::default() }
         );
+        // A shortcut that cannot be one is left out, and the rest of the file still counts.
+        let prefs = parse("shortcut_hangul = \"A, Shift+Space\"\nshortcut_other = \"F9\"\nshortcut_files = F9\nsystem_keys = always");
+        assert_eq!(prefs.shortcuts.stored(Function::Hangul), "Shift+Space");
+        assert_eq!(prefs.shortcuts.stored(Function::Files), "F9");
+        assert_eq!(prefs.system_keys, SystemKeys::Always);
     }
 
     #[test]
-    fn the_system_keys_go_round_and_are_taken_in_full_screen_by_default() {
-        let mut mode = Prefs::default().system_keys;
+    fn the_system_keys_are_taken_in_full_screen_by_default() {
+        let mode = Prefs::default().system_keys;
         assert_eq!((mode.taken(false), mode.taken(true)), (false, true));
-        mode = mode.next();
-        assert_eq!((mode.taken(false), mode.taken(true)), (true, true));
-        mode = mode.next();
-        assert_eq!((mode.taken(false), mode.taken(true)), (false, false));
-        assert_eq!(mode.next(), Prefs::default().system_keys);
+        assert_eq!((SystemKeys::Always.taken(false), SystemKeys::Always.taken(true)), (true, true));
+        assert_eq!((SystemKeys::Never.taken(false), SystemKeys::Never.taken(true)), (false, false));
     }
 }

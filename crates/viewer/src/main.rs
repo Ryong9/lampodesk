@@ -12,6 +12,7 @@ mod prefs;
 mod render;
 mod rtp;
 mod session;
+mod shortcuts;
 mod system_keys;
 mod words;
 
