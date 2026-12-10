@@ -51,4 +51,14 @@ Windows에서는 현재 계정의 DPAPI로 시드를 보호한다. macOS와 Linu
 
 ## 확인 상태
 
-2026-12-10 기준. 연결 코드 첫 사용 때 공개키를 묶는 동작은 macOS에서 서버 단위 테스트(`a_device_key_enrols_the_device_that_first_uses_its_code`, `a_device_key_is_tied_to_the_signing_key_its_device_proves`)로 확인했다. 이 동작을 정한 근거는 사용자 결정(2026-12-10): 등록은 연결 코드만으로 끝나야 하고, 한 번 쓰인 코드는 다른 기기에서 쓰이면 안 된다.
+2026-12-10 기준. 이 동작을 정한 근거는 사용자 결정(2026-12-10): 등록은 연결 코드만으로 끝나야 하고, 한 번 쓰인 코드는 다른 기기에서 쓰이면 안 된다.
+
+| 항목 | 결과 |
+|---|---|
+| 서버 테스트 (`a_device_key_enrols_the_device_that_first_uses_its_code`, `a_device_key_is_tied_to_the_signing_key_its_device_proves` 포함 27개) | macOS와 Windows 10에서 통과 |
+| 등록부에 없는 Windows PC가 새 연결 코드만으로 등록 (인터넷 → 공유기 → Windows 서버 PC의 Caddy → 서버) | 서버의 키 목록에서 그 키가 "taken, 방금 사용"으로 바뀐 것 확인 |
+| 등록부에 없는 새 키로 맥 등록 | 맥 에이전트가 ID를 받고 "waiting for a viewer" 상태인 것 확인 |
+| 그렇게 등록한 맥에서 Windows PC로 접속 | 사용자 확인 ("접속이 잘 된다") |
+| 기기 서명 이전에 비밀값만 묶인 키의 공개키 묶기 | 테스트로만 확인. Windows 서버 PC의 서비스는 서버 교체 뒤 같은 키로 다시 접속됨 |
+| 실제 기기에서 쓰인 코드를 다른 PC에 넣었을 때의 거절 | 확인 전 (테스트로만 확인) |
+| 공용 키와 등록부 | 실제 서버에서 확인 전 (테스트로만 확인) |
