@@ -232,6 +232,7 @@ if [[ ${components[0]} == signal ]]; then
     fi
     echo '8443과 관리용 8444는 공유기에서 열지 않습니다.'
     echo "PC마다 연결 코드 발급: sudo -u lampodesk $bin/lampodesk-signal key --file $keys add '기기 이름'"
+    echo "호스트·뷰어 공개키 등록: $keys.devices.json (docs/device-viewer-policy.md)"
 fi
 if [[ ${components[*]} == *relay* ]]; then
     echo "공유기와 Linux 방화벽에서 relay.toml의 UDP 포트를 허용하세요. 기본값은 3478과 49152~65535입니다."

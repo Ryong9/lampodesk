@@ -33,6 +33,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the public signing key of this profile, creating its identity on first use.
+    DevicePublicKey {
+        /// Read the public half only. Useful for the service's --config from an administrator account.
+        #[arg(long)]
+        existing: bool,
+    },
     /// Run the agent (the default when no command is given).
     Run(RunArgs),
     /// The Windows service, which shares this PC from Windows' start on, the lock screen and
@@ -162,6 +168,19 @@ fn main() -> Result<()> {
     let explicit = cli.config.is_some() || cli.endpoint.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     match command {
+        Command::DevicePublicKey { existing } => {
+            #[cfg(windows)]
+            if cli.config.is_none() && service_installed() {
+                // The service signs as SYSTEM. Its public key can be read by an administrator
+                // without opening the private key or provisioning it as the wrong account.
+                println!("{}", lampodesk_core::device::existing_public_key(&service::config_path())?);
+                return Ok(());
+            }
+            let path = cli.config.unwrap_or_else(Config::default_path);
+            let key = if existing { lampodesk_core::device::existing_public_key(&path) } else { lampodesk_core::device::public_key(&path) };
+            println!("{}", key?);
+            Ok(())
+        }
         Command::Run(args) => {
             // With the host inside it, it holds what capturing and encoding a screen takes.
             lampodesk_guard::watch("lampodesk-agent", 3072);
@@ -340,6 +359,14 @@ async fn run(config_path: PathBuf, endpoint: PathBuf, args: RunArgs) -> Result<(
     // The control channel is taken before anything else: a second agent stops here, before it
     // registers this machine under the first one's ID.
     let listener = lampodesk_control::listen(&endpoint).await?;
+    // Provision this profile even when sharing is off, so its public key can be registered
+    // before the first connection. A keystore failure must not hide the local controller.
+    let profile = config_path.clone();
+    match tokio::task::spawn_blocking(move || lampodesk_core::device::public_key(&profile)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => log::warn!("device identity is unavailable: {e}"),
+        Err(e) => log::warn!("device identity initialization stopped: {e}"),
+    }
     #[cfg(windows)]
     let mode = if args.service { lampodesk_control::Mode::Service } else { lampodesk_control::Mode::User };
     #[cfg(not(windows))]

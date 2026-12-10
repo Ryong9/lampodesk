@@ -363,7 +363,12 @@ impl Store {
 
     /// Whether a connection that shows `key` and `device` is let in. Ties a device key to the
     /// device on its first use.
+    #[cfg(test)]
     pub fn check(&mut self, key: Option<&str>, device: Option<&str>, addr: IpAddr) -> Result<String, Denied> {
+        self.check_access(key, device, addr, true)
+    }
+
+    pub(super) fn check_access(&mut self, key: Option<&str>, device: Option<&str>, addr: IpAddr, bind: bool) -> Result<String, Denied> {
         self.refresh();
         let key = key.ok_or(Denied::Required)?;
         if !valid_secret(key) {
@@ -393,10 +398,11 @@ impl Store {
                     *self.strangers.entry(id).or_default() += 1;
                     return Err(Denied::OtherDevice);
                 }
-                None => self.bind(&id, &device_hash)?,
+                None if bind => self.bind(&id, &device_hash)?,
+                None => {}
             }
         }
-        self.used.insert(id.clone(), (now(), addr.to_string()));
+        if bind { self.used.insert(id.clone(), (now(), addr.to_string())); }
         Ok(id)
     }
 

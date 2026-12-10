@@ -25,7 +25,7 @@ signal_url = "ws://127.0.0.1:$PORT"
 download_dir = "$(cygpath -m "$E")/downloads"
 EOF
 
-"$BIN/lampodesk-signal" --listen "127.0.0.1:$PORT" > "$E/signal.log" 2>&1 &
+"$BIN/lampodesk-signal" --listen "127.0.0.1:$PORT" --local-test > "$E/signal.log" 2>&1 &
 SIGNAL=$!
 "$BIN/lampodesk-host" --config "$E/config.toml" run > "$E/host.log" 2>&1 &
 HOST=$!

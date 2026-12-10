@@ -2531,6 +2531,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "dirs 6.0.0",
  "futures-util",
@@ -2544,6 +2545,7 @@ dependencies = [
  "rtc",
  "rustls",
  "serde",
+ "serde_json",
  "sha2",
  "spake2",
  "tokio",
@@ -2552,6 +2554,7 @@ dependencies = [
  "unicode-normalization",
  "webrtc",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2561,6 +2564,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "rand 0.9.5",
+ "ring",
  "serde",
  "serde_json",
 ]
@@ -2678,6 +2682,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lampodesk-core",
  "lampodesk-enroll",
  "lampodesk-guard",
  "lampodesk-proto",
@@ -2690,6 +2695,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite",
+ "windows",
 ]
 
 [[package]]

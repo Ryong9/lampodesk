@@ -78,7 +78,10 @@ fn lan_route(uri: &Uri, setting: &str) -> Option<SocketAddrV4> {
     }
 }
 
-pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
+pub async fn connect(config: &crate::config::Config) -> Result<SignalConn> {
+    use lampodesk_enroll::proof;
+    let url = config.signal_url.as_str();
+    let access = config.signal_access();
     // rustls needs a process-wide crypto provider before the first TLS handshake. Installing it
     // twice is an error we can ignore.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -87,7 +90,17 @@ pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let mut request = url.into_client_request().with_context(|| format!("{url} is not a signaling server's address"))?;
-    if let Some(access) = access {
+    let uri = request.uri();
+    let local_test = uri.scheme_str() == Some("ws") && uri.host().is_some_and(|h| {
+        h.eq_ignore_ascii_case("localhost") || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    });
+    anyhow::ensure!(uri.scheme_str() == Some("wss") || local_test, "use WSS outside loopback");
+    // Open the local keystore before starting the network handshake. The OS may need to unlock it.
+    let signing_key = if access.is_some() {
+        let profile = config.profile_path.clone().unwrap_or_else(crate::config::Config::default_path);
+        Some(tokio::task::spawn_blocking(move || crate::device::load_key(&profile)).await??)
+    } else { None };
+    if let Some(access) = &access {
         // In the request's headers and not in its address: an address is what proxies log.
         let header = |value: &str| HeaderValue::from_str(value).ok().context("this app's key cannot be sent as it is; enter the connection code again");
         request.headers_mut().insert(KEY_HEADER, header(&key_header_value(&access.key))?);
@@ -112,7 +125,7 @@ pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
     let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_to_server)
         .await
         .with_context(|| format!("timed out connecting to {url}"))?;
-    let (ws, _) = match connected {
+    let (mut ws, response) = match connected {
         Ok(connected) => connected,
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
             let status = response.status().as_u16();
@@ -126,6 +139,24 @@ pub async fn connect(url: &str, access: Option<&Access>) -> Result<SignalConn> {
         }
         Err(e) => return Err(e).with_context(|| format!("connecting to {url}")),
     };
+    let challenge = response.headers().get(proof::HEADER).and_then(|h| h.to_str().ok())
+        .context("signaling server does not support device authentication; update the server")?;
+    if challenge == proof::LOCAL_TEST {
+        anyhow::ensure!(access.is_none() && local_test,
+            "refusing a signaling server without device authentication");
+    } else {
+        let key = signing_key.context("enter a connection code for this signaling server")?;
+        let signed = key.prove(url, challenge)?;
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            ws.send(Message::text(signed)).await?;
+            match ws.next().await.transpose()? {
+                Some(Message::Text(answer)) if answer.as_str() == proof::ACCEPTED => Ok(()),
+                Some(Message::Text(answer)) if answer.as_str() == proof::REFUSED =>
+                    Err(Refused("this device is not authorized by the signaling server".into()).into()),
+                _ => anyhow::bail!("signaling server refused device proof; check the device key"),
+            }
+        }).await.context("signaling device authentication timed out")??;
+    }
     let (mut sink, mut source) = ws.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SignalMsg>();
