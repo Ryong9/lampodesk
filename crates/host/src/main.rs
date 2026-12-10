@@ -135,7 +135,7 @@ fn print_identity(config: &Config, show_password: bool) {
 }
 
 fn run(config_path: PathBuf, display: usize) -> Result<()> {
-    let config = load_config(&config_path)?;
+    let mut config = load_config(&config_path)?;
     print_identity(&config, false);
     if config.signal_url_is_unprotected() {
         log::warn!(
@@ -159,18 +159,67 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("starting the runtime")?;
     runtime.block_on(async move {
-        // Everything worth knowing is already in the log; the events are for the agent.
-        let mut host = Host::start(config, HostOptions { display, ..Default::default() }, |_| {});
-        tokio::select! {
-            result = host.finished() => result,
-            // Returning drops the host, and with it every session: what a viewer was holding
-            // down on this machine is let go of.
-            _ = lampodesk_core::shutdown::requested() => {
-                log::info!("stopping");
-                Ok(())
+        loop {
+            // Everything worth knowing is already in the log; the events are for the agent.
+            // But for the two that change what this machine is known by.
+            let news = std::sync::Arc::new(std::sync::Mutex::new((None::<String>, false)));
+            let heard = news.clone();
+            let mut host = Host::start(config.clone(), HostOptions { display, ..Default::default() }, move |event| match event {
+                lampodesk_host::HostEvent::IdAssigned(id) => heard.lock().unwrap().0 = Some(id),
+                lampodesk_host::HostEvent::Registered => heard.lock().unwrap().1 = true,
+                _ => {}
+            });
+            let mut noted = false;
+            let result = loop {
+                tokio::select! {
+                    result = host.finished() => break result,
+                    // The server took the id: noted once.
+                    () = registered(&news), if !noted => {
+                        noted = true;
+                        if config.note_registered() {
+                            save_identity(&config, &config_path);
+                        }
+                    }
+                    // Returning drops the host, and with it every session: what a viewer was
+                    // holding down on this machine is let go of.
+                    _ = lampodesk_core::shutdown::requested() => {
+                        log::info!("stopping");
+                        return Ok(());
+                    }
+                }
+            };
+            // The server gave this machine another id: written down, said, and started again.
+            let given = news.lock().unwrap().0.take();
+            let Some(given) = given else { return result };
+            drop(host);
+            let Some(known) = config.take_assigned_id(&given) else {
+                return result;
+            };
+            save_identity(&config, &config_path);
+            if known {
+                log::warn!("this machine's id changed: whoever connects to it needs the new one");
             }
+            print_identity(&config, false);
         }
     })
+}
+
+/// Waits until the host has said that the signaling server took its id.
+async fn registered(news: &std::sync::Mutex<(Option<String>, bool)>) {
+    loop {
+        if news.lock().unwrap().1 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Writes down what the signaling server has made of this machine's id. A file that cannot be
+/// written is said and lived with: the server is asked the same again next time.
+fn save_identity(config: &Config, path: &std::path::Path) {
+    if let Err(e) = config.save(path) {
+        log::warn!("could not write {}: {e:#}", path.display());
+    }
 }
 
 fn test_input(x: f32, y: f32, display: usize) -> Result<()> {

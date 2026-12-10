@@ -90,7 +90,8 @@ pub fn model_of<Tz: TimeZone>(snapshot: &Snapshot, now: &DateTime<Tz>, lang: Lan
         mood,
         headline,
         detail,
-        device_id: Some(model::format_device_id(&status.device_id)),
+        // None until the signaling server has taken it: the agent tells no ID before.
+        device_id: (!status.device_id.is_empty()).then(|| model::format_device_id(&status.device_id)),
         sharing: status.sharing,
         can_share: status.host_supported,
         sessions: status.sessions.iter().map(|s| s.session.clone()).collect(),
@@ -493,6 +494,11 @@ mod tests {
             assert_eq!(model.device_id.as_deref(), Some("123-456-789"));
             assert_eq!(model.sharing, state != AgentState::Off);
         }
+        // Before the server has taken the machine's ID the agent tells none: nothing to show
+        // in the menu, and nothing to copy.
+        let mut unnamed = snapshot(AgentState::Connecting);
+        unnamed.status.as_mut().unwrap().device_id.clear();
+        assert_eq!(model_of(&unnamed, &now(), Lang::En).device_id, None);
         let mut failed = snapshot(AgentState::Error);
         failed.status.as_mut().unwrap().detail = Some("device id is owned by another host".into());
         assert_eq!(model_of(&failed, &now(), Lang::Ko).detail.as_deref(), Some("device id is owned by another host"));

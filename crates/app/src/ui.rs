@@ -1208,14 +1208,21 @@ impl Controller {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     muted(ui, self.t("이 PC의 ID", "This machine's ID"));
-                    let id = model::format_device_id(&status.device_id);
-                    ui.label(RichText::new(&id).monospace().size(34.0));
+                    // The agent tells the ID once the server has taken it. Until then there is
+                    // none to show or to copy: one that is shown is one somebody writes down.
+                    let id = (!status.device_id.is_empty()).then(|| model::format_device_id(&status.device_id));
+                    match &id {
+                        Some(id) => ui.label(RichText::new(id).monospace().size(34.0)),
+                        None => ui.label(RichText::new(model::id_pending_note(status.sharing, self.lang)).size(17.0).color(MUTED)),
+                    };
                     ui.horizontal(|ui| {
                         pill(ui, label, fill, ink);
                         if status.elevated {
                             pill(ui, self.t("관리자 권한", "Administrator"), ACCENT_TINT, ACCENT_DEEP);
                         }
-                        self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), &id);
+                        if let Some(id) = &id {
+                            self.copy_button(ui, Copied::Id, self.t("ID 복사", "Copy ID"), id);
+                        }
                     });
                     ui.label(RichText::new(detail).color(MUTED));
                 });

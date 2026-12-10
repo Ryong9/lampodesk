@@ -50,6 +50,11 @@ pub struct IceServer {
     pub from_code: bool,
 }
 
+/// Whether `id` can be a device id: what a server may hand out and a viewer may dial.
+pub fn valid_device_id(id: &str) -> bool {
+    (6..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
@@ -57,6 +62,11 @@ pub struct HostConfig {
     pub device_id: String,
     /// Secret that proves ownership of `device_id` to the signaling server.
     pub token: String,
+    /// The signaling server that last took `device_id` as this machine's. Empty until one has.
+    /// Until then the id is only one this machine drew: the server may give it another, and
+    /// nobody is shown it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub registered_with: String,
     /// Access password. Never leaves this machine: viewers prove knowledge of it with a PAKE.
     pub password: String,
     /// Whether the agent should be sharing this machine. Kept here so that the choice survives a
@@ -137,6 +147,7 @@ impl Default for HostConfig {
         Self {
             device_id: String::new(),
             token: String::new(),
+            registered_with: String::new(),
             password: String::new(),
             sharing: true,
             fps: USUAL_FPS,
@@ -267,6 +278,41 @@ impl Config {
 
     /// Fills in the host identity on first run. Returns true if anything was generated, in which
     /// case the caller should save the config.
+    /// Notes that the signaling server took this machine's id. True when that is news and the
+    /// configuration is to be saved.
+    pub fn note_registered(&mut self) -> bool {
+        if self.host.registered_with == self.signal_url {
+            return false;
+        }
+        self.host.registered_with = self.signal_url.clone();
+        true
+    }
+
+    /// This machine's id, once the signaling server it is set to has taken it. `None` until
+    /// then: the id in the file is one this machine drew, the server may give it another, and
+    /// one that is shown is one somebody writes down.
+    pub fn registered_device_id(&self) -> Option<&str> {
+        (!self.host.registered_with.is_empty() && self.host.registered_with == self.signal_url)
+            .then_some(self.host.device_id.as_str())
+    }
+
+    /// Takes the id the signaling server gave this machine in place of its own, which was
+    /// another machine's there. `None` when it is no id, or the one this machine has.
+    ///
+    /// `Some(true)` when the id that is given up was one this server had taken as this
+    /// machine's before, and people may know this machine by it; `Some(false)` when it had
+    /// only been drawn and never registered.
+    pub fn take_assigned_id(&mut self, id: &str) -> Option<bool> {
+        if !valid_device_id(id) || id == self.host.device_id {
+            return None;
+        }
+        let known = self.registered_device_id().is_some();
+        self.host.device_id = id.to_string();
+        // The server tied the new id to this machine's token as it gave it.
+        self.host.registered_with = self.signal_url.clone();
+        Some(known)
+    }
+
     pub fn ensure_host_identity(&mut self) -> bool {
         let mut changed = false;
         if self.host.device_id.is_empty() {
@@ -543,6 +589,46 @@ mod tests {
         let partial: Config = toml::from_str("signal_url = \"wss://example.test\"").unwrap();
         assert_eq!(partial.signal_url, "wss://example.test");
         assert_eq!(partial.host.fps, 60);
+    }
+
+    #[test]
+    fn an_id_is_this_machines_once_the_server_has_taken_it() {
+        let mut config = Config { signal_url: "wss://one.example".into(), ..Default::default() };
+        config.host.device_id = "111111111".into();
+        // Only drawn: nobody is shown it.
+        assert_eq!(config.registered_device_id(), None);
+        // The server gives another in its place: taken, and that one is this machine's.
+        assert_eq!(config.take_assigned_id("222222222"), Some(false));
+        assert_eq!(config.host.device_id, "222222222");
+        assert_eq!(config.registered_device_id(), Some("222222222"));
+        assert!(!config.note_registered(), "already noted");
+        // Known at this server, and given away all the same.
+        assert_eq!(config.take_assigned_id("333333333"), Some(true));
+        assert_eq!(config.registered_device_id(), Some("333333333"));
+
+        // At another server the id is only drawn again, until that server takes it.
+        config.signal_url = "wss://two.example".into();
+        assert_eq!(config.registered_device_id(), None);
+        assert!(config.note_registered());
+        assert_eq!(config.registered_device_id(), Some("333333333"));
+        // And back at the first it is not known any more either: the file notes one server.
+        config.signal_url = "wss://one.example".into();
+        assert_eq!(config.registered_device_id(), None);
+
+        // No id, or the one it has: left alone.
+        for bad in ["", "12345", "has space", "333333333", &"9".repeat(33)] {
+            assert_eq!(config.take_assigned_id(bad), None, "{bad:?}");
+        }
+        assert_eq!(config.host.device_id, "333333333");
+
+        // A file from before this was noted has no such line, and gets none until a server
+        // takes the id.
+        let fresh = toml::to_string(&Config::default()).unwrap();
+        assert!(!fresh.contains("registered_with"), "{fresh}");
+        let mut noted = Config::default();
+        noted.note_registered();
+        let back: Config = toml::from_str(&toml::to_string(&noted).unwrap()).unwrap();
+        assert_eq!(back.host.registered_with, noted.signal_url);
     }
 
     #[test]

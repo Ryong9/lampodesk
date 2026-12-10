@@ -142,6 +142,16 @@ impl SettingsDraft {
     }
 }
 
+/// What stands in the place of this machine's ID while it has none to show: the agent tells
+/// the ID once the signaling server has taken it, since one it only drew may still be changed.
+pub fn id_pending_note(sharing: bool, lang: Lang) -> &'static str {
+    if sharing {
+        lang.pick("서버에 연결하면 ID가 표시됩니다.", "The ID shows once the server is reached.")
+    } else {
+        lang.pick("원격 접속 받기를 켜면 ID가 정해집니다.", "Turn on accepting connections to get an ID.")
+    }
+}
+
 /// What to say under the frame rates when the display shows fewer pictures a second than the
 /// one chosen: the host then sends what the display shows.
 pub fn fps_note(fps: u32, display_hz: Option<u32>, lang: Lang) -> Option<String> {
@@ -649,6 +659,14 @@ mod tests {
             fps: 60,
             display_hz: None,
         }
+    }
+
+    #[test]
+    fn a_machine_without_an_id_yet_is_told_how_it_gets_one() {
+        for lang in [Lang::Ko, Lang::En] {
+            assert_ne!(id_pending_note(true, lang), id_pending_note(false, lang));
+        }
+        assert!(id_pending_note(false, Lang::Ko).contains("원격 접속 받기"));
     }
 
     #[test]

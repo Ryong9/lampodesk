@@ -63,6 +63,8 @@ pub struct Status {
     pub state: AgentState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// This machine's id, once the signaling server has taken it. Empty until then: an id the
+    /// machine only drew may still be changed by the server, and is not shown.
     pub device_id: String,
     pub signal_url: String,
     /// Whether sharing is switched on, which is what survives a restart. `state` says how far

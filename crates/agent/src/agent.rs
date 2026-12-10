@@ -167,7 +167,7 @@ impl Agent {
         Status {
             state: inner.state,
             detail: inner.detail.clone(),
-            device_id: inner.config.host.device_id.clone(),
+            device_id: inner.config.registered_device_id().unwrap_or_default().to_string(),
             signal_url: inner.config.signal_url.clone(),
             sharing: inner.state != AgentState::Off,
             host_supported: self.backend.supported(),
@@ -198,7 +198,7 @@ impl Agent {
     fn emit_state(&self, inner: &Inner) {
         let _ = self.events.send(Event::State {
             state: inner.state,
-            device_id: inner.config.host.device_id.clone(),
+            device_id: inner.config.registered_device_id().unwrap_or_default().to_string(),
             detail: inner.detail.clone(),
         });
     }
@@ -257,16 +257,58 @@ impl Agent {
         }
     }
 
+    /// Takes the id the signaling server gave this machine in place of its own, which is
+    /// another machine's there: written down, and the backend started again under it.
+    fn take_assigned_id(&self, generation: u64, device_id: String) {
+        if generation != self.inner.lock().unwrap().generation {
+            return;
+        }
+        let mut known = None;
+        let written = self.update_config(|config| known = config.take_assigned_id(&device_id));
+        match (written, known) {
+            (Ok(()), Some(known)) => {
+                if known {
+                    log::warn!("this machine's id changed to {device_id}: whoever connects to it needs the new one");
+                } else {
+                    log::info!("the id this machine drew was another's; it is {device_id}");
+                }
+                self.restart_if_sharing();
+            }
+            // Not an id, or one that could not be written down: starting again would only be
+            // given another. The backend has stopped, and that is said.
+            (written, _) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.state = AgentState::Error;
+                inner.detail = Some(match written {
+                    Err(e) => format!("the id the signaling server gave could not be saved: {}", e.message),
+                    Ok(()) => "the signaling server gave this machine an id it cannot use".into(),
+                });
+                self.emit_state(&inner);
+            }
+        }
+    }
+
     fn on_backend_event(&self, generation: u64, event: BackendEvent) {
+        let event = match event {
+            BackendEvent::IdAssigned(device_id) => return self.take_assigned_id(generation, device_id),
+            event => event,
+        };
         let mut inner = self.inner.lock().unwrap();
         if generation != inner.generation {
             return;
         }
         match event {
+            BackendEvent::IdAssigned(_) => unreachable!("taken above"),
             BackendEvent::Registered => {
                 inner.registered = true;
                 inner.state = if inner.sessions.is_empty() { AgentState::Waiting } else { AgentState::InSession };
                 inner.detail = None;
+                // The server took this id as this machine's: from now on it is shown.
+                if inner.config.note_registered() {
+                    if let Err(e) = inner.config.save(&self.config_path) {
+                        log::warn!("could not note that the id is registered: {e:#}");
+                    }
+                }
             }
             // A session is peer to peer and outlives the signaling connection.
             BackendEvent::Reconnecting => {
@@ -1170,6 +1212,75 @@ mod tests {
         let calls = fake.0.lock().unwrap();
         assert_eq!((calls.starts.len(), calls.stops), (2, 1), "an unchanged configuration restarts nothing");
         cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_shown_once_the_server_has_taken_it_and_one_it_gives_is_written_down() {
+        let path = seeded("assigned", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let drawn = Config::load(&path).unwrap().host.device_id;
+        // Only drawn: the server may give another, so a controller is shown none.
+        assert_eq!(agent.status().device_id, "");
+
+        // It is another machine's at the server, which gives this one in its place: written
+        // down, and the host started again under it. It is this machine's from here on.
+        fake.send(BackendEvent::IdAssigned("222333444".into()));
+        settled(&agent, |status| status.device_id == "222333444").await;
+        assert_ne!(drawn, "222333444");
+        assert_eq!(Config::load(&path).unwrap().host.device_id, "222333444");
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 2, "started again under the new id");
+        fake.send(BackendEvent::Registered);
+        settled(&agent, |status| status.state == AgentState::Waiting).await;
+        assert_eq!(agent.status().device_id, "222333444");
+
+        // The server gives it away all the same (its record was lost, or the id lay unused
+        // too long and went to another machine): the new one is taken and shown.
+        fake.send(BackendEvent::IdAssigned("555666777".into()));
+        settled(&agent, |status| status.device_id == "555666777").await;
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 3);
+
+        // Something that is no id stops the host with the reason, and the id stays.
+        fake.send(BackendEvent::IdAssigned("no".into()));
+        settled(&agent, |status| status.state == AgentState::Error).await;
+        assert_eq!(agent.status().device_id, "555666777");
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 3);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn an_id_the_server_takes_as_it_is_shows_from_then_on() {
+        let path = seeded("taken", true);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let drawn = Config::load(&path).unwrap().host.device_id;
+        assert_eq!(agent.status().device_id, "", "not before the server has taken it");
+        fake.send(BackendEvent::Registered);
+        settled(&agent, |status| status.device_id == drawn).await;
+        // Losing the server does not hide it again: it is this machine's.
+        fake.send(BackendEvent::Reconnecting);
+        settled(&agent, |status| status.state == AgentState::Connecting).await;
+        assert_eq!(agent.status().device_id, drawn);
+        // An agent started later knows it without asking the server first.
+        drop(agent);
+        let again = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        assert_eq!(again.status().device_id, drawn);
+        // At another server it is only drawn again.
+        let elsewhere = SettingsPatch { signal_url: Some("wss://elsewhere.example".into()), ..Default::default() };
+        again.handle(Request::SetSettings { settings: elsewhere }).await.unwrap();
+        assert_eq!(again.status().device_id, "");
+        cleanup(&path);
+    }
+
+    /// Waits until the agent's status is as `wanted`.
+    async fn settled(agent: &Agent, wanted: impl Fn(&Status) -> bool) {
+        for _ in 0..200 {
+            if wanted(&agent.status()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the agent never got there; it shows {:?}", agent.status());
     }
 
     #[tokio::test]
