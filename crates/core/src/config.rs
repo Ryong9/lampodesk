@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Local identity namespace, never accepted from or written to a config file.
+    #[serde(skip)]
+    pub profile_path: Option<PathBuf>,
     /// Rendezvous server. `wss://` in production; `ws://` is for local development only.
     pub signal_url: String,
     /// The key this app was given for a signaling server that keeps keys. Empty on an app that
@@ -111,6 +114,7 @@ pub fn capture_fps(wanted: u32, refresh_hz: Option<u32>) -> u32 {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            profile_path: None,
             signal_url: "ws://127.0.0.1:8443".into(),
             signal_key: String::new(),
             signal_key_url: String::new(),
@@ -208,7 +212,7 @@ impl Config {
 
     /// Loads the file, or returns defaults if it does not exist yet.
     pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
+        let mut config: Self = match std::fs::read_to_string(path) {
             Ok(text) => {
                 restrict_to_owner(path);
                 // The error is worded here rather than passed on: the library's own text quotes
@@ -224,7 +228,9 @@ impl Config {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        }?;
+        config.profile_path = Some(path.to_path_buf());
+        Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

@@ -10,6 +10,7 @@
 
 mod access;
 mod admin;
+mod device_policy;
 mod keys;
 
 use std::collections::{HashMap, HashSet};
@@ -119,6 +120,12 @@ struct Cli {
     /// Without it, anybody is: that is for testing.
     #[arg(long)]
     keys: Option<PathBuf>,
+    /// Registered device public keys. Defaults to <key file>.devices.json.
+    #[arg(long, requires = "keys")]
+    device_policy: Option<PathBuf>,
+    /// Explicit unauthenticated loopback development server. Never expose through a proxy.
+    #[arg(long, conflicts_with = "keys")]
+    local_test: bool,
     /// Where the administrator's page for the keys is served. An address of this machine only;
     /// reach it from elsewhere through an SSH port forward. `lampodesk-signal admin-url` prints
     /// the address to open.
@@ -218,6 +225,7 @@ type ConnId = u64;
 /// The way to send to one client.
 #[derive(Clone)]
 struct Tx {
+    device_public: Option<String>,
     /// Messages as they go on the wire.
     queue: mpsc::Sender<String>,
     /// The bytes waiting in `queue`.
@@ -239,6 +247,7 @@ impl Tx {
     fn with_key(key: Option<String>) -> (Self, mpsc::Receiver<String>) {
         let (queue, rx) = mpsc::channel(OUTGOING_QUEUE);
         let tx = Self {
+            device_public: None,
             queue,
             queued: Arc::new(AtomicUsize::new(0)),
             overflowed: Arc::new(Notify::new()),
@@ -281,12 +290,14 @@ struct Session {
 
 #[derive(Default)]
 struct State {
+    /// Present for every production server. A missing or broken policy denies all routes.
+    devices: Option<(String, device_policy::Policy)>,
     next_conn: ConnId,
     conns: HashMap<ConnId, Tx>,
     /// device id → connection of the registered host.
     hosts: HashMap<String, ConnId>,
     sessions: HashMap<String, Session>,
-    /// device id → SHA-256 of the token that first claimed it.
+    /// Host ID → token hash (legacy) or the verified device key and token hash.
     owners: HashMap<String, String>,
     state_file: Option<PathBuf>,
 }
@@ -297,22 +308,16 @@ impl State {
         self.conns.get(&to).is_some_and(|tx| tx.offer(&msg))
     }
 
-    fn persist_owners(&self) {
-        let Some(path) = &self.state_file else { return };
-        match serde_json::to_vec_pretty(&self.owners) {
-            Ok(bytes) => {
-                // Written beside the file and moved over it: a server that stops halfway
-                // through a write must not leave a file the next start cannot read.
-                let partial = keys::beside(path, ".partial");
-                // File work, on a thread that may wait for it rather than one the connections
-                // share.
-                let written = tokio::task::block_in_place(|| std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path)));
-                if let Err(e) = written {
-                    log::warn!("could not persist {}: {e}", path.display());
-                }
-            }
-            Err(e) => log::warn!("could not serialise owners: {e}"),
-        }
+    fn persist_owners(&self) -> Result<()> {
+        let Some(path) = &self.state_file else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(&self.owners)?;
+        let partial = keys::beside(path, ".partial");
+        tokio::task::block_in_place(|| std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path)))?;
+        Ok(())
+    }
+
+    fn verified_device(&self, tx: &Tx) -> bool {
+        self.devices.as_ref().is_none_or(|(_, registry)| tx.device_public.as_deref().is_some_and(|k| registry.known(k)))
     }
 
     fn peer_of(&self, session: &str, me: ConnId) -> Option<ConnId> {
@@ -345,6 +350,7 @@ impl State {
 }
 
 fn init(file: &std::path::Path, public_url: &str, mode: KeyMode) -> Result<()> {
+    eprintln!("Device registry: {} (register each device public key once).", keys::beside(file, ".devices.json").display());
     let (_, code) = keys::Store::create(file, public_url, matches!(mode, KeyMode::Shared))?;
     println!("Key file: {}", file.display());
     println!("Start the server with: lampodesk-signal --keys {}", file.display());
@@ -488,6 +494,8 @@ async fn main() -> Result<()> {
     // It holds a few hundred bytes for each machine it knows of and each connection.
     lampodesk_guard::watch("lampodesk-signal", 1024);
 
+    anyhow::ensure!(cli.keys.is_some() || (cli.local_test && cli.listen.ip().is_loopback()),
+        "specify --keys for a protected server, or --local-test on a loopback address");
     let gate = match &cli.keys {
         Some(path) => {
             let mut store = keys::Store::open(path)?;
@@ -509,6 +517,17 @@ async fn main() -> Result<()> {
         anyhow::ensure!(keys != state, "--keys and --state name the same file; they are two different files");
     }
     let mut state = State { state_file: cli.state.clone(), ..Default::default() };
+    let policy_path = cli.keys.as_ref().map(|keys| {
+        cli.device_policy.clone().unwrap_or_else(|| keys::beside(keys, ".devices.json"))
+    });
+    if let Some(path) = &policy_path {
+        let audience = gate.store().expect("keyed server").public_url().to_owned();
+        let policy = device_policy::Policy::load(path).unwrap_or_else(|e| {
+            log::warn!("device policy at {} unavailable; denying registrations and connections: {e}", path.display());
+            device_policy::Policy::default()
+        });
+        state.devices = Some((audience, policy));
+    }
     match &cli.state {
         Some(path) => match std::fs::read(path) {
             Ok(bytes) => {
@@ -527,6 +546,20 @@ async fn main() -> Result<()> {
         ),
     }
     let state = Arc::new(Mutex::new(state));
+    if let Some(path) = policy_path {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut previously_valid = true;
+            loop {
+                tokio::time::sleep(KEY_SWEEP).await;
+                let valid = reload_device_policy(&state, path.clone()).await;
+                if !valid && previously_valid {
+                    log::warn!("device policy unreadable or invalid; denying new connections");
+                }
+                previously_valid = valid;
+            }
+        });
+    }
 
     let listener = TcpListener::bind(cli.listen).await.with_context(|| format!("bind {}", cli.listen))?;
     log::info!("listening on ws://{}", cli.listen);
@@ -606,6 +639,17 @@ async fn main() -> Result<()> {
     }
 }
 
+/// A failed reload replaces earlier grants as well. Existing signaling sockets consult this
+/// snapshot on each introduction.
+async fn reload_device_policy(state: &Mutex<State>, path: PathBuf) -> bool {
+    let update = tokio::task::spawn_blocking(move || device_policy::Policy::load(&path)).await;
+    let valid = matches!(&update, Ok(Ok(_)));
+    if let Some((_, active)) = &mut state.lock().await.devices {
+        *active = update.ok().and_then(Result::ok).unwrap_or_default();
+    }
+    valid
+}
+
 /// Tells every connection that was let in by a key no longer in `live` to end.
 fn drop_revoked(state: &State, live: &HashSet<String>) {
     for tx in state.conns.values() {
@@ -621,21 +665,49 @@ async fn serve(stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<State>>, ga
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     // Decided on the request itself: a caller that is refused never becomes a connection.
-    let mut key = None;
+    use lampodesk_enroll::proof;
+    let audience = state.lock().await.devices.as_ref().map(|(url, _)| url.clone());
+    anyhow::ensure!(gate.requires_key() == audience.is_some(), "invalid device authorization configuration");
+    let nonce = proof::challenge();
+    let mut pending = None;
     #[allow(clippy::result_large_err)]
-    let admit = |request: &access::Request, response: access::Response| {
-        key = gate.admit(request, addr)?;
+    let admit = |request: &access::Request, mut response: access::Response| {
+        gate.precheck(request, addr)?;
+        if audience.is_some() {
+            let mut saved = access::Request::new(());
+            for name in [lampodesk_enroll::KEY_HEADER, lampodesk_enroll::DEVICE_HEADER] {
+                if let Some(value) = request.headers().get(name) { saved.headers_mut().insert(name, value.clone()); }
+            }
+            pending = Some(saved);
+        }
+        let value = if audience.is_some() { nonce.as_str() } else { proof::LOCAL_TEST };
+        response.headers_mut().insert(proof::HEADER, value.parse().expect("fixed alphabet"));
         Ok(response)
     };
-    let ws = tokio::time::timeout(
+    let mut ws = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         tokio_tungstenite::accept_hdr_async_with_config(stream, admit, Some(config)),
     )
     .await
     .context("no handshake in time")??;
+    let (public, key) = if let Some(server) = audience {
+        let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next()).await?.transpose()?;
+        let Some(Message::Text(text)) = reply else { anyhow::bail!("device proof required") };
+        let public = proof::verify(&server, &nonce, text.as_str())?.to_owned();
+        let known = state.lock().await.devices.as_ref().is_some_and(|(_, policy)| policy.known(&public));
+        if !known {
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::text(proof::REFUSED))).await??;
+            anyhow::bail!("unknown device public key");
+        }
+        let key = gate.admit(&pending.take().context("missing device admission")?, addr)
+            .map_err(|_| anyhow::anyhow!("device enrollment refused"))?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::text(proof::ACCEPTED))).await??;
+        (Some(public), key)
+    } else { (None, None) };
     let (mut sink, mut source) = ws.split();
 
-    let (tx, mut rx) = Tx::with_key(key);
+    let (mut tx, mut rx) = Tx::with_key(key);
+    tx.device_public = public;
     let overflowed = tx.overflowed.clone();
     let revoked = tx.revoked.clone();
     let queued = tx.queued.clone();
@@ -707,26 +779,44 @@ async fn handle(id: ConnId, addr: SocketAddr, msg: SignalMsg, state: &Arc<Mutex<
             tx.reply(SignalMsg::Pong);
         }
         SignalMsg::Register { device_id, token } => {
+            if !st.verified_device(tx) {
+                tx.reply(SignalMsg::Error { reason: "device registration is no longer valid".into() });
+                return;
+            }
             if !valid_device_id(&device_id) || token.len() < 16 {
                 tx.reply(SignalMsg::Error { reason: "invalid registration".into() });
                 return;
             }
             let hash = token_hash(&token);
+            let identity = match &tx.device_public {
+                Some(key) => format!("v2:{key}:{hash}"),
+                None => hash.clone(),
+            };
             match st.owners.get(&device_id) {
-                Some(owner) if *owner != hash => {
+                Some(owner) if *owner != identity && *owner != hash => {
                     log::warn!("{addr}: rejected registration for {device_id}: token mismatch");
                     tx.reply(SignalMsg::Error { reason: "device id is owned by another host".into() });
                     return;
                 }
-                Some(_) => {}
+                Some(owner) if *owner == identity => {}
                 None if st.owners.len() >= MAX_OWNERS => {
                     log::warn!("{addr}: rejected registration for {device_id}: {MAX_OWNERS} machines are registered already");
                     tx.reply(SignalMsg::Error { reason: "this server has no room for another machine".into() });
                     return;
                 }
-                None => {
-                    st.owners.insert(device_id.clone(), hash);
-                    st.persist_owners();
+                // Claim a new ID, or bind a legacy owner's verified key after checking its token.
+                _ => {
+                    let previous = st.owners.insert(device_id.clone(), identity);
+                    if let Err(e) = st.persist_owners() {
+                        if let Some(old) = previous {
+                            st.owners.insert(device_id.clone(), old);
+                        } else {
+                            st.owners.remove(&device_id);
+                        }
+                        log::warn!("could not persist host identity: {e}");
+                        tx.reply(SignalMsg::Error { reason: "cannot store host registration".into() });
+                        return;
+                    }
                 }
             }
             // A reconnecting host replaces its previous connection.
@@ -735,10 +825,18 @@ async fn handle(id: ConnId, addr: SocketAddr, msg: SignalMsg, state: &Arc<Mutex<
             tx.reply(SignalMsg::Registered);
         }
         SignalMsg::Connect { device_id } => {
+            if !st.verified_device(tx) {
+                tx.reply(SignalMsg::Error { reason: "device registration is no longer valid".into() });
+                return;
+            }
             let Some(&host) = st.hosts.get(&device_id) else {
                 tx.reply(SignalMsg::Error { reason: "host is offline or unknown".into() });
                 return;
             };
+            if !st.conns.get(&host).is_some_and(|h| st.verified_device(h)) {
+                tx.reply(SignalMsg::Error { reason: "host is offline or unknown".into() });
+                return;
+            }
             if st.sessions.values().filter(|s| s.host == host).count() >= MAX_SESSIONS_PER_HOST {
                 tx.reply(SignalMsg::Error { reason: "host is busy".into() });
                 return;
@@ -873,7 +971,13 @@ mod tests {
     async fn serving(gate: access::Gate) -> (String, Arc<Mutex<State>>, Arc<access::Gate>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (state, gate) = (Arc::new(Mutex::new(State::default())), Arc::new(gate));
+        let mut initial = State::default();
+        if let Some(store) = gate.store() {
+            let key = lampodesk_enroll::proof::DeviceKey::from_seed(&[7; 32]).unwrap().public();
+            let rules = serde_json::json!({"devices":[key]});
+            initial.devices = Some((store.public_url().to_owned(), device_policy::Policy::parse(rules.to_string().as_bytes()).unwrap()));
+        }
+        let (state, gate) = (Arc::new(Mutex::new(initial)), Arc::new(gate));
         let (accept_state, accept_gate) = (state.clone(), gate.clone());
         tokio::spawn(async move {
             while let Ok((stream, addr)) = listener.accept().await {
@@ -896,7 +1000,17 @@ mod tests {
             request.headers_mut().insert(*name, value.parse().unwrap());
         }
         match tokio_tungstenite::connect_async(request).await {
-            Ok((client, _)) => Ok(client),
+            Ok((mut client, response)) => {
+                use lampodesk_enroll::proof;
+                let nonce = response.headers()[proof::HEADER].to_str().unwrap();
+                if nonce != proof::LOCAL_TEST {
+                    let key = proof::DeviceKey::from_seed(&[7;32]).unwrap();
+                    client.send(Message::text(key.prove("wss://signal.example.com", nonce).unwrap())).await.unwrap();
+                    let reply = client.next().await.unwrap().unwrap().into_text().unwrap();
+                    assert_eq!(reply.as_str(), proof::ACCEPTED);
+                }
+                Ok(client)
+            }
             Err(Error::Http(response)) => {
                 let body = response.body().as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
                 Err((response.status().as_u16(), body.unwrap_or_default()))
@@ -936,6 +1050,186 @@ mod tests {
 
         let refused = connect(&url, &[("origin", "https://evil.example".into())]).await.unwrap_err();
         assert_eq!(refused, (403, "origin-not-allowed".into()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn existing_host_ids_keep_their_token_and_pin_the_first_verified_key() {
+        let file = key_file("owner-upgrade");
+        device_policy::private_test_dir(file.parent().unwrap());
+        let id = "123456789";
+        let token = "t".repeat(32);
+        let legacy = HashMap::from([(id.to_owned(), token_hash(&token))]);
+        std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let public = lampodesk_enroll::proof::DeviceKey::from_seed(&[1; 32]).unwrap().public();
+        let other = lampodesk_enroll::proof::DeviceKey::from_seed(&[2; 32]).unwrap().public();
+        let registry = serde_json::json!({"devices":[public, other]});
+        let load_state = || Arc::new(Mutex::new(State {
+            owners: serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap(),
+            state_file: Some(file.clone()),
+            devices: Some(("test".into(), device_policy::Policy::parse(registry.to_string().as_bytes()).unwrap())),
+            ..State::default()
+        }));
+        let (mut tx, mut rx) = Tx::new();
+        let register = |token: &str| SignalMsg::Register { device_id: id.into(), token: token.to_owned() };
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut answer = || SignalMsg::from_json(&rx.try_recv().unwrap()).unwrap();
+        tx.device_public = Some(public);
+        let state = load_state();
+        handle(1, addr, register("an-incorrect-token"), &state, &tx).await;
+        assert!(matches!(answer(), SignalMsg::Error { .. }));
+        state.lock().await.state_file = Some(file.join("invalid-child"));
+        handle(1, addr, register(&token), &state, &tx).await;
+        assert!(matches!(answer(), SignalMsg::Error { .. }));
+        {
+            let mut st = state.lock().await;
+            assert_eq!(st.owners, legacy, "an unsaved key binding must be rolled back");
+            assert!(st.hosts.is_empty());
+            st.state_file = Some(file.clone());
+        }
+        handle(1, addr, register(&token), &state, &tx).await;
+        assert!(matches!(answer(), SignalMsg::Registered));
+        let reloaded = load_state();
+        handle(2, addr, register(&token), &reloaded, &tx).await;
+        assert!(matches!(answer(), SignalMsg::Registered));
+        tx.device_public = Some(other);
+        handle(3, addr, register(&token), &reloaded, &tx).await;
+        assert!(matches!(answer(), SignalMsg::Error { .. }));
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verified_devices_are_introduced_without_pair_permissions() {
+        use lampodesk_enroll::{key_header_value, proof, ConnectionCode};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        async fn device(url: &str, credential: &str, signer: &proof::DeviceKey) -> (Client, String) {
+            let mut request = url.into_client_request().unwrap();
+            request.headers_mut().insert(lampodesk_enroll::KEY_HEADER, credential.parse().unwrap());
+            // Each invocation is an independent installation with a fresh enrollment secret.
+            request.headers_mut().insert(lampodesk_enroll::DEVICE_HEADER, lampodesk_enroll::new_secret().parse().unwrap());
+            let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let nonce = response.headers()[proof::HEADER].to_str().unwrap();
+            let response = signer.prove(url, nonce).unwrap();
+            socket.send(Message::text(response)).await.unwrap();
+            let verdict = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            (socket, verdict.to_string())
+        }
+        async fn request(socket: &mut Client, id: &str) -> SignalMsg {
+            socket.send(Message::text(SignalMsg::Connect { device_id: id.into() }.to_json())).await.unwrap();
+            let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            SignalMsg::from_json(frame.as_str()).unwrap()
+        }
+        let file = key_file("authorization");
+        device_policy::private_test_dir(file.parent().unwrap());
+        let (url, state, _gate) = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (store, _) = keys::Store::create(&file, &url, true).unwrap();
+            let gate = Arc::new(access::Gate::new(Some(store)));
+            let state = Arc::new(Mutex::new(State::default()));
+            let (g, s) = (gate.clone(), state.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, addr)) = listener.accept().await {
+                    tokio::spawn(serve(stream, addr, s.clone(), g.clone()));
+                }
+            });
+            (url, state, gate)
+        };
+        let mut store = keys::Store::open(&file).unwrap();
+        let (_, code) = store.add("test", keys::Kind::Shared).unwrap();
+        let credential = key_header_value(&ConnectionCode::decode(&code).unwrap().key);
+        let host_key = proof::DeviceKey::from_seed(&[1;32]).unwrap();
+        let viewer_key = proof::DeviceKey::from_seed(&[2;32]).unwrap();
+        let other_key = proof::DeviceKey::from_seed(&[3;32]).unwrap();
+        let unknown = proof::DeviceKey::from_seed(&[4;32]).unwrap();
+        let id = "123456789";
+        let policy_file = file.with_extension("policy");
+        let policy = serde_json::json!({"devices":[host_key.public(), viewer_key.public(), other_key.public()]});
+        std::fs::write(&policy_file, policy.to_string()).unwrap();
+        state.lock().await.devices = Some((url.clone(), device_policy::Policy::load(&policy_file).unwrap()));
+        let (mut host, ok) = device(&url, &credential, &host_key).await;
+        assert_eq!(ok, proof::ACCEPTED);
+        let (mut other, ok) = device(&url, &credential, &other_key).await;
+        assert_eq!(ok, proof::ACCEPTED);
+        assert!(registers(&mut host, id).await);
+        assert!(!registers(&mut other, id).await, "another verified device cannot take a claimed host ID even with its token");
+        assert!(state.lock().await.sessions.is_empty());
+        let SignalMsg::Accepted { session } = request(&mut other, id).await else { panic!("verified device was not introduced") };
+        let incoming = host.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(SignalMsg::from_json(incoming.as_str()).unwrap(), SignalMsg::Incoming { session: s } if s == session));
+        // Accepted acknowledges only the introduction. The host can still end it.
+        host.send(Message::text(SignalMsg::Bye { session: session.clone() }.to_json())).await.unwrap();
+        let ended = other.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(SignalMsg::from_json(ended.as_str()).unwrap(), SignalMsg::Bye { session: s } if s == session));
+        let second_id = "987654321";
+        assert!(registers(&mut other, second_id).await);
+        let (_, refused) = device(&url, &credential, &unknown).await;
+        assert_eq!(refused, proof::REFUSED);
+        let (_, fresh) = store.add("single device", keys::Kind::Device).unwrap();
+        let one = key_header_value(&ConnectionCode::decode(&fresh).unwrap().key);
+        assert_eq!(device(&url, &one, &unknown).await.1, proof::REFUSED);
+        assert_eq!(device(&url, &one, &viewer_key).await.1, proof::ACCEPTED,
+            "unsuccessful public-key authorization must not consume an unused per-device code");
+        let (mut viewer, ok) = device(&url, &credential, &viewer_key).await;
+        assert_eq!(ok, proof::ACCEPTED);
+        let SignalMsg::Accepted { session } = request(&mut viewer, id).await else { panic!("allowed viewer refused") };
+        let first = host.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(SignalMsg::from_json(first.as_str()).unwrap(), SignalMsg::Incoming { session: incoming } if incoming == session),
+            "the second verified viewer reaches the same host");
+        let SignalMsg::Accepted { session } = request(&mut viewer, second_id).await else { panic!("second host not introduced") };
+        let incoming = other.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(SignalMsg::from_json(incoming.as_str()).unwrap(), SignalMsg::Incoming { session: s } if s == session));
+        // Exercise the actual host/viewer connection function and the on-disk keystore too.
+        {
+            use lampodesk_core::{config::Config, device, signal};
+            let profile = file.with_extension("client.toml");
+            let mut config = Config::load(&profile).unwrap();
+            config.enroll(&code).unwrap();
+            assert!(signal::connect(&config).await.is_err(), "a valid connection code alone must not suffice");
+            let key = device::existing_public_key(&profile).unwrap();
+            let trusted = serde_json::json!({"devices":[host_key.public(), key]});
+            state.lock().await.devices.as_mut().unwrap().1 = device_policy::Policy::parse(trusted.to_string().as_bytes()).unwrap();
+            let mut client = signal::connect(&config).await.unwrap();
+            client.tx.send(SignalMsg::Connect { device_id: id.into() }).unwrap();
+            assert!(matches!(tokio::time::timeout(Duration::from_secs(3), client.rx.recv()).await.unwrap(), Some(SignalMsg::Accepted { .. })));
+        }
+        assert!(reload_device_policy(&state, policy_file.clone()).await);
+        assert!(matches!(request(&mut viewer, id).await, SignalMsg::Accepted { .. }));
+        // Removal applies to both ends even if their authenticated sockets are still open.
+        for remaining in [host_key.public(), viewer_key.public()] {
+            std::fs::write(&policy_file, serde_json::json!({"devices":[remaining]}).to_string()).unwrap();
+            assert!(reload_device_policy(&state, policy_file.clone()).await);
+            assert!(matches!(request(&mut viewer, id).await, SignalMsg::Error { .. }));
+        }
+        std::fs::write(&policy_file, policy.to_string()).unwrap();
+        assert!(reload_device_policy(&state, policy_file.clone()).await);
+        std::fs::write(&policy_file, "{").unwrap();
+        assert!(!reload_device_policy(&state, policy_file.clone()).await);
+        assert!(matches!(request(&mut viewer, id).await, SignalMsg::Error { .. }), "invalid policy revokes old grants on open sockets");
+        std::fs::write(&policy_file, policy.to_string()).unwrap();
+        assert!(reload_device_policy(&state, policy_file.clone()).await);
+        assert!(matches!(request(&mut viewer, id).await, SignalMsg::Accepted { .. }), "a repaired policy takes effect");
+        std::fs::remove_file(&policy_file).unwrap();
+        assert!(!reload_device_policy(&state, policy_file).await);
+        assert!(matches!(request(&mut viewer, id).await, SignalMsg::Error { .. }));
+        drop(store);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_product_client_does_not_fall_back_to_a_legacy_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            // No registration or connect command may pass through after the old handshake.
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        });
+        let config = lampodesk_core::config::Config { signal_url: url, ..Default::default() };
+        let failure = lampodesk_core::signal::connect(&config).await.err().unwrap();
+        assert!(failure.to_string().contains("does not support device authentication"));
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
     }
 
     #[tokio::test]

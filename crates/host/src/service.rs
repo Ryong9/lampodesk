@@ -80,7 +80,7 @@ enum Disconnect {
 
 async fn serve(shared: &Arc<Shared>) -> Result<Disconnect> {
     let config = &shared.config;
-    let SignalConn { tx, mut rx } = match signal::connect(&config.signal_url, config.signal_access().as_ref()).await {
+    let SignalConn { tx, mut rx } = match signal::connect(config).await {
         Ok(conn) => conn,
         // The server will not serve this app, and says why. Asking again every few seconds
         // would not change its answer; the reason is shown, and a person acts on it.

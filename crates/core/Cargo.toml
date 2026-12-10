@@ -27,10 +27,13 @@ webrtc.workspace = true
 rustls.workspace = true
 arboard = { version = "3", default-features = false }
 unicode-normalization = "0.1"
+base64.workspace = true
+serde_json.workspace = true
+zeroize = "1"
 
 # Renaming a received file without replacing what is under the name.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Cryptography"] }

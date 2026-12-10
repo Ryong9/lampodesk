@@ -20,6 +20,8 @@ pub struct Gate {
 }
 
 impl Gate {
+    pub fn requires_key(&self) -> bool { self.keys.is_some() }
+
     pub fn new(keys: Option<Store>) -> Self {
         Self { keys: keys.map(Mutex::new) }
     }
@@ -34,6 +36,16 @@ impl Gate {
     // The refusal is the response the WebSocket library sends, in the type it asks for.
     #[allow(clippy::result_large_err)]
     pub fn admit(&self, request: &Request, addr: SocketAddr) -> Result<Option<String>, ErrorResponse> {
+        self.check(request, addr, true)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn precheck(&self, request: &Request, addr: SocketAddr) -> Result<Option<String>, ErrorResponse> {
+        self.check(request, addr, false)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn check(&self, request: &Request, addr: SocketAddr, bind: bool) -> Result<Option<String>, ErrorResponse> {
         // The apps do not send this header, and a browser always does for a page's script. A
         // page somebody was lured to must not be able to use their network's access to this
         // server.
@@ -57,7 +69,7 @@ impl Gate {
         // Tying a key to its device writes the file. That is not done on a thread the other
         // connections are waiting for.
         let checked = off_the_runtime(|| match self.store() {
-            Some(mut store) => store.check(Some(key), device, addr.ip()),
+            Some(mut store) => store.check_access(Some(key), device, addr.ip(), bind),
             None => Err(Denied::Busy),
         });
         match checked {

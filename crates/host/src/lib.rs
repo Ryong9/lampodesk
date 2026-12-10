@@ -197,7 +197,12 @@ mod tests {
                 let reply = replies.next().unwrap_or(Reply::Accept);
                 let seen = seen.clone();
                 tokio::spawn(async move {
-                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+                    let mut socket = tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut response: Response| {
+                        use lampodesk_core::enroll::proof;
+                        response.headers_mut().insert(proof::HEADER, proof::LOCAL_TEST.parse().unwrap());
+                        Ok(response)
+                    }).await.unwrap();
                     while let Some(Ok(frame)) = socket.next().await {
                         let Message::Text(text) = frame else { continue };
                         match SignalMsg::from_json(text.as_str()) {

@@ -48,6 +48,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the public signing key for enrolling this viewer with a signaling administrator.
+    DevicePublicKey,
     /// Connect to a host by its ID.
     Connect {
         /// The host's ID, e.g. 123-456-789.
@@ -100,6 +102,11 @@ fn main() -> Result<()> {
     // A viewer showing a 4K screen uses well under a gigabyte.
     lampodesk_guard::watch("lampodesk-viewer", 3072);
     match cli.command {
+        Command::DevicePublicKey => {
+            let profile = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
+            println!("{}", lampodesk_core::device::public_key(&profile)?);
+            Ok(())
+        }
         Command::Connect { id, view_only, test_pointer, test_send_file, test_pick } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
             lampodesk_core::logging::ended(connect(

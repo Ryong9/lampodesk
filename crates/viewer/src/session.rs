@@ -252,7 +252,7 @@ pub async fn run(
 
     status(format!("{pretty_id}: contacting server…"), Link::Connecting);
     ViewerProgress::Contacting(server_authority(&params.config.signal_url).to_owned()).report();
-    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config.signal_url, params.config.signal_access().as_ref())
+    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config)
         .await.inspect_err(|_| ViewerProgress::ServerFailed.report())?;
     ViewerProgress::ServerConnected.report();
     let _ = signal.send(SignalMsg::Connect { device_id: params.device_id.clone() });
