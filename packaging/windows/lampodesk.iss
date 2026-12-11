@@ -14,6 +14,7 @@ VersionInfoVersion={#NumericVersion}
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductTextVersion={#AppVersion}
 SetupIconFile={#AppIcon}
+UninstallDisplayName={#Product}
 UninstallDisplayIcon={app}\lampodesk.exe
 DefaultDirName={autopf64}\{#Product}
 UsePreviousAppDir=no
