@@ -67,7 +67,7 @@ pub struct Snapshot {
     pub log: Option<LogReply>,
     /// Result of the latest command, until the window takes it.
     pub outcome: Option<Outcome>,
-    /// The Windows service is installed, and its agent is the one this window talks to.
+    /// Machine-wide installation state. A fixed endpoint can still use a different agent.
     pub service_installed: bool,
 }
 
@@ -83,13 +83,22 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// Where to connect now, and whether that is the service's agent.
+    /// Where to connect now, and whether Windows has the service installed.
     fn now(&self) -> (PathBuf, bool) {
-        match self {
-            Endpoint::Fixed(path) => (path.clone(), false),
-            Endpoint::Auto { .. } if lampodesk_control::service_installed() => (lampodesk_control::service_endpoint(), true),
-            Endpoint::Auto { user } => (user.clone(), false),
+        let installed = lampodesk_control::service_installed();
+        (self.resolve(installed), installed)
+    }
+
+    fn resolve(&self, installed: bool) -> PathBuf {
+        if self.follows_service() && installed {
+            lampodesk_control::service_endpoint()
+        } else {
+            self.user_path().to_owned()
         }
+    }
+
+    pub fn follows_service(&self) -> bool {
+        matches!(self, Self::Auto { .. })
     }
 
     /// The place of an agent of this user's.
@@ -102,6 +111,7 @@ impl Endpoint {
 
 #[derive(Clone)]
 pub struct Link {
+    pub follows_service: bool,
     snapshot: Arc<Mutex<Snapshot>>,
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -109,7 +119,11 @@ pub struct Link {
 impl Link {
     /// Starts the background thread. `repaint` is called whenever the snapshot changed.
     pub fn start(endpoint: Endpoint, repaint: impl Fn() + Send + Sync + 'static) -> Self {
-        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let follows_service = endpoint.follows_service();
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            service_installed: lampodesk_control::service_installed(),
+            ..Snapshot::default()
+        }));
         let (commands, inbox) = mpsc::unbounded_channel();
         let shared = snapshot.clone();
         std::thread::Builder::new()
@@ -125,7 +139,7 @@ impl Link {
                 runtime.block_on(run(endpoint, shared, inbox, Arc::new(repaint)));
             })
             .expect("spawning the agent link thread");
-        Self { snapshot, commands }
+        Self { snapshot, commands, follows_service }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -148,6 +162,25 @@ impl Link {
 }
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_default_window_switches_to_the_installed_service() {
+        let user = PathBuf::from("agent.sock");
+        let automatic = Endpoint::Auto { user: user.clone() };
+        assert_eq!(automatic.resolve(false), user);
+        assert_eq!(automatic.resolve(true), lampodesk_control::service_endpoint());
+        assert_eq!(automatic.resolve(false), user);
+
+        let preview = Endpoint::Fixed(PathBuf::from("preview.sock"));
+        assert!(!preview.follows_service());
+        assert_eq!(preview.resolve(false), preview.resolve(true));
+        assert_eq!(preview.resolve(true), preview.user_path());
+    }
+}
 
 fn update(shared: &Mutex<Snapshot>, repaint: &Repaint, change: impl FnOnce(&mut Snapshot)) {
     change(&mut shared.lock().unwrap());
@@ -315,11 +348,12 @@ async fn serve(
                 }
             }
             _ = tick.tick() => {
-                // The service was installed or removed meanwhile: the agent to talk to is
-                // another one now.
-                if endpoint.now().1 != service {
+                // A fixed profile keeps its agent across machine-wide service changes.
+                let installed = lampodesk_control::service_installed();
+                if endpoint.follows_service() && installed != service {
                     return;
                 }
+                shared.lock().unwrap().service_installed = installed;
                 if refresh(client, shared, repaint, Log::Keep).await.is_err() {
                     return;
                 }

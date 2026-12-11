@@ -128,7 +128,7 @@ fn main() -> eframe::Result {
         endpoint = link::Endpoint::Fixed(path);
     }
     launch::set_agent_place(place);
-    if launch::user_mode() {
+    if launch::user_mode() && endpoint.follows_service() {
         autostart::refresh();
     }
     // The controller is a window and an icon; it stays up for weeks.

@@ -335,31 +335,23 @@ pub enum ServiceChange {
     Uninstall,
 }
 
+pub fn open_default_controller() -> Result<()> {
+    Command::new(std::env::current_exe()?).spawn().context("opening the main window")?;
+    Ok(())
+}
+
 /// Has the agent beside this program install or remove the Windows service, as administrator,
 /// and waits until it is done. Windows asks the user first; `Ok(false)` means they said no and
 /// nothing changed. Call it off the window's thread.
-///
-/// This PC's ID and password move to the service from the configuration of the agent this
-/// window starts, and back to it on removal.
 pub fn change_service(change: ServiceChange) -> Result<bool> {
-    let place = AGENT_PLACE.get().cloned().unwrap_or_default();
-    let mut args: Vec<std::ffi::OsString> = vec!["service".into()];
-    match change {
-        ServiceChange::Install => {
-            args.push("install".into());
-            if let Some(config) = place.config {
-                args.push("--from-config".into());
-                args.push(config.into_os_string());
-            }
-        }
-        ServiceChange::Uninstall => {
-            args.push("uninstall".into());
-            if let Some(config) = place.config {
-                args.push("--to-config".into());
-                args.push(config.into_os_string());
-            }
-        }
+    if AGENT_PLACE.get().is_some_and(|place| place.config.is_some() || place.endpoint.is_some()) {
+        anyhow::bail!("manage the Windows service in the main window");
     }
+    let action = match change {
+        ServiceChange::Install => "install",
+        ServiceChange::Uninstall => "uninstall",
+    };
+    let mut args: Vec<std::ffi::OsString> = vec!["service".into(), action.into()];
     let attempt = attempt_name();
     args.push("--attempt".into());
     args.push(attempt.clone().into());
