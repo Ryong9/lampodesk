@@ -98,6 +98,12 @@ enum Ctl {
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum ServiceAction {
+    /// Lifecycle operations used by the Windows installer and uninstaller.
+    #[command(hide = true)]
+    Package {
+        #[arg(value_enum)]
+        action: service::installer::Action,
+    },
     /// Install the service, or bring the installed one up to this program. This PC's ID and
     /// password move to it from the configuration of the agent that shared it until now.
     Install {
@@ -248,6 +254,7 @@ fn service_config_path() -> PathBuf {
 #[cfg(windows)]
 fn service_command(action: ServiceAction) -> Result<()> {
     match action {
+        ServiceAction::Package { action } => service::installer::run(action),
         ServiceAction::Run => {
             let logs = service::log_dir();
             lampodesk_core::logging::init_with_records("lampodesk-service", Some(&logs.join("service-output.log")), &logs);

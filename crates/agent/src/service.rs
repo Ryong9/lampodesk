@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+pub mod installer;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE, HLOCAL,
@@ -128,11 +129,19 @@ pub fn installed() -> bool {
 /// configuration this PC's identity is taken from when the service has none yet: that of the
 /// user whose agent shared this PC until now.
 pub fn install(from: Option<&Path>) -> Result<()> {
+    install_service(from, false)
+}
+
+fn install_service(from: Option<&Path>, packaged: bool) -> Result<()> {
     if !lampodesk_control::elevated() {
         bail!("installing the service takes administrator rights; run this from a prompt opened as administrator");
     }
     let manager = Scm::open(SC_MANAGER_ALL_ACCESS).context("opening the service control manager")?;
-    let existing = manager.service(SERVICE_ALL_ACCESS).ok();
+    let existing = match manager.service(SERVICE_ALL_ACCESS) {
+        Ok(service) => Some(service),
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
+        Err(e) => return Err(e).context("opening the existing service"),
+    };
 
     // Its program is replaced while it does not run.
     if let Some(service) = &existing {
@@ -141,11 +150,14 @@ pub fn install(from: Option<&Path>) -> Result<()> {
         // Left by an earlier service, by an install that did not finish, or by somebody else:
         // any user may make folders in ProgramData.
         keep_or_set_aside(&machine_dir())?;
-        // This PC's identity comes from the user's configuration below, not from what an
-        // earlier service or install left.
+        // Only the package uninstaller may leave a protected profile for a later installation.
         let data = data_dir();
-        if data.exists() {
-            std::fs::remove_dir_all(&data).with_context(|| format!("removing {} left from before", data.display()))?;
+        if data.try_exists()? {
+            if !packaged {
+                std::fs::remove_dir_all(&data).with_context(|| format!("removing {} left from before", data.display()))?;
+            } else if !installer::can_resume(&data)? {
+                std::fs::rename(&data, aside_name(&data, unix_now())).context("setting aside an unmarked service profile")?;
+            }
         }
     }
     secure_dir(&machine_dir(), MACHINE_DIR_SDDL)?;
@@ -189,6 +201,11 @@ pub fn install(from: Option<&Path>) -> Result<()> {
 /// Removes the service. Its configuration is handed back to `to`, the configuration of the user
 /// whose agent shares this PC from now on, so that the PC keeps its ID.
 pub fn uninstall(to: Option<&Path>) -> Result<()> {
+    unregister_service()?;
+    hand_back_and_remove(to)
+}
+
+fn unregister_service() -> Result<()> {
     if !lampodesk_control::elevated() {
         bail!("removing the service takes administrator rights; run this from a prompt opened as administrator");
     }
@@ -202,6 +219,10 @@ pub fn uninstall(to: Option<&Path>) -> Result<()> {
         Err(e) => return Err(e).context("opening the service"),
     }
 
+    Ok(())
+}
+
+fn hand_back_and_remove(to: Option<&Path>) -> Result<()> {
     let config = config_path();
     if let (Some(to), true) = (to, config.exists()) {
         if let Some(dir) = to.parent() {
@@ -492,6 +513,9 @@ impl Service {
 
     /// Stops it if it runs and waits until it has.
     fn stop(&self) -> Result<()> {
+        if self.status()?.dwCurrentState == SERVICE_STOP_PENDING {
+            return self.wait_for(SERVICE_STOPPED, Duration::from_secs(40));
+        }
         let mut status = SERVICE_STATUS::default();
         match unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } {
             Ok(()) => {}
