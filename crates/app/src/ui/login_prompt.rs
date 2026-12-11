@@ -65,9 +65,10 @@ fn remember(path: &std::path::Path) {
 
 impl Prompt {
     fn draw(&mut self, ctx: &egui::Context, lang: Lang) -> Option<bool> {
+        let colors = appearance::for_dark(ctx.theme() == egui::Theme::Dark);
         let frame = Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0, colors.line))
             .corner_radius(18)
             .inner_margin(Margin::symmetric(26, 22));
         egui::Modal::new(egui::Id::unique("login-start")).frame(frame).show(ctx, |ui| {
@@ -78,17 +79,17 @@ impl Prompt {
                 ui.add(egui::Label::new(RichText::new(lang.pick(
                     "Mac에 로그인하면 에이전트가 자동으로 실행돼요.\nlampodesk 창을 열지 않아도 이 Mac으로\n원격 접속을 받을 수 있어요.",
                     "Start the agent when you log in to your Mac so it can accept connections without opening lampodesk.",
-                )).color(MUTED)).wrap().halign(egui::Align::Center));
+                )).color(colors.muted)).wrap().halign(egui::Align::Center));
                 muted(ui, lang.pick("나중에 설정 › 에이전트에서 바꿀 수 있어요.", "You can change this in Settings › Agent."));
                 if self.error {
-                    ui.colored_label(BAD, lang.pick("자동 시작을 설정하지 못했습니다. 다시 시도해 주세요.", "Could not enable login start. Please try again."));
+                    ui.colored_label(colors.bad, lang.pick("자동 시작을 설정하지 못했습니다. 다시 시도해 주세요.", "Could not enable login start. Please try again."));
                 }
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let size = Vec2::new((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, 40.0);
-                let later = ui.add_sized(size, quiet(lang.pick("나중에", "Not now")).fill(QUIET_TINT).stroke(Stroke::NONE));
-                let yes = ui.add_sized(size, primary(lang.pick("자동 시작 켜기", "Start at login")));
+                let later = ui.add_sized(size, quiet(ui, lang.pick("나중에", "Not now")).fill(colors.quiet_tint).stroke(Stroke::NONE));
+                let yes = ui.add_sized(size, primary(ui, lang.pick("자동 시작 켜기", "Start at login")));
                 if self.first {
                     later.request_focus();
                     self.first = false;
@@ -135,6 +136,8 @@ mod tests {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         apply_style(&ctx);
+        assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::System);
+        ctx.set_theme(egui::Theme::Light);
         let mut c = Controller::new(
             Link::start(
                 crate::link::Endpoint::Fixed(home.join("unused.sock")),
@@ -150,6 +153,7 @@ mod tests {
 
         fs::remove_file(&marker).unwrap();
         c.offer_login_start(&ctx);
+        ctx.set_theme(egui::Theme::Dark);
         let agents = home.join("Library/LaunchAgents");
         fs::write(&agents, b"blocked").unwrap();
         test_frame::click(&ctx, "자동 시작 켜기", |ui| {
