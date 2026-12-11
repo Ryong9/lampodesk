@@ -6,6 +6,7 @@ use lampodesk_control::{viewer_progress::ViewerProgress, AgentState, Status};
 pub enum Server {
     #[default]
     Offline,
+    SharingOff,
     ScreenRecording,
     Connecting,
     Online,
@@ -16,6 +17,8 @@ impl Server {
     pub fn from_host(status: Option<&Status>) -> Self {
         let Some(status) = status else { return Self::Offline };
         match status.state {
+            // Saving a connection code does not open a host socket while sharing is off.
+            AgentState::Off if status.host_supported => Self::SharingOff,
             AgentState::Off => Self::Offline,
             // The agent keeps trying a server it lost or has not reached yet, so it is still
             // connecting; why the last try failed is told beside it (`host_retrying`).
@@ -120,7 +123,7 @@ mod tests {
             detail: detail.map(Into::into),
             device_id: String::new(),
             signal_url: String::new(),
-            sharing: true,
+            sharing: state != AgentState::Off,
             host_supported: true,
             sessions: Vec::new(),
             consent_requests: Vec::new(),
@@ -148,8 +151,17 @@ mod tests {
         ready.sharing = true;
         ready.mode = lampodesk_control::Mode::Service;
         assert!(!lampodesk_control::screen_recording_ready(&ready));
-        assert_eq!(Server::from_host(Some(&status(AgentState::Off, None))), Server::Offline);
         assert_eq!(Server::from_host(Some(&status(AgentState::Waiting, None))), Server::Online);
+    }
+
+    #[test]
+    fn sharing_off_is_distinct_from_a_missing_or_unsupported_host() {
+        let mut host = status(AgentState::Off, None);
+        assert_eq!(Server::from_host(Some(&host)), Server::SharingOff);
+        assert!(!host_retrying(Some(&host)));
+        host.host_supported = false;
+        assert_eq!(Server::from_host(Some(&host)), Server::Offline);
+        assert_eq!(Server::from_host(None), Server::Offline);
     }
 
     #[test]

@@ -212,19 +212,7 @@ fn install_service(from: Option<&Path>, packaged: bool) -> Result<()> {
         std::fs::copy(&me, &program).with_context(|| format!("copying this program to {}", program.display()))?;
     }
 
-    // This PC's identity moves to the service. With none to move, the service's agent makes or
-    // receives one on its first start, as any agent does.
-    let config = config_path();
-    if !config.try_exists()? {
-        match from {
-            Some(from) if from.try_exists()? => {
-                std::fs::copy(from, &config).with_context(|| format!("copying {} to the service", from.display()))?;
-                println!("This PC's ID and password now belong to the service (from {}).", from.display());
-            }
-            _ if packaged => installer::new_profile().save(&config)?,
-            _ => println!("There was no configuration to take over; the service starts with a new one."),
-        }
-    }
+    prepare_profile(&config_path(), from, packaged)?;
 
     let command = format!("\"{}\" service run", program.display());
     let service = match existing {
@@ -237,6 +225,23 @@ fn install_service(from: Option<&Path>, packaged: bool) -> Result<()> {
     service.describe()?;
     service.start_and_wait().context("starting the service")?;
     println!("The lampodesk service is installed and running ({}).", program.display());
+    Ok(())
+}
+
+/// Only brand-new profiles use the shared host defaults. Updates, reinstalls and migrations
+/// preserve the user's choice to stop receiving connections.
+fn prepare_profile(config: &Path, from: Option<&Path>, packaged: bool) -> Result<()> {
+    if config.try_exists()? {
+        return Ok(());
+    }
+    match from {
+        Some(from) if from.try_exists()? => {
+            std::fs::copy(from, config).with_context(|| format!("copying {} to the service", from.display()))?;
+            println!("This PC's ID and password now belong to the service (from {}).", from.display());
+        }
+        _ if packaged => lampodesk_core::config::Config::default().save(config)?,
+        _ => println!("There was no configuration to take over; the service starts with a new one."),
+    }
     Ok(())
 }
 
@@ -848,6 +853,30 @@ mod tests {
 
     fn allow(sid: &str, mask: u32) -> Ace {
         Ace { kind: ACCESS_ALLOWED, sid: sid.into(), mask }
+    }
+
+    #[test]
+    fn fresh_installs_accept_connections_and_existing_profiles_keep_sharing_off() {
+        use lampodesk_core::config::Config;
+        let dir = std::env::temp_dir().join(format!("lampodesk-profile-{}-{}", std::process::id(), unix_now()));
+        std::fs::create_dir(&dir).unwrap();
+        let service = dir.join("service.toml");
+        let user = dir.join("user.toml");
+        prepare_profile(&service, Some(&user), true).unwrap();
+        assert!(service.is_file());
+        let mut config = Config::load(&service).unwrap();
+        assert!(config.host.sharing);
+
+        config.host.sharing = false;
+        config.save(&service).unwrap();
+        Config::default().save(&user).unwrap();
+        prepare_profile(&service, Some(&user), true).unwrap();
+        assert!(!Config::load(&service).unwrap().host.sharing);
+
+        let migrated = dir.join("migrated.toml");
+        prepare_profile(&migrated, Some(&service), true).unwrap();
+        assert!(!Config::load(&migrated).unwrap().host.sharing);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

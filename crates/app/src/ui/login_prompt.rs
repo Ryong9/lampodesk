@@ -144,8 +144,8 @@ impl Prompt {
                 ui.label(RichText::new(title).size(21.0).strong());
                 #[cfg(windows)]
                 let body = lang.pick(
-                    "PC를 켜면 로그인 전부터 에이전트가 실행돼요.\nWindows 서비스의 자동 시작을 켤 때\n관리자 승인이 필요해요.",
-                    "Start the agent before sign-in when this PC starts. Enabling the Windows service requires administrator approval.",
+                    "PC를 켜면 로그인 전부터 에이전트가 실행돼요.\n자동 시작을 켤 때 관리자 승인이 필요해요.\n\n새 설정에서는 ‘원격 접속 받기’가 켜져 있어요.\n홈에서 언제든 끌 수 있어요.",
+                    "The agent starts before sign-in. Enabling auto-start requires administrator approval.\n\nNew profiles accept connections by default. You can turn this off on Home at any time.",
                 );
                 #[cfg(target_os = "macos")]
                 let body = lang.pick(

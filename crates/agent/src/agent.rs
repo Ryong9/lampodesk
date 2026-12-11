@@ -1222,6 +1222,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enrolling_while_off_waits_for_explicit_sharing_before_registering() {
+        use lampodesk_core::enroll::{new_secret, ConnectionCode};
+
+        let path = seeded("enroll-off", false);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let code = ConnectionCode { signal_url: "wss://company.example".into(), key: new_secret(), relay: None }.encode();
+        agent.handle(Request::Enroll { code }).await.unwrap();
+        assert!(agent.settings().enrolled);
+        assert_eq!(agent.status().state, AgentState::Off);
+        assert!(!Config::load(&path).unwrap().host.sharing);
+        assert!(fake.0.lock().unwrap().starts.is_empty());
+
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        assert_eq!(agent.status().state, AgentState::Connecting);
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 1);
+        fake.send(BackendEvent::Registered);
+        settle(&agent, AgentState::Waiting).await;
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        assert_eq!(agent.status().state, AgentState::Off);
+        assert!(agent.settings().enrolled);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
     async fn a_connection_code_changes_the_server_and_restarts_sharing() {
         use lampodesk_core::enroll::{new_secret, ConnectionCode};
 

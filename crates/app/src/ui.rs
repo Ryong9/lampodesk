@@ -1290,6 +1290,7 @@ impl Controller {
         let address = if use_viewer && !outgoing.authority.is_empty() { &outgoing.authority } else { agent_authority.unwrap_or("—") };
         let (server_text, server_color) = match server {
             Server::Online => (self.t("연결됨", "Connected"), colors.good),
+            Server::SharingOff => (self.t("원격 접속 받기 꺼짐", "Sharing off"), colors.muted),
             Server::Offline => (self.t("미연결", "Offline"), colors.muted),
             Server::ScreenRecording => (self.t("화면 기록 권한 필요", "Screen recording required"), colors.bad),
             Server::Connecting => (self.t("연결 중", "Connecting"), colors.muted),
@@ -1600,8 +1601,8 @@ impl Controller {
             ui.add(TextEdit::singleline(&mut draft.signal_url).font(TextStyle::Monospace).desired_width(f32::INFINITY));
             if saved.enrolled {
                 muted(ui, self.t(
-                    "연결 코드로 등록한 서버입니다. 주소를 바꾸면 등록한 키는 새 주소로 보내지 않고, 원래 주소로 되돌리면 다시 씁니다.",
-                    "This server was set by a connection code. At another address its key is not sent; back at this one it is used again.",
+                    "이 서버의 연결 코드를 저장했습니다. 주소를 바꾸면 기존 키는 원래 주소로 돌아올 때만 다시 사용합니다.",
+                    "A connection code is saved for this server. If you change the address, its key is used again only when you return to this address.",
                 ));
             } else {
                 muted(ui, self.t(
@@ -1636,6 +1637,12 @@ impl Controller {
                     muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));
                 }
             });
+            if Server::from_host(snapshot.status.as_ref()) == Server::SharingOff {
+                muted(ui, self.t(
+                    "홈에서 ‘원격 접속 받기’를 켜면 이 PC가 시그널링 서버에 연결됩니다.",
+                    "To receive connections, turn on “Accept connections” on Home. This connects your PC to the signaling server.",
+                ));
+            }
             #[cfg(target_os = "macos")]
             if !in_session && snapshot.status.as_ref().is_some_and(|s| s.sharing) {
                 muted(ui, self.t(
@@ -2413,6 +2420,44 @@ mod tests {
             log,
             outcome: None,
             service: Default::default(),
+        }
+    }
+
+    #[test]
+    fn header_distinguishes_sharing_off_from_an_active_outgoing_connection() {
+        use lampodesk_control::viewer_progress::ViewerProgress;
+        let path = std::env::temp_dir().join(format!("ldk-sharing-off-ui-{}", std::process::id()));
+        let link = Link::start(crate::link::Endpoint::Fixed(path), || {});
+        let mut controller = Controller::new(link, Lang::Ko);
+        let ctx = egui::Context::default();
+        let mut snapshot = snapshot(None);
+        let status = snapshot.status.as_mut().unwrap();
+        status.state = AgentState::Off;
+        status.sharing = false;
+        status.mode = Mode::Service;
+        status.device_id.clear();
+        for (lang, off, connected) in [
+            (Lang::Ko, "원격 접속 받기 꺼짐", "연결됨"),
+            (Lang::En, "Sharing off", "Connected"),
+        ] {
+            controller.lang = lang;
+            for viewing in [false, true, false] {
+                controller.viewer = viewing.then(|| std::sync::mpsc::channel().1);
+                if viewing {
+                    controller.connection.progress(ViewerProgress::ServerConnected);
+                } else {
+                    controller.connection.ended(false);
+                }
+                let mut frame = ctx.run_ui(Default::default(), |ui| controller.connection_header(ui, &snapshot));
+                frame.textures_delta.clear();
+                let labels: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                }).collect();
+                assert_eq!(labels.contains(&off), !viewing, "{labels:?}");
+                assert_eq!(labels.contains(&connected), viewing, "{labels:?}");
+                assert!(!labels.contains(&"미연결") && !labels.contains(&"Offline"));
+            }
         }
     }
 
