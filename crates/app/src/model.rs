@@ -95,10 +95,30 @@ pub fn describe_state(status: &Status, lang: Lang) -> (&'static str, String) {
                 Lang::En => format!("{viewers} viewer(s) connected."),
             },
         ),
+        AgentState::Error if lampodesk_control::screen_recording_ready(status) => (
+            lang.pick("다시 시작 중", "Restarting"),
+            lang.pick("화면 기록이 허용되어 에이전트를 다시 시작합니다.", "Screen recording allowed. Restarting the agent.").to_string(),
+        ),
+        AgentState::Error if lampodesk_control::screen_recording_blocked(status) => (
+            lang.pick("화면 기록 권한 필요", "Screen recording required"),
+            screen_recording_help(status, lang).to_string(),
+        ),
         AgentState::Error => (
             lang.pick("공유할 수 없음", "Cannot share"),
             status.detail.as_deref().map(|d| failure_text(d, lang)).unwrap_or_else(|| lang.pick("원인을 알 수 없습니다.", "Unknown reason.").to_string()),
         ),
+    }
+}
+
+pub fn screen_recording_help(status: &Status, lang: Lang) -> &'static str {
+    use lampodesk_control::{SCREEN_RECORDING_REQUIRED, SCREEN_RECORDING_RESTART};
+    if status.detail.as_deref().is_some_and(|s| s.ends_with(SCREEN_RECORDING_REQUIRED)) {
+        lang.pick(
+            "시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 lampodesk를 허용해 주세요. 에이전트가 자동으로 다시 시작됩니다.",
+            SCREEN_RECORDING_REQUIRED,
+        )
+    } else {
+        lang.pick("시스템 설정에서 화면 기록 권한을 확인한 뒤 에이전트를 다시 시작해 주세요.", SCREEN_RECORDING_RESTART)
     }
 }
 

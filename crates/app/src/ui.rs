@@ -608,6 +608,12 @@ impl Controller {
         }
     }
 
+    fn stop_user_agent(&mut self, restart: bool) {
+        self.agent_note = None;
+        self.restart_agent = restart;
+        self.link.send(Command::StopAgent);
+    }
+
     /// Starting, ending and restarting the agent, and whether it starts at login. Shown with or
     /// without an agent: this is where one is started.
     fn agent_card(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
@@ -645,9 +651,7 @@ impl Controller {
                                 let change = if restart { launch::ServiceChange::Restart } else { launch::ServiceChange::Stop };
                                 self.begin_service_change(change, ui.ctx());
                             } else {
-                                self.agent_note = None;
-                                self.restart_agent = restart;
-                                self.link.send(Command::StopAgent);
+                                self.stop_user_agent(restart);
                             }
                         }
                     }
@@ -742,10 +746,7 @@ impl Controller {
                 // The server's address changed with it; the form starts again from what is saved.
                 self.draft = None;
                 self.settings_note = None;
-                self.toast(self.t(
-                    "연결 코드를 등록했습니다. 이제 이 서버를 씁니다.",
-                    "The connection code was taken. This app now uses that server.",
-                ));
+                self.toast(self.t("연결 코드를 저장했습니다.", "Connection code saved."));
             }
             Outcome::Done(Done::PasswordChanged) => {
                 self.new_password.clear();
@@ -1266,14 +1267,16 @@ impl Controller {
         // again. Where the agent is connected to that server, the server is plainly there: it
         // turned the viewer away, and that is a failed connection, told on the right.
         let viewer_failed = outgoing.server == Some(Server::Failed) && same_server && !retrying;
-        let use_viewer = self.viewer.is_some() || (viewer_failed && Server::from_host(host) != Server::Online);
-        let server = outgoing.server.filter(|_| use_viewer).unwrap_or_else(|| Server::from_host(host));
+        let host_server = Server::from_host(host);
+        let use_viewer = self.viewer.is_some() || (viewer_failed && !matches!(host_server, Server::Online | Server::ScreenRecording));
+        let server = outgoing.server.filter(|_| use_viewer).unwrap_or(host_server);
         let turned_away = viewer_failed && !use_viewer;
         let remote = if turned_away && outgoing.remote == Remote::Idle { Remote::Failed } else { outgoing.remote };
         let address = if use_viewer && !outgoing.authority.is_empty() { &outgoing.authority } else { agent_authority.unwrap_or("—") };
         let (server_text, server_color) = match server {
             Server::Online => (self.t("연결됨", "Connected"), colors.good),
             Server::Offline => (self.t("미연결", "Offline"), colors.muted),
+            Server::ScreenRecording => (self.t("화면 기록 권한 필요", "Screen recording required"), colors.bad),
             Server::Connecting => (self.t("연결 중", "Connecting"), colors.muted),
             Server::Failed => (self.t("연결 실패", "Failed"), colors.bad),
         };
@@ -1297,6 +1300,7 @@ impl Controller {
         let told;
         let reason = match (server, remote, message) {
             (_, Remote::AuthFailed, _) => Some(self.t("상대 PC의 비밀번호를 확인해 주세요.", "Check the remote PC’s password.")),
+            (Server::ScreenRecording, _, _) => host.map(|status| model::screen_recording_help(status, self.lang)),
             (Server::Failed, _, Some(text)) if text.starts_with("timed out connecting to ") =>
                 Some(self.t("서버 응답 시간이 초과되었습니다. 네트워크와 서버 주소를 확인해 주세요.", "The server timed out. Check the network and server address.")),
             (_, _, Some(text)) => {
@@ -1605,10 +1609,25 @@ impl Controller {
                     // that may sit hidden for days, and the button cannot send it twice.
                     self.link.send(Command::Enroll(std::mem::take(&mut self.connection_code)));
                 }
+                #[cfg(target_os = "macos")]
+                if snapshot.status.as_ref().is_some_and(|s| {
+                    s.sharing && s.mode == Mode::User && s.sessions.is_empty() && s.consent_requests.is_empty()
+                        && (host_retrying(Some(s)) || s.state == AgentState::Error)
+                        && !lampodesk_control::screen_recording_blocked(s) && !lampodesk_control::screen_recording_ready(s)
+                }) && ui.add_enabled(!self.restart_agent, quiet(ui, self.t("서버 재연결", "Reconnect to server"))).clicked() {
+                    self.stop_user_agent(true);
+                }
                 if in_session {
                     muted(ui, self.t("등록하면 접속 중인 뷰어는 끊깁니다.", "Entering a code disconnects the connected viewer."));
                 }
             });
+            #[cfg(target_os = "macos")]
+            if !in_session && snapshot.status.as_ref().is_some_and(|s| s.sharing) {
+                muted(ui, self.t(
+                    "코드를 등록하거나 서버 주소를 변경하면 에이전트를 다시 시작해 연결합니다.",
+                    "Entering a code or changing the server address restarts the agent to connect.",
+                ));
+            }
         });
         ui.add_space(6.0);
         self.trusted_devices(ui, snapshot, saved);
@@ -2379,6 +2398,39 @@ mod tests {
             log,
             outcome: None,
             service: Default::default(),
+        }
+    }
+
+    #[test]
+    fn header_explains_screen_recording_until_the_agent_registers() {
+        use lampodesk_control::{HOST_START_ERROR, SCREEN_RECORDING_REQUIRED, SCREEN_RECORDING_RESTART};
+        let path = std::env::temp_dir().join(format!("ldk-permission-ui-{}", std::process::id()));
+        let link = Link::start(crate::link::Endpoint::Fixed(path), || {});
+        let controller = Controller::new(link, Lang::Ko);
+        let ctx = egui::Context::default();
+        let mut snapshot = snapshot(None);
+        for (state, help, label, guidance) in [
+            (AgentState::Error, Some(SCREEN_RECORDING_REQUIRED), "화면 기록 권한 필요", Some("자동으로")),
+            (AgentState::Error, Some(SCREEN_RECORDING_RESTART), "화면 기록 권한 필요", Some("다시 시작해 주세요")),
+            (AgentState::Connecting, None, "연결 중", None),
+            (AgentState::Waiting, None, "연결됨", None),
+        ] {
+            let status = snapshot.status.as_mut().unwrap();
+            status.state = state;
+            status.detail = help.map(|text| format!("{HOST_START_ERROR}{text}"));
+            let mut frame = ctx.run_ui(Default::default(), |ui| controller.connection_header(ui, &snapshot));
+            frame.textures_delta.clear();
+            let labels: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect();
+            assert!(labels.contains(&label), "{labels:?}");
+            assert!(!labels.contains(&"미연결"));
+            if let Some(guidance) = guidance {
+                assert!(labels.iter().any(|s| s.contains(guidance)));
+            } else {
+                assert!(!labels.contains(&"화면 기록 권한 필요"));
+            }
         }
     }
 

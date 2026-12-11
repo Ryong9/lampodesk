@@ -6,6 +6,7 @@ use lampodesk_control::{viewer_progress::ViewerProgress, AgentState, Status};
 pub enum Server {
     #[default]
     Offline,
+    ScreenRecording,
     Connecting,
     Online,
     Failed,
@@ -21,6 +22,8 @@ impl Server {
             AgentState::Connecting => Self::Connecting,
             AgentState::InSession if status.detail.is_some() => Self::Connecting,
             AgentState::Waiting | AgentState::InSession => Self::Online,
+            AgentState::Error if lampodesk_control::screen_recording_ready(status) => Self::Connecting,
+            AgentState::Error if lampodesk_control::screen_recording_blocked(status) => Self::ScreenRecording,
             AgentState::Error if status.detail.as_deref().is_some_and(|s| s.starts_with(lampodesk_control::HOST_START_ERROR)) => Self::Offline,
             AgentState::Error => Self::Failed,
         }
@@ -125,6 +128,28 @@ mod tests {
             mode: lampodesk_control::Mode::User,
             elevated: false,
         }
+    }
+
+    #[test]
+    fn screen_recording_is_distinct_from_offline_and_server_refusal() {
+        use lampodesk_control::{HOST_START_ERROR, SCREEN_RECORDING_REQUIRED, SCREEN_RECORDING_RESTART};
+        for help in [SCREEN_RECORDING_REQUIRED, SCREEN_RECORDING_RESTART] {
+            let blocked = status(AgentState::Error, Some(&format!("{HOST_START_ERROR}{help}")));
+            assert_eq!(Server::from_host(Some(&blocked)), Server::ScreenRecording);
+            assert!(!host_retrying(Some(&blocked)));
+        }
+        let other = status(AgentState::Error, Some(&format!("{HOST_START_ERROR}no usable encoder")));
+        assert_eq!(Server::from_host(Some(&other)), Server::Offline);
+        let mut ready = status(AgentState::Error, Some(&format!("{HOST_START_ERROR}{}", lampodesk_control::SCREEN_RECORDING_READY)));
+        assert_eq!(Server::from_host(Some(&ready)), Server::Connecting);
+        assert!(!host_retrying(Some(&ready)));
+        ready.sharing = false;
+        assert!(!lampodesk_control::screen_recording_ready(&ready));
+        ready.sharing = true;
+        ready.mode = lampodesk_control::Mode::Service;
+        assert!(!lampodesk_control::screen_recording_ready(&ready));
+        assert_eq!(Server::from_host(Some(&status(AgentState::Off, None))), Server::Offline);
+        assert_eq!(Server::from_host(Some(&status(AgentState::Waiting, None))), Server::Online);
     }
 
     #[test]

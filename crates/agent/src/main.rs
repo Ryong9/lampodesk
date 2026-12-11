@@ -157,6 +157,11 @@ struct RunArgs {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == agent::screen_recording::PROBE) {
+        // No prompts, profile, logging or control socket in the short-lived probe.
+        std::process::exit(i32::from(!lampodesk_host::permissions::screen_recording()));
+    }
     lampodesk_buildinfo::mark_executable();
     // The host's file dialog, in a process of its own: before anything else, logging included.
     #[cfg(any(windows, target_os = "macos"))]

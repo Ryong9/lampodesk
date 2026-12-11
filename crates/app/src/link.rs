@@ -11,6 +11,9 @@ use std::time::Duration;
 use lampodesk_control::{Client, ControlError, HelloReply, LogReply, Settings, SettingsPatch, Status};
 use tokio::sync::mpsc;
 
+#[cfg(target_os = "macos")]
+mod relaunch;
+
 /// What the window asks the agent to do.
 #[derive(Debug)]
 pub enum Command {
@@ -340,7 +343,26 @@ async fn serve(
     }
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    #[cfg(target_os = "macos")]
+    let mut server_requested = false;
     loop {
+        // Keep this on the same connection as the permission notification. A stale
+        // snapshot must never cause a shutdown of an agent that took its place.
+        #[cfg(target_os = "macos")]
+        if !inbox.is_closed() && inbox.is_empty() {
+            let requested = std::mem::take(&mut server_requested);
+            let candidate = shared.lock().unwrap().status.as_ref().and_then(|s| relaunch::reason(s, requested));
+            if let Some(reason) = candidate {
+                let Ok(current) = client.status().await else { return };
+                if relaunch::reason(&current, requested) == Some(reason) && inbox.is_empty() && !inbox.is_closed() {
+                    if let Err(e) = relaunch::restart(client, &mut events, reason).await {
+                        log::warn!("agent restart failed: {e:#}");
+                        update(shared, repaint, |s| s.outcome = Some(Outcome::Failed(format!("{e:#}"))));
+                    }
+                    return;
+                }
+            }
+        }
         tokio::select! {
             event = events.recv() => {
                 // Events say that something changed; the status says what is true now.
@@ -365,11 +387,17 @@ async fn serve(
             }
             command = inbox.recv() => {
                 let Some(command) = command else { return };
+                #[cfg(target_os = "macos")]
+                let connects = relaunch::connects(&command);
                 let outcome = match carry_out(client, command).await {
                     Ok(done) => Outcome::Done(done),
                     Err(e) if e.code == ControlError::DISCONNECTED => return,
                     Err(e) => Outcome::Failed(e.message),
                 };
+                #[cfg(target_os = "macos")]
+                if connects && matches!(outcome, Outcome::Done(_)) {
+                    server_requested = true;
+                }
                 update(shared, repaint, |s| s.outcome = Some(outcome));
                 if refresh(client, shared, repaint, Log::Fetch).await.is_err() {
                     return;

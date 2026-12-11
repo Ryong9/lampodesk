@@ -188,14 +188,30 @@ pub fn set_wants_administrator(on: bool) -> Result<()> {
 }
 
 fn spawn_agent(args: &[std::ffi::OsString]) -> Result<()> {
+    let mut command = agent_command(args);
+    command.spawn().with_context(|| format!("starting {}", Path::new(command.get_program()).display()))?;
+    Ok(())
+}
+
+fn agent_command(args: &[std::ffi::OsString]) -> Command {
     let program = sibling("lampodesk-agent");
-    in_background(&mut Command::new(&program))
+    let mut command = Command::new(program);
+    in_background(&mut command)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_after_screen_recording() -> Result<()> {
+    // The previous agent already acknowledged shutdown. Never replace a different
+    // agent that may have started on the same socket in the meantime.
+    agent_command(&agent_args(&run_args(false)))
+        .env(lampodesk_control::SCREEN_RECORDING_RELAUNCH_ENV, "1")
         .spawn()
-        .with_context(|| format!("starting {}", program.display()))?;
+        .context("starting the agent after screen recording was allowed")?;
     Ok(())
 }
 
