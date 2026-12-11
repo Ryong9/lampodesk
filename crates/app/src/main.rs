@@ -74,9 +74,17 @@ fn main() -> eframe::Result {
     // `--start-agent` (what Windows runs at login, see `autostart`) starts the agent out of sight
     // and ends without opening a window. With normal rights: nobody is there to answer Windows'
     // prompt for more, and with the switch on the controller asks for them when it is opened.
-    // `--user-mode` (Windows): this controller starts and keeps this user's agent, as it did
-    // before the service. Without it, the service shares this PC and nothing else is started.
-    // `--agent-config` is a test's own agent, which runs as the user.
+    // Windows release builds ignore obsolete login entries. A test profile must never fall
+    // through to the real service when launched with the wrong build.
+    if launch::SERVICE_ONLY {
+        if args.iter().any(|arg| arg == autostart::START_AGENT) {
+            return Ok(());
+        }
+        if args.iter().any(|arg| matches!(arg.as_str(), launch::USER_MODE | "--agent-config" | "--endpoint")) {
+            log::error!("user-mode and custom agent options require a Windows debug build");
+            std::process::exit(2);
+        }
+    }
     let user_mode = std::env::args().skip(1).any(|arg| arg == launch::USER_MODE || arg == "--agent-config");
     launch::set_user_mode(user_mode);
     if std::env::args().skip(1).any(|arg| arg == autostart::START_AGENT) {
@@ -128,7 +136,7 @@ fn main() -> eframe::Result {
         endpoint = link::Endpoint::Fixed(path);
     }
     launch::set_agent_place(place);
-    if launch::user_mode() {
+    if launch::user_mode() && endpoint.follows_service() {
         autostart::refresh();
     }
     // The controller is a window and an icon; it stays up for weeks.
@@ -153,12 +161,12 @@ fn main() -> eframe::Result {
             let lang = ui::install_fonts(&cc.egui_ctx);
             ui::apply_style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
-            // A controller pointed at a test agent should never change the user's login items.
-            #[cfg(target_os = "macos")]
+            // An isolated controller must never change system startup settings.
+            #[cfg(any(windows, target_os = "macos"))]
             let standard_profile = matches!(&endpoint, link::Endpoint::Auto { .. });
             let link = link::Link::start(endpoint, move || ctx.request_repaint());
             let mut controller = ui::Controller::new(link, lang);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if standard_profile {
                 controller.offer_login_start(&cc.egui_ctx);
             }

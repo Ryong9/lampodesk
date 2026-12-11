@@ -39,8 +39,8 @@ Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-korean.ServiceNotice=이 PC에 lampodesk 원격 접속 서비스를 설치합니다. 서비스는 Windows 시작 시 자동 실행되며, 접속을 허용한 뷰어는 로그인 화면과 관리자 권한 창을 조작할 수 있습니다.%n%n업데이트할 때 진행 중인 접속은 끊기며 이 PC의 ID와 설정은 보존됩니다.
-english.ServiceNotice=Install the lampodesk remote access service on this PC. It starts with Windows. Authorized viewers can control the sign-in screen and administrator windows.%n%nUpdates disconnect active sessions and keep this PC's ID and settings.
+korean.ServiceNotice=이 PC에 lampodesk 원격 접속 서비스를 설치하고 시작합니다. 첫 실행 때 Windows 자동 시작을 선택할 수 있습니다. 원격 접속을 켜면 허용한 뷰어가 로그인 화면과 관리자 권한 창을 조작할 수 있습니다.%n%n업데이트할 때 진행 중인 접속은 끊기며 이 PC의 ID와 설정은 보존됩니다.
+english.ServiceNotice=Setup installs and starts the lampodesk remote access service. Choose whether to start it with Windows when you first open the app. When sharing is on, authorized viewers can control the sign-in screen and administrator windows.%n%nUpdates disconnect active sessions and keep this PC's ID and settings.
 korean.RunApp=lampodesk 열기
 english.RunApp=Open lampodesk
 korean.WrongPath=설치 경로 또는 기존 서비스 경로가 올바르지 않습니다.
