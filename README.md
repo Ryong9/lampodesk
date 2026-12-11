@@ -239,7 +239,8 @@ macOS에서는 이 구성(Homebrew의 Caddy, DuckDNS 도메인, 공유기 포트
 
 `lampodesk-<버전>-windows-x64-setup.exe`를 실행하고 Windows 권한 상승을 승인한다.
 설치 프로그램은 컨트롤러·에이전트·뷰어를 `%ProgramFiles%\lampodesk`에 넣고 Windows 서비스를 등록한다.
-시작 메뉴에서 **lampodesk**를 연다. 새 설치 파일로 업데이트하면 접속이 끊긴 뒤 기존 ID와 설정으로 서비스가 다시 시작된다.
+시작 메뉴에서 **lampodesk**를 연다. 처음 설치해 기존 설정이 없으면 **원격 접속 받기**를 직접 켠다.
+새 설치 파일로 업데이트하면 접속이 끊긴 뒤 기존 ID와 설정으로 서비스가 다시 시작된다.
 Windows의 **설치된 앱**에서 제거하면 기본적으로 서비스 ID와 설정을 재설치용으로 보존한다. 제거할 때 영구 삭제를 선택할 수 있다.
 
 빌드에는 Windows x64 MSVC Rust와 한국어 언어 파일을 포함한 Inno Setup 6.4 이상이 필요하다.

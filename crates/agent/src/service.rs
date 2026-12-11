@@ -174,12 +174,13 @@ fn install_service(from: Option<&Path>, packaged: bool) -> Result<()> {
     // This PC's identity moves to the service. With none to move, the service's agent makes or
     // receives one on its first start, as any agent does.
     let config = config_path();
-    if !config.exists() {
+    if !config.try_exists()? {
         match from {
-            Some(from) if from.exists() => {
+            Some(from) if from.try_exists()? => {
                 std::fs::copy(from, &config).with_context(|| format!("copying {} to the service", from.display()))?;
                 println!("This PC's ID and password now belong to the service (from {}).", from.display());
             }
+            _ if packaged => installer::new_profile().save(&config)?,
             _ => println!("There was no configuration to take over; the service starts with a new one."),
         }
     }

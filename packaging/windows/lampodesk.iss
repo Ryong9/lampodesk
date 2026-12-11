@@ -1,5 +1,5 @@
-﻿#if Ver < EncodeVer(6, 4, 0)
-  #error Inno Setup 6.4 or newer is required
+﻿#if (Ver < EncodeVer(6, 4, 0)) || (Ver >= EncodeVer(7, 0, 0))
+  #error Inno Setup 6.4 through 6.x is required
 #endif
 #define Product "lampodesk"
 #define ServiceName "lampodesk"
@@ -26,6 +26,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 Compression=lzma2
 SolidCompression=yes
+ExtraDiskSpaceRequired=104857600
 SetupMutex=Global\{#Product}.setup
 CloseApplications=yes
 CloseApplicationsFilter=lampodesk.exe,lampodesk-viewer.exe
@@ -46,6 +47,8 @@ korean.WrongPath=설치 경로 또는 기존 서비스 경로가 올바르지 �
 english.WrongPath=The installation path or existing service path is unexpected.
 korean.StopFailed=기존 서비스를 중지하거나 파일을 백업하지 못했습니다. 설치를 중단합니다.
 english.StopFailed=Could not stop the service or back up the existing files. Setup will exit.
+korean.CopyFailed=컨트롤러를 트레이에서 종료하고 뷰어를 닫은 뒤 다시 실행해 주세요.
+english.CopyFailed=Exit the controller from the tray and close the viewer, then retry.
 korean.StartFailed=새 서비스의 시작과 버전을 확인하지 못했습니다. 설치를 취소합니다.
 english.StartFailed=Could not verify the new service and its version. Canceling installation.
 korean.RecoveryFailed=이전 버전 복구에 실패했습니다. 설치 파일을 다시 실행하세요.
@@ -56,9 +59,15 @@ korean.RemoveFailed=서비스 또는 설정 정리가 완료되지 않았습니�
 english.RemoveFailed=Could not finish removing the service or settings. Retry uninstallation.
 
 [Files]
-Source: "{#BinDir}\lampodesk.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BinDir}\lampodesk-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BinDir}\{#Agent}"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ActivateService
+Source: "{#BinDir}\lampodesk.exe"; Flags: dontcopy
+Source: "{#BinDir}\lampodesk-viewer.exe"; Flags: dontcopy
+Source: "{#BinDir}\{#Agent}"; Flags: dontcopy
+
+[UninstallDelete]
+Type: files; Name: "{app}\lampodesk.exe"
+Type: files; Name: "{app}\lampodesk-viewer.exe"
+Type: files; Name: "{app}\{#Agent}"
+Type: dirifempty; Name: "{app}"
 
 [Icons]
 Name: "{commonprograms}\{#Product}"; Filename: "{app}\lampodesk.exe"; WorkingDir: "{app}"
@@ -114,65 +123,88 @@ begin
   Result := not FileExists(Current) or FileCopy(Current, ExpandConstant('{tmp}\old-') + Name, True);
 end;
 
+procedure RegisterExtraCloseApplicationsResources;
+begin
+  RegisterExtraCloseApplicationsResource(True, ExpandConstant('{app}\lampodesk.exe'));
+  RegisterExtraCloseApplicationsResource(True, ExpandConstant('{app}\lampodesk-viewer.exe'));
+end;
+
+procedure ReplaceProgram(const Name, Digest: String);
+var
+  Target: String;
+begin
+  Target := ExpandConstant('{app}\') + Name;
+  if not FileCopy(ExpandConstant('{tmp}\') + Name, Target, False) then
+    RaiseException(CustomMessage('CopyFailed') + #13#10 + Target);
+  if CompareText(GetSHA256OfFile(Target), Digest) <> 0 then
+    RaiseException(CustomMessage('StartFailed'));
+end;
+
+function RestoreFile(const Name: String): Boolean;
+var
+  Saved, Target: String;
+begin
+  Saved := ExpandConstant('{tmp}\old-') + Name;
+  Target := ExpandConstant('{app}\') + Name;
+  if FileExists(Saved) then
+    Result := (FileExists(Target) and (GetSHA256OfFile(Target) = GetSHA256OfFile(Saved))) or FileCopy(Saved, Target, False)
+  else
+    Result := not FileExists(Target) or DeleteFile(Target);
+end;
+
+procedure Recover;
+var
+  Recovered: Boolean;
+begin
+  if StartedMaintenance and not Committed then begin
+    StartedMaintenance := False;
+    if TriedActivation then begin
+      if HadService then ServiceAction(MaintenanceAgent, 'prepare')
+      else if RegKeyExists(HKLM64, ServiceKey) then ServiceAction(MaintenanceAgent, 'remove');
+    end;
+    Recovered := RestoreFile('{#Agent}');
+    if HadService and Recovered then Recovered := ServiceAction(MaintenanceAgent, 'resume');
+    if not RestoreFile('lampodesk-viewer.exe') then Recovered := False;
+    if not RestoreFile('lampodesk.exe') then Recovered := False;
+    if not Recovered then SuppressibleMsgBox(CustomMessage('RecoveryFailed'), mbError, MB_OK, IDOK);
+  end;
+end;
+
 procedure CurStepChanged(Step: TSetupStep);
+var
+  Reason: String;
 begin
   if Step = ssInstall then begin
-    if not ExpectedPaths then begin
-      SuppressibleMsgBox(CustomMessage('WrongPath'), mbError, MB_OK, IDOK);
-      Abort;
-    end;
-    ExtractTemporaryFile('{#Agent}');
-    HadService := RegKeyExists(HKLM64, ServiceKey);
-    if not (BackupFile('lampodesk.exe') and BackupFile('lampodesk-viewer.exe') and BackupFile('{#Agent}')) then begin
-      SuppressibleMsgBox(CustomMessage('StopFailed'), mbError, MB_OK, IDOK);
-      Abort;
-    end;
-    StartedMaintenance := True;
-    if not ServiceAction(MaintenanceAgent, 'prepare') then begin
-      SuppressibleMsgBox(CustomMessage('StopFailed'), mbError, MB_OK, IDOK);
+    { Abort terminates Setup at ssInstall. AfterInstall only reports a callback exception. }
+    try
+      if not ExpectedPaths then RaiseException(CustomMessage('WrongPath'));
+      ExtractTemporaryFile('lampodesk.exe');
+      ExtractTemporaryFile('lampodesk-viewer.exe');
+      ExtractTemporaryFile('{#Agent}');
+      HadService := RegKeyExists(HKLM64, ServiceKey);
+      if not (ForceDirectories(ExpandConstant('{app}')) and BackupFile('lampodesk.exe') and
+              BackupFile('lampodesk-viewer.exe') and BackupFile('{#Agent}')) then
+        RaiseException(CustomMessage('StopFailed'));
+      if not ServiceAction(MaintenanceAgent, 'prepare') then RaiseException(CustomMessage('StopFailed'));
+      StartedMaintenance := True;
+      ReplaceProgram('lampodesk.exe', '{#GetSHA256OfFile(BinDir + "\lampodesk.exe")}');
+      ReplaceProgram('lampodesk-viewer.exe', '{#GetSHA256OfFile(BinDir + "\lampodesk-viewer.exe")}');
+      ReplaceProgram('{#Agent}', '{#GetSHA256OfFile(BinDir + "\lampodesk-agent.exe")}');
+      TriedActivation := True;
+      if not ServiceAction(AgentPath, 'activate') then RaiseException(CustomMessage('StartFailed'));
+    except
+      Reason := GetExceptionMessage;
+      Recover;
+      SuppressibleMsgBox(Reason, mbError, MB_OK, IDOK);
       Abort;
     end;
   end else if Step = ssPostInstall then
     Committed := True;
 end;
 
-procedure ActivateService;
-begin
-  if (GetSHA256OfFile(AgentPath) <> '{#GetSHA256OfFile(BinDir + "\lampodesk-agent.exe")}') or
-     (GetSHA256OfFile(ExpandConstant('{app}\lampodesk.exe')) <> '{#GetSHA256OfFile(BinDir + "\lampodesk.exe")}') or
-     (GetSHA256OfFile(ExpandConstant('{app}\lampodesk-viewer.exe')) <> '{#GetSHA256OfFile(BinDir + "\lampodesk-viewer.exe")}') then
-    RaiseException(CustomMessage('StartFailed'));
-  TriedActivation := True;
-  if not ServiceAction(AgentPath, 'activate') then begin
-    if HadService then
-      ServiceAction(MaintenanceAgent, 'prepare')
-    else
-      ServiceAction(MaintenanceAgent, 'remove');
-    RaiseException(CustomMessage('StartFailed'));
-  end;
-end;
-
-function RestoreFile(const Name: String): Boolean;
-var
-  Saved: String;
-begin
-  Saved := ExpandConstant('{tmp}\old-') + Name;
-  Result := not FileExists(Saved) or FileCopy(Saved, ExpandConstant('{app}\') + Name, False);
-end;
-
 procedure DeinitializeSetup;
-var
-  Recovered: Boolean;
 begin
-  if StartedMaintenance and not Committed then begin
-    if TriedActivation then begin
-      if HadService then ServiceAction(MaintenanceAgent, 'prepare')
-      else if RegKeyExists(HKLM64, ServiceKey) then ServiceAction(MaintenanceAgent, 'remove');
-    end;
-    Recovered := RestoreFile('lampodesk.exe') and RestoreFile('lampodesk-viewer.exe') and RestoreFile('{#Agent}');
-    if HadService and Recovered then Recovered := ServiceAction(MaintenanceAgent, 'resume');
-    if not Recovered then SuppressibleMsgBox(CustomMessage('RecoveryFailed'), mbError, MB_OK, IDOK);
-  end;
+  Recover;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

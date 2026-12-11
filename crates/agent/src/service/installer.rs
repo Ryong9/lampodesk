@@ -14,6 +14,13 @@ use super::{data_dir, machine_dir, only_administrators_change, program_dir, Scm,
 
 const RETAINED: &str = "retained-by-installer";
 
+/// The service starts with Windows. A first-time user enables sharing from the controller.
+pub(super) fn new_profile() -> lampodesk_core::config::Config {
+    let mut config = lampodesk_core::config::Config::default();
+    config.host.sharing = false;
+    config
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Action {
     Prepare,
@@ -97,4 +104,13 @@ fn wait_for_agent() -> Result<()> {
             }
         }).await.context("waiting for this version of the service agent")
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_install_waits_for_the_user_to_enable_sharing() {
+    let mut config = new_profile();
+    assert!(!config.host.sharing);
+    config.ensure_host_identity();
+    assert!(!config.host.sharing);
 }
