@@ -7,6 +7,7 @@ license.workspace = true
 # The local control channel between the agent and its controller. Kept free of the WebRTC and TLS
 # stack so that a controller can depend on it alone.
 [dependencies]
+lampodesk-trust.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 dirs.workspace = true

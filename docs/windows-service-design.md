@@ -137,7 +137,7 @@ UAC의 보안 데스크톱 정책을 켠 상태에서 Windows가 실제로 표�
 
 `HelloReply.mode`와 `Status.mode`에 이미 `Service`가 있다. JSON 요청, 성공 응답, 이벤트, `PROTOCOL=1`은 그대로 쓸 수 있다. 바뀌어야 하는 것은 현재 `Handler::handle(request)`에 없는 호출자 문맥과, `server.rs`가 직접 처리하는 구독의 권한 검사·이벤트 필터다. 기존 `ControlError { code, message }`의 새 코드 값 `permission_denied`는 사용자에게 제안한 상태이며 확정 후에만 구현한다. 기존 클라이언트는 문장을 표시할 수 있다. 관리자 가능 여부 필드나 macOS 권한 필드는 이번에 추가하지 않는다.
 
-**지금 적용한 요청별 권한 (2026-12-08)**
+**요청별 권한 (2026-12-11)**
 
 서비스 파이프는 대화형 사용자(`IU`) 모두를 받으므로, 빠른 사용자 전환이나 RDP로 다른 세션에 로그인한 사용자도 서비스 에이전트에 요청을 보낼 수 있다. 에이전트는 연결마다 클라이언트의 Windows 세션(`GetNamedPipeClientSessionId`)과 권한 상승 여부를 `Peer`에 받고, 자기가 맡은 콘솔 세션(서비스가 에이전트를 띄운 세션, 에이전트 프로세스의 세션 ID)과 비교한다. 규칙은 `crates/agent/src/agent.rs`의 `service_admits`에 있고 서비스 모드 에이전트에만 적용한다. 사용자 모드 에이전트의 파이프는 그 사용자만 받으므로 규칙이 그대로다.
 
@@ -146,8 +146,9 @@ UAC의 보안 데스크톱 정책을 켠 상태에서 Windows가 실제로 표�
 | `answer_consent` | 콘솔 세션의 클라이언트만. 다른 세션의 관리자와 세션 0의 서비스도 거절한다(뷰어가 볼 화면은 콘솔 사용자의 것) | `invalid` |
 | `set_sharing(true/false)`, `disconnect_session` | 콘솔 세션의 클라이언트, 또는 권한 상승한 클라이언트 | `needs_elevation` |
 | `shutdown` | 권한 상승한 클라이언트만(서비스 자신은 SYSTEM이라 해당). 서비스가 에이전트를 곧 다시 띄우므로 일반 사용자에게는 뷰어를 끊는 일만 된다 | `needs_elevation` |
-| `set_settings`(접속을 정하는 항목), `set_password`, `enroll` | 콘솔 세션의 클라이언트, 또는 권한 상승한 클라이언트. 이 PC 화면 앞의 사용자는 일반 권한 컨트롤러로 바꾼다(2026-12-08, 사용자 결정) | `needs_elevation` |
-| `hello`, `status`, `get_settings`, `subscribe`, `recent_log`, 프레임 속도 | 모든 대화형 사용자(그대로) | |
+| `change_trust`, `set_settings.require_consent` | 권한 상승한 관리자. 대기 중인 기기의 신뢰와 허용에는 콘솔 세션도 필요 | `needs_elevation`, 다른 세션의 허용은 `invalid` |
+| `set_settings`(그 밖에 접속을 정하는 항목), `set_password`, `enroll` | 콘솔 세션의 클라이언트, 또는 권한 상승한 클라이언트. 이 PC 화면 앞의 사용자는 일반 권한 컨트롤러로 바꾼다(2026-12-08, 사용자 결정) | `needs_elevation` |
+| `hello`, `status`, `get_settings`, `subscribe`, `recent_log`, `get_devices`, 프레임 속도 | 모든 대화형 사용자(그대로) | |
 
 위 설계 표와 다른 점: `set_sharing(true)`를 콘솔 사용자에게도 허용한다. 컨트롤러는 보통 권한 상승 없이 실행되고 "원격 접속 받기" 스위치가 `set_sharing`을 보낸다. 관리자만 켤 수 있게 하면 콘솔 사용자는 이 스위치를 쓸 수 없다. 켜기는 관리자가 정한 비밀번호·서버·허용 항목만 사용한다. 컨트롤러의 "에이전트" 카드는 서비스 모드에서 끄기·다시 시작 버튼을 보이지 않으므로 `shutdown` 제한의 영향을 받지 않는다. "Windows 서비스" 카드의 설치·제거는 권한 상승한 별도 프로세스와 SCM이 하므로 역시 영향이 없다. 새 오류 코드 `permission_denied`는 사용자 확인 전이라 만들지 않고 기존 코드를 쓴다.
 

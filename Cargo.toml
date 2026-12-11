@@ -13,6 +13,7 @@ members = [
     "crates/guard",
     "crates/icon",
     "crates/enroll",
+    "crates/trust",
     "crates/relay",
     "crates/service-ipc",
     "crates/logging",
@@ -31,6 +32,7 @@ lampodesk-control = { path = "crates/control" }
 lampodesk-host = { path = "crates/host" }
 lampodesk-guard = { path = "crates/guard" }
 lampodesk-icon = { path = "crates/icon" }
+lampodesk-trust = { path = "crates/trust" }
 lampodesk-enroll = { path = "crates/enroll" }
 lampodesk-logging = { path = "crates/logging" }
 

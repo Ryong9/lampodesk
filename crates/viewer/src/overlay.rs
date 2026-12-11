@@ -746,7 +746,7 @@ impl OverlayUi {
                     SystemKeys::Always => self.t("항상", "Always"),
                     SystemKeys::Never => self.t("보내지 않음", "Never"),
                 };
-                if ui.radio(mode == choice, text).clicked() && mode != choice {
+                if radio(ui, mode == choice, text).clicked() && mode != choice {
                     actions.push(Action::SetSystemKeys(choice));
                 }
             }
@@ -1135,6 +1135,37 @@ fn chip(ui: &mut Ui, text: &str, fill: Color32, line: Color32, removable: bool) 
 /// A button of the toolbar; `on` for one that shows a setting that is on.
 fn bar_button(text: &str, on: bool) -> Button<'_> {
     Button::new(RichText::new(text).color(BAR_INK)).selected(on).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 34.0))
+}
+
+/// One of a set of radio buttons in the toolbar's menu. The one chosen is a coloured circle
+/// with a light dot in it and the others are empty outlines, as in the controller. Drawn here
+/// and not taken from a font. The whole row takes the click.
+fn radio(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    const SIDE: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    let wrap = (ui.available_width() - SIDE - GAP).max(40.0);
+    let galley = egui::WidgetText::from(label).into_galley(ui, Some(egui::TextWrapMode::Wrap), wrap, TextStyle::Body);
+    let line = ui.text_style_height(&TextStyle::Body);
+    let size = Vec2::new(SIDE + GAP + galley.size().x, galley.size().y.max(24.0));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, label));
+    if ui.is_rect_visible(rect) {
+        let top = rect.top() + (size.y - galley.size().y) / 2.0;
+        let centre = Pos2::new(rect.left() + SIDE / 2.0, top + line / 2.0);
+        let line_colour = if response.hovered() { BAR_INK } else { HANDLE_LINE };
+        if selected {
+            ui.painter().circle(centre, SIDE / 2.0 - 0.75, BAR_ON, Stroke::new(1.5, BAR_ON_LINE));
+            ui.painter().circle_filled(centre, SIDE * 0.2, BAR_INK);
+        } else {
+            ui.painter().circle_stroke(centre, SIDE / 2.0 - 0.75, Stroke::new(1.5, line_colour));
+        }
+        if response.has_focus() {
+            ui.painter().circle_stroke(centre, SIDE / 2.0 + 3.0, Stroke::new(1.5, BAR_ON_LINE));
+        }
+        ui.painter().galley(Pos2::new(rect.left() + SIDE + GAP, top), galley, ui.visuals().text_color());
+    }
+    response
 }
 
 fn chevron(painter: &Painter, at: Pos2, half: f32, towards: Vec2, stroke: Stroke) {

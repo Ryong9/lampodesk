@@ -16,11 +16,15 @@
 //! ```text
 //! viewer → host   AuthHello     { spake_a }
 //! host → viewer   AuthChallenge { spake_b, confirm_host }
-//! viewer → host   AuthFinish    { confirm_viewer }
-//! host → viewer   AuthOk | AuthFail
+//! viewer → host   AuthFinish    { confirm_viewer, signed viewer identity }
+//! host → viewer   [AuthPending { signed host identity }] AuthOk { signed host identity } | AuthFail
 //! ```
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use lampodesk_proto::DeviceProof;
+use lampodesk_enroll::proof::{DeviceKey, verify_peer};
+use lampodesk_trust::Device;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
@@ -106,6 +110,44 @@ fn verify(key: &[u8], label: &[u8], t: &Transcript, tag: &[u8]) -> bool {
     mac.verify_slice(tag).is_ok()
 }
 
+#[derive(Clone, Copy)]
+pub enum Role { Viewer, Host }
+
+/// Constructed only after checking the other party's password confirmation. Both parties use
+/// the same fresh viewer confirmation; it depends on the SPAKE2 key and both DTLS fingerprints.
+pub struct SessionBinding {
+    transcript: Transcript,
+    confirm: Vec<u8>,
+}
+
+impl SessionBinding {
+    fn message(&self, role: Role, proof: &DeviceProof) -> Vec<u8> {
+        let role: &[u8] = match role { Role::Viewer => b"viewer", Role::Host => b"host" };
+        let mut out = Vec::new();
+        for field in [role, self.transcript.host_fingerprint.as_bytes(), self.transcript.viewer_fingerprint.as_bytes(),
+            &self.confirm, &proof.public_key, proof.name.as_bytes(), proof.os.as_bytes()] {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+    pub fn sign(&self, role: Role, key: &DeviceKey, name: String, os: String) -> Result<DeviceProof> {
+        Device { key: key.public(), name: name.clone(), os: os.clone() }.validate()?;
+        let mut proof = DeviceProof { public_key: key.raw_public().to_vec(), signature: vec![], name, os };
+        proof.signature = key.sign_peer(&self.message(role, &proof));
+        Ok(proof)
+    }
+    pub fn verify(&self, role: Role, proof: Option<&DeviceProof>) -> Result<Device> {
+        let p = proof.context("missing v2 device proof; update both apps")?;
+        ensure!(p.public_key.len() == 32 && p.signature.len() == 64 && p.name.len() <= 128 && p.os.len() <= 32, "invalid device proof fields");
+        let device = Device { key: B64.encode(&p.public_key), name: p.name.clone(), os: p.os.clone() };
+        device.validate()?;
+        verify_peer(&p.public_key, &self.message(role, p), &p.signature)?;
+        Ok(device)
+    }
+    pub fn confirmation(&self) -> &[u8] { &self.confirm }
+}
+
 /// Viewer side of the handshake.
 pub struct ViewerAuth {
     spake: Spake2<Ed25519Group>,
@@ -125,12 +167,12 @@ impl ViewerAuth {
     /// Checks the host's confirmation and returns the viewer's confirmation for `AuthFinish`.
     /// An error means a wrong password or a tampered connection — the two are indistinguishable
     /// by design.
-    pub fn finish(self, host_spake: &[u8], host_confirm: &[u8], t: &Transcript) -> Result<Vec<u8>> {
+    pub fn finish(self, host_spake: &[u8], host_confirm: &[u8], t: &Transcript) -> Result<SessionBinding> {
         let key = self.spake.finish(host_spake).map_err(|e| anyhow!("SPAKE2 failed: {e}"))?;
         if !verify(&key, ID_HOST, t, host_confirm) {
             bail!("wrong password, or the connection is being intercepted");
         }
-        Ok(confirmation(&key, ID_VIEWER, t))
+        Ok(SessionBinding { transcript: t.clone(), confirm: confirmation(&key, ID_VIEWER, t) })
     }
 }
 
@@ -155,6 +197,11 @@ impl HostAuth {
         Ok((Self { key, transcript: t }, msg, confirm))
     }
 
+    pub fn binding(&self, viewer_confirm: &[u8]) -> Result<SessionBinding> {
+        ensure!(self.verify_viewer(viewer_confirm), "wrong password");
+        Ok(SessionBinding { transcript: self.transcript.clone(), confirm: viewer_confirm.to_vec() })
+    }
+
     pub fn verify_viewer(&self, viewer_confirm: &[u8]) -> bool {
         verify(&self.key, ID_VIEWER, &self.transcript, viewer_confirm)
     }
@@ -172,7 +219,7 @@ mod tests {
         let (viewer, hello) = ViewerAuth::start(viewer_pw);
         let (host, spake_b, confirm_host) = HostAuth::respond(host_pw, &hello, host_t).unwrap();
         match viewer.finish(&spake_b, &confirm_host, &viewer_t) {
-            Ok(confirm_viewer) => (true, host.verify_viewer(&confirm_viewer)),
+            Ok(confirm_viewer) => (true, host.verify_viewer(confirm_viewer.confirmation())),
             Err(_) => (false, false),
         }
     }
@@ -204,6 +251,40 @@ mod tests {
         let (host, _, _) = HostAuth::respond("hunter2", &hello, transcript()).unwrap();
         assert!(!host.verify_viewer(&[0u8; 32]));
         assert!(!host.verify_viewer(&[]));
+    }
+
+    #[test]
+    fn device_proofs_bind_role_password_session_fingerprints_and_labels() {
+        fn bindings(t: Transcript) -> (SessionBinding, SessionBinding) {
+            let (viewer, hello) = ViewerAuth::start("a test password");
+            let (host, spake, confirm) = HostAuth::respond("a test password", &hello, t.clone()).unwrap();
+            let a = viewer.finish(&spake, &confirm, &t).unwrap();
+            let b = host.binding(a.confirmation()).unwrap();
+            (a, b)
+        }
+        let (viewer, host) = bindings(transcript());
+        let key = DeviceKey::from_seed(&[3; 32]).unwrap();
+        let proof = viewer.sign(Role::Viewer, &key, "My PC".into(), "test".into()).unwrap();
+        assert_eq!(host.verify(Role::Viewer, Some(&proof)).unwrap().key, key.public());
+        assert!(host.verify(Role::Host, Some(&proof)).is_err());
+        assert!(host.verify(Role::Viewer, None).is_err());
+        assert!(bindings(transcript()).1.verify(Role::Viewer, Some(&proof)).is_err());
+        let mut other = SessionBinding { transcript: transcript(), confirm: host.confirm.clone() };
+        other.transcript.viewer_fingerprint.push('x');
+        assert!(other.verify(Role::Viewer, Some(&proof)).is_err());
+        for i in 0..5 {
+            let mut bad = proof.clone();
+            match i {
+                0 => bad.public_key[0] ^= 1,
+                1 => bad.signature[0] ^= 1,
+                2 => bad.name.push('!'),
+                3 => bad.os.push('!'),
+                _ => bad.signature.truncate(63),
+            }
+            assert!(host.verify(Role::Viewer, Some(&bad)).is_err());
+        }
+        let reply = host.sign(Role::Host, &key, "Host".into(), "macos".into()).unwrap();
+        assert_eq!(viewer.verify(Role::Host, Some(&reply)).unwrap().name, "Host");
     }
 
     #[test]

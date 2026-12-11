@@ -501,7 +501,8 @@ mod tests {
         assert_eq!(model_of(&unnamed, &now(), Lang::En).device_id, None);
         let mut failed = snapshot(AgentState::Error);
         failed.status.as_mut().unwrap().detail = Some("device id is owned by another host".into());
-        assert_eq!(model_of(&failed, &now(), Lang::Ko).detail.as_deref(), Some("device id is owned by another host"));
+        assert_eq!(model_of(&failed, &now(), Lang::Ko).detail.as_deref(), Some("이 ID는 다른 PC가 쓰고 있습니다."));
+        assert_eq!(model_of(&failed, &now(), Lang::En).detail.as_deref(), Some("device id is owned by another host"));
     }
 
     #[test]
@@ -523,7 +524,7 @@ mod tests {
     fn someone_asking_to_be_let_in_comes_before_everything_else() {
         let mut asking = snapshot(AgentState::InSession);
         asking.status.as_mut().unwrap().consent_requests =
-            vec![ConsentInfo { session: "s9".into(), address: "198.51.100.7".into(), expires_unix: 0 }];
+            vec![ConsentInfo { previously_connected: false, device: None, session: "s9".into(), address: "198.51.100.7".into(), expires_unix: 0 }];
         let model = model_of(&asking, &now(), Lang::Ko);
         assert_eq!((model.mood, model.headline.as_str()), (Mood::Asking, "접속 요청 1건 대기 중"));
         assert_eq!(model.detail.as_deref(), Some("198.51.100.7"));

@@ -299,6 +299,11 @@ impl Agent {
         }
         match event {
             BackendEvent::IdAssigned(_) => unreachable!("taken above"),
+            BackendEvent::UpdateRequired { address } => {
+                inner.history.update_required(&address, unix_now());
+                let _ = self.events.send(Event::UpdateRequired);
+                return;
+            }
             BackendEvent::Registered => {
                 inner.registered = true;
                 inner.state = if inner.sessions.is_empty() { AgentState::Waiting } else { AgentState::InSession };
@@ -322,9 +327,9 @@ impl Agent {
                 inner.state = AgentState::Error;
                 inner.detail = Some(reason);
             }
-            BackendEvent::SessionStarted { session, address } => {
+            BackendEvent::SessionStarted { session, address, device } => {
                 let started_unix = unix_now();
-                inner.history.session_started(&session, &address, started_unix);
+                inner.history.session_started(&session, &address, started_unix, device);
                 let info = SessionInfo { session, address, started_unix };
                 inner.sessions.push(info.clone());
                 inner.state = AgentState::InSession;
@@ -347,9 +352,9 @@ impl Agent {
             // Nothing about the state changed, but controllers look at the log again.
             BackendEvent::FileReceived { session, file } => inner.history.file(LogKind::FileReceived, &session, &file, unix_now()),
             BackendEvent::FileGiven { session, file } => inner.history.file(LogKind::FileGiven, &session, &file, unix_now()),
-            BackendEvent::ConsentRequested { session, address, timeout_secs } => {
+            BackendEvent::ConsentRequested { session, address, timeout_secs, previously_connected, device } => {
                 let expires_unix = unix_now() + u64::from(timeout_secs);
-                inner.consents.push(ConsentInfo { session: session.clone(), address: address.clone(), expires_unix });
+                inner.consents.push(ConsentInfo { session: session.clone(), address: address.clone(), expires_unix, device, previously_connected });
                 let _ = self.events.send(Event::ConsentRequest { session, address, timeout_secs });
                 return;
             }
@@ -553,6 +558,73 @@ impl Handler for Agent {
                 logging::note(if on { "sharing was switched on" } else { "sharing was switched off" });
                 Ok(json!({}))
             }
+            Request::GetDevices { offset } => {
+                let own_key = lampodesk_core::device::public_key(&self.config_path).map_err(internal)?;
+                let own_code = lampodesk_trust::device_code(&own_key).map_err(internal)?;
+                let list: lampodesk_trust::HostDevices = lampodesk_trust::read(&self.config_path).map_err(internal)?;
+                let total = list.entries.len();
+                let entries: Vec<_> = list.entries.into_iter().skip(offset).take(64).collect();
+                let end = offset.saturating_add(entries.len());
+                reply(lampodesk_control::DevicePage { own_code, entries, next: (end < total).then_some(end) })
+            }
+            Request::ChangeTrust { change } => {
+                use lampodesk_control::TrustChange;
+                use lampodesk_trust::{update, HostDevices};
+                // Who may connect without being asked changed: kept in the record like every
+                // other change to who gets in. A device is named by its code, never by the name
+                // it gave itself.
+                let codes = |keys: &[String]| {
+                    keys.iter().map(|k| lampodesk_trust::device_code(k).unwrap_or_else(|_| "?".into())).collect::<Vec<_>>().join(", ")
+                };
+                const ASKING: &str = "settings were changed: asking before a viewer is let in";
+                let (policy, note) = match change {
+                    TrustChange::Select { keys, enable_consent } => {
+                        if keys.is_empty() {
+                            (enable_consent.then_some(true), None)
+                        } else {
+                            // Validate all candidates before changing policy. If the config cannot
+                            // be saved, the store closure fails and no device is promoted.
+                            update(&self.config_path, |l: &mut HostDevices| {
+                                l.trust_selected(&keys)?;
+                                if enable_consent {
+                                    self.set_settings(SettingsPatch { require_consent: Some(true), ..Default::default() })?;
+                                }
+                                Ok(())
+                            }).map_err(internal)?;
+                            if enable_consent {
+                                logging::note(ASKING);
+                            }
+                            (None, Some(format!("devices were trusted: {}", codes(&keys))))
+                        }
+                    }
+                    TrustChange::Edit { key, name } => {
+                        update(&self.config_path, |l: &mut HostDevices| l.edit(&key, name.as_deref())).map_err(internal)?;
+                        let what = if name.is_some() { "a trusted device was renamed" } else { "trust was taken from a device" };
+                        (None, Some(format!("{what}: {}", codes(std::slice::from_ref(&key)))))
+                    }
+                    TrustChange::TrustAndAllow { session, key } => {
+                        let inner = self.inner.lock().unwrap();
+                        if !inner.consents.iter().any(|r| r.session == session && r.device.as_ref().is_some_and(|d| d.key == key))
+                            || !self.backend.answer_consent(&session, true, Some(&key)) {
+                            return Err(invalid("this verified device is no longer waiting"));
+                        }
+                        (None, Some(format!("a waiting device was let in and trusted: {}", codes(std::slice::from_ref(&key)))))
+                    }
+                    TrustChange::SetConsent { required } => (Some(required), None),
+                };
+                if let Some(required) = policy {
+                    let before = self.settings().require_consent;
+                    self.set_settings(SettingsPatch { require_consent: Some(required), ..Default::default() })?;
+                    if before != required {
+                        logging::note(ASKING);
+                    }
+                }
+                if let Some(note) = note {
+                    logging::note(&note);
+                }
+                let _ = self.events.send(Event::TrustChanged);
+                Ok(json!({}))
+            }
             Request::GetSettings => reply(self.settings()),
             Request::SetSettings { settings } => {
                 let changed = access_settings(&settings);
@@ -600,7 +672,7 @@ impl Handler for Agent {
             }
             Request::AnswerConsent { session, allow } => {
                 // The host says how it ended, which is what takes the request off the list.
-                if self.backend.answer_consent(&session, allow) {
+                if self.backend.answer_consent(&session, allow, None) {
                     Ok(json!({}))
                 } else {
                     Err(invalid("that viewer is no longer waiting for an answer"))
@@ -629,15 +701,21 @@ impl Handler for Agent {
 /// * Switching sharing on or off and disconnecting a viewer are for the user at the screen, as
 ///   the controller's switch and buttons do, or for an elevated client.
 /// * Who may connect, and what they may do, is for the same two: the password, the server, the
-///   connection code, asking before letting a viewer in and what viewers may do. The controller
+///   connection code and what viewers may do. The controller
 ///   at the screen changes them without administrator rights. A user in another session would
 ///   otherwise choose who reaches the screen of the user at it. The frame rate is anyone's.
+/// * Trust lists and the unknown-device policy require elevation. Trusting a waiting viewer
+///   also requires the current console session.
 /// * Ending the agent is for elevated clients, the service among them. The service starts it
 ///   again, so for anyone else it would only cut viewers off.
 fn service_admits(request: &Request, peer: Peer, console: Option<u32>) -> Result<(), ControlError> {
     let at_console = console.is_some() && peer.session == console;
+    if !peer.elevated && (matches!(request, Request::ChangeTrust { .. })
+        || matches!(request, Request::SetSettings { settings } if settings.require_consent.is_some())) {
+        return Err(ControlError::new(ControlError::NEEDS_ELEVATION, "changing trusted devices or their access policy requires administrator rights"));
+    }
     match request {
-        Request::AnswerConsent { .. } if !at_console => Err(ControlError::new(
+        Request::AnswerConsent { .. } | Request::ChangeTrust { change: lampodesk_control::TrustChange::TrustAndAllow { .. } } if !at_console => Err(ControlError::new(
             ControlError::INVALID,
             "only the user signed in at this PC's screen can let a viewer in or turn them away",
         )),
@@ -731,7 +809,7 @@ mod tests {
             self.0.lock().unwrap().disconnects.push(session.map(str::to_string));
         }
 
-        fn answer_consent(&self, session: &str, allow: bool) -> bool {
+        fn answer_consent(&self, session: &str, allow: bool, _trust_key: Option<&str>) -> bool {
             let mut calls = self.0.lock().unwrap();
             let Some(at) = calls.asking.iter().position(|s| s == session) else { return false };
             calls.asking.remove(at);
@@ -785,7 +863,7 @@ mod tests {
         fake.send(BackendEvent::Registered);
         settle(&agent, AgentState::Waiting).await;
 
-        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into(), device: None });
         let status = settle(&agent, AgentState::InSession).await;
         assert_eq!(status.sessions.len(), 1);
         assert_eq!(status.sessions[0].address, "203.0.113.24");
@@ -902,7 +980,6 @@ mod tests {
         for request in [
             Request::SetPassword { password: None },
             Request::Enroll { code: "LD1.abc".into() },
-            Request::SetSettings { settings: SettingsPatch { require_consent: Some(false), ..Default::default() } },
             Request::SetSettings { settings: SettingsPatch { signal_url: Some("wss://x".into()), ..Default::default() } },
         ] {
             for peer in [at_screen, admin_at_screen, admin_elsewhere, service] {
@@ -911,6 +988,16 @@ mod tests {
             for peer in [elsewhere, unknown] {
                 assert_eq!(admits(&request, peer).unwrap_err().code, ControlError::NEEDS_ELEVATION, "{request:?} {peer:?}");
             }
+        }
+        for request in [
+            Request::SetSettings { settings: SettingsPatch { require_consent: Some(false), ..Default::default() } },
+            Request::ChangeTrust { change: lampodesk_control::TrustChange::Select { keys: vec![], enable_consent: true } },
+            Request::ChangeTrust { change: lampodesk_control::TrustChange::Edit { key: "k".into(), name: None } },
+        ] {
+            for peer in [at_screen, elsewhere, unknown] {
+                assert_eq!(admits(&request, peer).unwrap_err().code, ControlError::NEEDS_ELEVATION);
+            }
+            admits(&request, admin_at_screen).unwrap();
         }
         let fps = Request::SetSettings { settings: SettingsPatch { fps: Some(60), ..Default::default() } };
         for peer in [at_screen, elsewhere, unknown] {
@@ -930,6 +1017,37 @@ mod tests {
                 admits(&request, peer).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn trust_management_only_promotes_admitted_devices_and_survives_restart() {
+        use lampodesk_control::{DevicePage, TrustChange};
+        use lampodesk_trust::{Device, HostDevices};
+        let path = seeded("device-list", false);
+        let a = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        let peer = Device { key: "A".repeat(43), name: "office".into(), os: "test".into() };
+        let select = Request::ChangeTrust { change: TrustChange::Select { keys: vec![peer.key.clone()], enable_consent: true } };
+        assert!(a.handle(select.clone()).await.is_err());
+        assert!(!a.settings().require_consent);
+        lampodesk_trust::update(&path, |l: &mut HostDevices| l.connected(peer.clone(), 42, false)).unwrap();
+        a.handle(select).await.unwrap();
+        assert!(a.settings().require_consent);
+        a.handle(Request::ChangeTrust { change: TrustChange::Edit { key: peer.key.clone(), name: Some("Desk".into()) } }).await.unwrap();
+        drop(a);
+        let a = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        let page: DevicePage = serde_json::from_value(a.handle(Request::GetDevices { offset: 0 }).await.unwrap()).unwrap();
+        assert_eq!(page.entries[0].name(), "Desk");
+        assert_eq!(page.entries[0].connections, 1);
+        assert!(page.entries[0].trusted);
+        assert_eq!(page.own_code, lampodesk_trust::device_code(&lampodesk_core::device::existing_public_key(&path).unwrap()).unwrap());
+        a.handle(Request::ChangeTrust { change: TrustChange::Edit { key: peer.key.clone(), name: None } }).await.unwrap();
+        assert!(!lampodesk_trust::read::<HostDevices>(&path).unwrap().trusts(&peer.key));
+        let allow = Request::ChangeTrust { change: TrustChange::TrustAndAllow { session: "s".into(), key: peer.key } };
+        for (admin, session, permitted) in [(false, Some(1), false), (true, Some(2), false), (true, Some(1), true)] {
+            assert_eq!(service_admits(&allow, Peer { elevated: admin, session }, Some(1)).is_ok(), permitted);
+        }
+        assert!(a.handle(allow).await.is_err());
+        cleanup(&path);
     }
 
     #[tokio::test]
@@ -1009,7 +1127,7 @@ mod tests {
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
 
         let _ = old.send(BackendEvent::Registered);
-        let _ = old.send(BackendEvent::SessionStarted { session: "ghost".into(), address: "198.51.100.7".into() });
+        let _ = old.send(BackendEvent::SessionStarted { session: "ghost".into(), address: "198.51.100.7".into(), device: None });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let status = agent.status();
         assert_eq!(status.state, AgentState::Off);
@@ -1117,7 +1235,7 @@ mod tests {
         let fake = Fake::default();
         let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
         fake.send(BackendEvent::Registered);
-        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into(), device: None });
         tokio::time::timeout(Duration::from_secs(5), async {
             while agent.status().sessions.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1348,6 +1466,8 @@ mod tests {
                 session: session.to_string(),
                 address: "203.0.113.24".into(),
                 timeout_secs: 30,
+                device: None,
+                previously_connected: false,
             });
         };
         ask("s1");
@@ -1364,7 +1484,7 @@ mod tests {
         agent.handle(Request::AnswerConsent { session: "s1".into(), allow: true }).await.unwrap();
         assert_eq!(fake.0.lock().unwrap().answers, vec![("s1".to_string(), true)]);
         fake.send(BackendEvent::ConsentClosed { session: "s1".into(), outcome: ConsentEnd::Allowed });
-        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into(), device: None });
         let status = settle(&agent, AgentState::InSession).await;
         assert!(status.consent_requests.is_empty());
         let again = Request::AnswerConsent { session: "s1".into(), allow: false };
@@ -1433,7 +1553,7 @@ mod tests {
 
         fake.send(BackendEvent::Registered);
         fake.send(BackendEvent::AuthFailed { address: "198.51.100.7".into(), recent_failures: 1 });
-        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into() });
+        fake.send(BackendEvent::SessionStarted { session: "s1".into(), address: "203.0.113.24".into(), device: None });
         let log = log_settles(&agent, |e| e.kind == LogKind::Session && e.ongoing).await;
         assert_eq!(log.entries.len(), 2);
         assert_eq!(log.entries[0].address, "203.0.113.24");
@@ -1445,7 +1565,7 @@ mod tests {
         assert!(log.entries[0].ended_unix.is_some());
 
         // Switching sharing off stops the host, which reports no endings of its own.
-        fake.send(BackendEvent::SessionStarted { session: "s2".into(), address: "203.0.113.24".into() });
+        fake.send(BackendEvent::SessionStarted { session: "s2".into(), address: "203.0.113.24".into(), device: None });
         log_settles(&agent, |e| e.ongoing).await;
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
         let log = log_of(&agent).await;

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use lampodesk_control::viewer_progress::{server_authority, ViewerProgress};
-use lampodesk_core::auth::{Transcript, ViewerAuth};
+use lampodesk_core::auth::{Role, SessionBinding, Transcript, ViewerAuth};
 use lampodesk_core::clipboard::ClipboardSync;
 use lampodesk_core::clock::now_us;
 use lampodesk_core::transfer::{self, receive_or_refuse, FileReader, FileReceiver};
@@ -58,6 +58,7 @@ pub struct Params {
     pub password: String,
     /// Do not push this machine's clipboard to the host.
     pub view_only: bool,
+    pub trust_pc: bool,
 }
 
 enum Event {
@@ -233,7 +234,9 @@ enum AuthState {
     /// Waiting for the control channel to open.
     Idle,
     AwaitChallenge(ViewerAuth),
-    AwaitResult,
+    AwaitResult { binding: SessionBinding, pending: Option<lampodesk_trust::Device> },
+    /// The remote accepted the password and signed its identity. Local approval is still outstanding.
+    AwaitLocalReview(lampodesk_trust::Device),
     Authenticated,
 }
 
@@ -298,6 +301,15 @@ pub async fn run(
     let mut remote_candidates = 0usize;
     let mut channels = Channels::default();
     let mut auth = AuthState::Idle;
+    // The host starts sending as soon as it lets this viewer in, which may be well before the
+    // person here has answered a warning. Its newest pointer shape and clipboard text are kept
+    // until then, one of each, and used only if the connection goes ahead.
+    let mut held_cursor = None;
+    let mut held_clipboard = None;
+    let mut review_task = tokio::task::JoinSet::new();
+    let mut reviewed = None;
+    let mut commit_task = tokio::task::JoinSet::new();
+    let profile = params.config.profile_path.clone().unwrap_or_else(Config::default_path);
     let mut signaling_open = true;
     let mut clock = ClockSync::default();
     let mut pings_sent = 0u32;
@@ -331,8 +343,63 @@ pub async fn run(
 
     let outcome: Result<String> = async {
         loop {
+            if matches!(auth, AuthState::AwaitLocalReview(_)) {
+                if let Some(choice) = reviewed.take() {
+                    let (profile, id) = (profile.clone(), params.device_id.clone());
+                    commit_task.spawn(async move { crate::trust::admitted(&profile, &id, choice).await });
+                }
+            }
             tokio::select! {
-                _ = &mut deadline, if !matches!(auth, AuthState::Authenticated) => {
+                Some(result) = commit_task.join_next(), if !commit_task.is_empty() => {
+                    let moved = result??;
+                    let AuthState::AwaitLocalReview(host) = &auth else { bail!("unexpected local trust decision"); };
+                    if let Some(old) = moved {
+                        log::info!("trusted host ID changed from {old} to {}", params.device_id);
+                        if std::env::var_os(lampodesk_control::viewer_progress::REPORT_ENV).is_some() {
+                            ViewerProgress::HostIdChanged { previous: old, current: params.device_id.clone() }.report();
+                        } else {
+                            let _ = ui.send_event(UiEvent::Notice(Notice::HostIdChanged(old, params.device_id.clone())));
+                        }
+                    }
+                    while input.try_recv().is_ok() {}
+                    shared.set_host_os(&host.os);
+                    for track in unproven_tracks.drain(..) {
+                        pump_video(track, units.clone(), shared.clone(), events_tx.clone());
+                    }
+                    let named = shown(&host.name);
+                    if !named.is_empty() {
+                        host_name = format!("{named} ({pretty_id})");
+                    }
+                    log::info!("authenticated with {host_name} [{}]", shown(&host.os));
+                    if let Some(path) = peer::path(&pc).await {
+                        log::info!("the connection is {path}");
+                        // Said in the title for as long as the session lasts: a
+                        // relayed session is slower, and that is why.
+                        if path.relayed() {
+                            host_name.push_str(" · relayed");
+                        }
+                    }
+                    status(host_name.clone(), Link::Connected);
+                    let to_session = clipboard_tx.clone();
+                    match ClipboardSync::start(move |text| {
+                        let _ = to_session.send(text);
+                    }) {
+                        Ok(sync) => clipboard = Some(sync),
+                        Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
+                    }
+                    if let Some(shape) = held_cursor.take() {
+                        log::debug!("using the pointer shape that arrived during the local check");
+                        let _ = ui.send_event(UiEvent::Cursor(shape));
+                    }
+                    if let (Some(text), Some(sync)) = (held_clipboard.take(), &clipboard) {
+                        sync.set_remote(text);
+                    }
+                    auth = AuthState::Authenticated;
+                }
+                Some(result) = review_task.join_next(), if !review_task.is_empty() => {
+                    reviewed = Some(result??);
+                }
+                _ = &mut deadline, if !matches!(auth, AuthState::Authenticated | AuthState::AwaitLocalReview(_)) => {
                     bail!("could not reach the host (the connection timed out)");
                 }
                 msg = from_host.recv(), if signaling_open => match msg {
@@ -540,17 +607,24 @@ pub async fn run(
                         let control = channels.control.clone().ok_or_else(|| anyhow!("control channel missing"))?;
                         match body {
                             Body::AuthChallenge(challenge) => {
-                                let AuthState::AwaitChallenge(state) = std::mem::replace(&mut auth, AuthState::AwaitResult) else {
+                                let AuthState::AwaitChallenge(state) = std::mem::replace(&mut auth, AuthState::Idle) else {
                                     bail!("unexpected authentication message from the host");
                                 };
                                 let (offer, answer) = offer_sdp.as_deref().zip(answer_sdp.as_deref())
                                     .ok_or_else(|| anyhow!("authentication before the connection was negotiated"))?;
                                 let transcript = Transcript::from_sdp(offer, answer)?;
-                                let confirm = state.finish(&challenge.spake, &challenge.confirm, &transcript)
+                                let binding = state.finish(&challenge.spake, &challenge.confirm, &transcript)
                                     .inspect_err(|_| ViewerProgress::AuthFailed.report())?;
-                                peer::send(&control, Body::AuthFinish(proto::AuthFinish { confirm })).await?;
+                                let key = lampodesk_core::device::load_key(&profile)?;
+                                let device = binding.sign(Role::Viewer, &key, lampodesk_core::device::computer_name(), std::env::consts::OS.into())?;
+                                let confirm = binding.confirmation().to_vec();
+                                peer::send(&control, Body::AuthFinish(proto::AuthFinish { confirm, device: Some(device) })).await?;
+                                auth = AuthState::AwaitResult { binding, pending: None };
                             }
                             Body::AuthFail(fail) => {
+                                if fail.reason == "incompatible viewer version" || fail.reason == proto::UPDATE_REQUIRED {
+                                    bail!("{}", proto::UPDATE_REQUIRED);
+                                }
                                 if fail.reason == "wrong password" {
                                     ViewerProgress::AuthFailed.report();
                                 }
@@ -560,41 +634,32 @@ pub async fn run(
                             // Only a host that has proven the password itself is believed, and
                             // only up to a limit, so that it cannot keep this viewer waiting
                             // for ever.
-                            Body::AuthPending(pending) if matches!(auth, AuthState::AwaitResult) => {
+                            Body::AuthPending(pending) => {
+                                let AuthState::AwaitResult { binding, pending: first } = &mut auth else { bail!("unexpected pending message"); };
+                                anyhow::ensure!(first.is_none(), "duplicate pending message");
+                                let host = binding.verify(Role::Host, pending.device.as_ref())?;
+                                *first = Some(host.clone());
+                                let (profile, id, remember) = (profile.clone(), params.device_id.clone(), params.trust_pc);
+                                review_task.spawn(async move { crate::trust::review(&profile, &id, &host, remember).await });
                                 ViewerProgress::WaitingForConsent.report();
                                 let wait = Duration::from_secs(u64::from(pending.timeout_secs)).min(MAX_CONSENT_WAIT);
                                 log::info!("the host is asking its user; waiting up to {} s", wait.as_secs());
                                 status(format!("{pretty_id}: waiting for the host to accept…"), Link::Connecting);
                                 deadline.as_mut().reset(tokio::time::Instant::now() + wait + CONSENT_GRACE);
                             }
-                            Body::AuthOk(ok) if matches!(auth, AuthState::AwaitResult) => {
-                                shared.set_host_os(&ok.os);
-                                auth = AuthState::Authenticated;
-                                for track in unproven_tracks.drain(..) {
-                                    pump_video(track, units.clone(), shared.clone(), events_tx.clone());
+                            Body::AuthOk(ok) => {
+                                let AuthState::AwaitResult { binding, pending } = &auth else { bail!("unexpected admission message"); };
+                                let host = binding.verify(Role::Host, ok.device.as_ref())?;
+                                anyhow::ensure!(pending.as_ref().is_none_or(|first| first == &host), "host identity changed during admission");
+                                anyhow::ensure!(ok.host_name == host.name && ok.os == host.os, "host metadata differs from its signature");
+                                if pending.is_none() {
+                                    let (profile, id, remember, host) = (profile.clone(), params.device_id.clone(), params.trust_pc, host.clone());
+                                    review_task.spawn(async move { crate::trust::review(&profile, &id, &host, remember).await });
                                 }
-                                let named = shown(&ok.host_name);
-                                if !named.is_empty() {
-                                    host_name = format!("{named} ({pretty_id})");
-                                }
-                                log::info!("authenticated with {host_name} [{}]", shown(&ok.os));
-                                if let Some(path) = peer::path(&pc).await {
-                                    log::info!("the connection is {path}");
-                                    // Said in the title for as long as the session lasts: a
-                                    // relayed session is slower, and that is why.
-                                    if path.relayed() {
-                                        host_name.push_str(" · relayed");
-                                    }
-                                }
-                                status(host_name.clone(), Link::Connected);
-                                let to_session = clipboard_tx.clone();
-                                match ClipboardSync::start(move |text| {
-                                    let _ = to_session.send(text);
-                                }) {
-                                    Ok(sync) => clipboard = Some(sync),
-                                    Err(e) => log::warn!("clipboard sharing unavailable: {e:#}"),
-                                }
+                                auth = AuthState::AwaitLocalReview(host);
                             }
+                            Body::CursorShape(shape) if matches!(auth, AuthState::AwaitLocalReview(_)) => held_cursor = Some(shape),
+                            Body::Clipboard(clip) if matches!(auth, AuthState::AwaitLocalReview(_)) => held_clipboard = Some(clip.text),
                             // Nothing below is trusted until the host has proven itself.
                             _ if !matches!(auth, AuthState::Authenticated) => {}
                             Body::VideoConfig(config) => {

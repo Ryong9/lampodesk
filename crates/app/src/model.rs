@@ -97,9 +97,45 @@ pub fn describe_state(status: &Status, lang: Lang) -> (&'static str, String) {
         ),
         AgentState::Error => (
             lang.pick("공유할 수 없음", "Cannot share"),
-            status.detail.clone().unwrap_or_else(|| lang.pick("원인을 알 수 없습니다.", "Unknown reason.").to_string()),
+            status.detail.as_deref().map(|d| failure_text(d, lang)).unwrap_or_else(|| lang.pick("원인을 알 수 없습니다.", "Unknown reason.").to_string()),
         ),
     }
+}
+
+/// What the viewer, the agent, the host or the signaling server said went wrong, in the
+/// controller's language. They say it in English, as a line for a terminal; the ones a person
+/// meets are told in Korean here, and any other is shown as it came.
+pub fn failure_text(text: &str, lang: Lang) -> String {
+    if lang == Lang::En {
+        return text.to_string();
+    }
+    const KNOWN: &[(&str, &str)] = &[
+        ("only serves apps that have its connection code", "이 서버는 연결 코드를 등록한 앱만 받습니다. 서버 관리자에게 연결 코드를 받아 등록해 주세요."),
+        ("does not accept this app's key", "서버가 이 앱의 키를 받지 않습니다. 키가 폐기되었거나 다른 서버의 연결 코드입니다. 서버 관리자에게 새 연결 코드를 받아 주세요."),
+        ("key belongs to another device", "이 연결 코드는 다른 기기에 등록되어 있습니다. 기기마다 연결 코드가 따로 필요합니다. 서버 관리자에게 새 코드를 받아 주세요."),
+        ("device is not authorized by the signaling server", "서버가 이 기기를 허가하지 않았습니다. 서버 관리자에게 문의해 주세요."),
+        ("does not support device authentication", "시그널링 서버가 기기 인증을 지원하지 않습니다. 서버를 업데이트해야 합니다."),
+        ("refuses connections made from web pages", "서버가 웹 페이지에서 건 연결을 받지 않습니다."),
+        ("person at the host declined", "상대 PC에서 접속을 거부했습니다."),
+        ("nobody at the host answered", "상대 PC에서 시간 안에 응답하지 않아 거절되었습니다."),
+        ("too many failed attempts", "접속 시도가 너무 많이 실패했습니다. 잠시 뒤에 다시 시도해 주세요."),
+        ("incompatible remote protocol", "상대 PC와 앱 버전이 맞지 않습니다. 양쪽 앱을 모두 업데이트해 주세요."),
+        ("host could not prove its own device identity", "상대 PC가 자기 기기를 증명하지 못했습니다."),
+        ("host device code changed", "상대 PC의 기기 코드가 달라져 접속을 중단했습니다."),
+        ("host is offline or unknown", "상대 PC가 꺼져 있거나 없는 ID입니다."),
+        ("host is busy", "상대 PC가 다른 접속을 처리하는 중입니다. 잠시 뒤에 다시 시도해 주세요."),
+        ("device id is owned by another host", "이 ID는 다른 PC가 쓰고 있습니다."),
+        ("no room for another machine", "서버에 새 기기를 등록할 자리가 없습니다."),
+        ("device registration is no longer valid", "서버의 기기 등록이 더는 유효하지 않습니다. 다시 접속해 주세요."),
+        ("signaling server did not answer", "시그널링 서버가 응답하지 않습니다."),
+        ("signaling server closed the connection", "시그널링 서버가 연결을 끊었습니다."),
+        ("could not reach the host", "상대 PC에 닿지 못했습니다(연결 시간 초과)."),
+        ("connection to the host was lost", "상대 PC와의 연결이 끊겼습니다."),
+        ("host ended the connection before", "상대 PC가 접속을 마치기 전에 연결을 끝냈습니다."),
+        ("host closed the connection before", "상대 PC가 접속을 마치기 전에 연결을 끝냈습니다."),
+        ("video from the host could not be read", "상대 PC의 화면을 읽지 못했습니다."),
+    ];
+    KNOWN.iter().find(|(english, _)| text.contains(english)).map_or_else(|| text.to_string(), |(_, korean)| korean.to_string())
 }
 
 /// The settings screen's working copy.
@@ -308,6 +344,7 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
                 Some(_) => (failed.to_string(), Tone::Bad, size),
             }
         }
+        LogKind::UpdateRequired => (lang.pick("버전 불일치 · 양쪽 앱 업데이트 필요", "Version mismatch · update both apps").into(), Tone::Quiet, dash()),
         LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
     };
     // Shown when the pointer rests on the row: why it ended or failed, or what tells this file
@@ -317,6 +354,11 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
         (None, Some(sha256)) => Some(format!("SHA-256 {sha256}")),
         (None, None) => None,
     };
+    let note = if let Some(device) = &entry.device {
+        let code = lampodesk_trust::device_code(&device.key).unwrap_or_default();
+        let details = format!("{} · {} · {code}", device.name, device.os);
+        Some(match note { Some(reason) => format!("{details}\n{reason}"), None => details })
+    } else { note };
     LogRow { when, address: entry.address.clone(), result, tone, duration, note }
 }
 
@@ -434,6 +476,17 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn what_went_wrong_is_told_in_the_controllers_language() {
+        let refused = "the host refused the connection: the person at the host declined the connection";
+        assert_eq!(failure_text(refused, Lang::Ko), "상대 PC에서 접속을 거부했습니다.");
+        assert_eq!(failure_text(refused, Lang::En), refused);
+        let key = "this server does not accept this app's key: it was revoked, or the connection code is for another server. Ask the administrator for a new code";
+        assert!(failure_text(key, Lang::Ko).contains("새 연결 코드"));
+        // What is not known is shown as it came rather than hidden.
+        assert_eq!(failure_text("something new", Lang::Ko), "something new");
+    }
+
     /// 2026-11-26 14:40 in Seoul.
     fn now() -> DateTime<FixedOffset> {
         FixedOffset::east_opt(9 * 3600).unwrap().with_ymd_and_hms(2026, 11, 26, 14, 40, 0).unwrap()
@@ -445,6 +498,7 @@ mod tests {
 
     fn entry(kind: LogKind, at_unix: u64) -> LogEntry {
         LogEntry {
+            device: None,
             kind,
             at_unix,
             address: "203.0.113.24".into(),
@@ -693,7 +747,7 @@ mod tests {
 
     #[test]
     fn a_waiting_viewer_is_told_what_it_would_get_and_how_long_is_left() {
-        let request = ConsentInfo { session: "s".into(), address: "203.0.113.24".into(), expires_unix: 1_030 };
+        let request = ConsentInfo { previously_connected: false, device: None, session: "s".into(), address: "203.0.113.24".into(), expires_unix: 1_030 };
         assert_eq!(seconds_left(&request, 1_000), 30);
         assert_eq!(seconds_left(&request, 1_029), 1);
         assert_eq!(seconds_left(&request, 1_100), 0, "never negative once the time has passed");
@@ -779,7 +833,8 @@ mod tests {
 
         let mut failed = status(AgentState::Error);
         failed.detail = Some("device id is owned by another host".into());
-        assert_eq!(describe_state(&failed, Lang::Ko).1, "device id is owned by another host");
+        assert_eq!(describe_state(&failed, Lang::Ko).1, "이 ID는 다른 PC가 쓰고 있습니다.");
+        assert_eq!(describe_state(&failed, Lang::En).1, "device id is owned by another host");
     }
 
     #[test]

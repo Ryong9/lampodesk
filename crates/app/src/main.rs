@@ -14,7 +14,9 @@ mod launch;
 mod link;
 mod model;
 mod notify;
+mod once;
 mod tray;
+mod trust_dialog;
 mod ui;
 
 use eframe::egui;
@@ -39,6 +41,24 @@ fn roomy_title_bar(cc: &eframe::CreationContext<'_>) {
 }
 
 fn main() -> eframe::Result {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--review-host") {
+        std::process::exit(trust_dialog::review(&args[1..]));
+    }
+    #[cfg(windows)]
+    if let [flag, payload] = args.as_slice() {
+        if flag == "--save-reviewed-pc" {
+            let result = serde_json::from_str(payload).map_err(anyhow::Error::from).and_then(launch::edit_pc);
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+        if flag == "--apply-pc-trust" {
+            if !lampodesk_control::elevated() { std::process::exit(1); }
+            // Fixed, machine-owned destination. No caller-supplied filesystem path or executable.
+            let result = serde_json::from_str(payload).map_err(anyhow::Error::from)
+                .and_then(|change| lampodesk_trust::pc::apply(&lampodesk_trust::pc::default_profile(), change));
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+    }
     // Before anything makes this program an application in the system's eyes: a bare
     // executable's own icon is what the Dock draws on its minimized window.
     #[cfg(target_os = "macos")]
@@ -88,6 +108,11 @@ fn main() -> eframe::Result {
             "--agent-config" => place.config = args.next().map(Into::into),
             _ => {}
         }
+    }
+    // One controller for this user. A controller pointed at an agent of its own (a test's, or
+    // one named with `--endpoint`) is another thing and opens beside it.
+    if place.endpoint.is_none() && place.config.is_none() && once::hand_over() {
+        return Ok(());
     }
     let mut endpoint = place.endpoint.clone().map(link::Endpoint::Fixed).unwrap_or(fallback);
     if place.config.is_some() {

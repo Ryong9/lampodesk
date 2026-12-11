@@ -2,7 +2,7 @@
 //! which files they sent.
 //!
 //! It is kept in a file beside the configuration so that it survives the agent, and holds
-//! addresses and times only; of a file, its size, its kind and the SHA-256 of its contents, and
+//! addresses, times and verified peer identities; of a file, its size, kind and SHA-256, and
 //! never its name. Old entries are dropped after [`KEEP_FOR_SECS`], whether or not
 //! anything new is recorded: the agent looks every hour and before showing the log. When there
 //! are too many, failed attempts go first, so that someone hammering the password cannot push
@@ -65,9 +65,10 @@ impl History {
         history
     }
 
-    pub fn session_started(&mut self, session: &str, address: &str, now: u64) {
+    pub fn session_started(&mut self, session: &str, address: &str, now: u64, device: Option<lampodesk_trust::Device>) {
         self.records.push(Record {
             entry: LogEntry {
+                device,
                 kind: LogKind::Session,
                 at_unix: now,
                 address: shortened(address),
@@ -97,6 +98,7 @@ impl History {
             .unwrap_or_default();
         self.records.push(Record {
             entry: LogEntry {
+                device: None,
                 kind,
                 at_unix: now,
                 address,
@@ -132,6 +134,10 @@ impl History {
         }
     }
 
+    pub fn update_required(&mut self, address: &str, now: u64) {
+        self.refused(LogKind::UpdateRequired, address, None, now);
+    }
+
     pub fn auth_failed(&mut self, address: &str, recent_failures: u32, now: u64) {
         self.refused(LogKind::AuthFailed, address, Some(recent_failures), now);
     }
@@ -145,6 +151,7 @@ impl History {
     fn refused(&mut self, kind: LogKind, address: &str, recent_failures: Option<u32>, now: u64) {
         self.records.push(Record {
             entry: LogEntry {
+                device: None,
                 kind,
                 at_unix: now,
                 address: shortened(address),
@@ -163,8 +170,13 @@ impl History {
 
     /// The newest entries, newest first.
     pub fn recent(&self) -> LogReply {
-        let entries: Vec<LogEntry> =
-            self.records.iter().rev().take(LogReply::MAX_ENTRIES).map(|r| r.entry.clone()).collect();
+        // Device names and JSON escaping change the encoded size. Leave room for id, count and framing.
+        let mut budget = lampodesk_control::MAX_LINE_BYTES - 256;
+        let entries: Vec<_> = self.records.iter().rev().take(LogReply::MAX_ENTRIES).map_while(|r| {
+            let bytes = serde_json::to_vec(&r.entry).ok()?.len() + 1;
+            budget = budget.checked_sub(bytes)?;
+            Some(r.entry.clone())
+        }).collect();
         let older = (self.records.len() - entries.len()) as u32;
         LogReply { entries, older }
     }
@@ -281,7 +293,7 @@ mod tests {
     fn a_file_is_recorded_with_its_sessions_address_and_without_a_name() {
         let path = path("file");
         let mut history = History::load(path.clone(), 1_000);
-        history.session_started("s1", "203.0.113.24", 1_000);
+        history.session_started("s1", "203.0.113.24", 1_000, None);
         let whole = Received { bytes: 3_565_158, kind: "pdf".into(), sha256: Some([0xab; 32]), failed: None };
         history.file(LogKind::FileReceived, "s1", &whole, 1_100);
         let cut = Received { bytes: 512, kind: "x".repeat(40), sha256: None, failed: Some("cancelled".into()) };
@@ -315,7 +327,7 @@ mod tests {
     fn files_are_kept_like_sessions_when_there_are_too_many_entries() {
         let path = path("file-prune");
         let mut history = History::load(path.clone(), 0);
-        history.session_started("s1", "203.0.113.24", 1);
+        history.session_started("s1", "203.0.113.24", 1, None);
         history.file(LogKind::FileReceived, "s1", &Received { bytes: 1, kind: "txt".into(), sha256: Some([1; 32]), failed: None }, 2);
         for i in 0..(MAX_ENTRIES as u64 * 2) {
             history.auth_failed("198.51.100.7", 5, 3 + i);
@@ -329,7 +341,7 @@ mod tests {
     fn a_session_is_shown_connected_until_it_ends() {
         let path = path("session");
         let mut history = History::load(path.clone(), 1_000);
-        history.session_started("s1", "203.0.113.24", 1_000);
+        history.session_started("s1", "203.0.113.24", 1_000, None);
         let entry = history.recent().entries[0].clone();
         assert_eq!((entry.kind, entry.ongoing, entry.ended_unix), (LogKind::Session, true, None));
 
@@ -348,7 +360,7 @@ mod tests {
         let path = path("restart");
         let mut history = History::load(path.clone(), 1_000);
         history.auth_failed("198.51.100.7", 2, 1_000);
-        history.session_started("s1", "203.0.113.24", 1_010);
+        history.session_started("s1", "203.0.113.24", 1_010, None);
         drop(history);
 
         let history = History::load(path.clone(), 2_000);
@@ -366,8 +378,8 @@ mod tests {
     fn stopping_the_host_ends_what_was_connected() {
         let path = path("closeall");
         let mut history = History::load(path.clone(), 0);
-        history.session_started("s1", "203.0.113.24", 10);
-        history.session_started("s2", "203.0.113.25", 20);
+        history.session_started("s1", "203.0.113.24", 10, None);
+        history.session_started("s2", "203.0.113.25", 20, None);
         history.session_ended("s1", "viewer disconnected", 30);
         history.close_all("sharing was stopped on this machine", 40);
         let entries = history.recent().entries;
@@ -381,7 +393,7 @@ mod tests {
         let day = 24 * 60 * 60;
         let path = path("expire");
         let mut history = History::load(path.clone(), 0);
-        history.session_started("s1", "203.0.113.24", 0);
+        history.session_started("s1", "203.0.113.24", 0, None);
         history.session_ended("s1", "viewer disconnected", 60);
         history.auth_failed("198.51.100.7", 1, 2 * day);
         assert_eq!(KEEP_FOR_SECS, 30 * day);
@@ -405,7 +417,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 0);
 
         // A session still connected stays, however long ago it began.
-        history.session_started("long", "203.0.113.25", 31 * day);
+        history.session_started("long", "203.0.113.25", 31 * day, None);
         history.expire(90 * day);
         let entries = history.recent().entries;
         assert_eq!(entries.len(), 1);
@@ -417,7 +429,7 @@ mod tests {
     fn old_entries_are_dropped_and_failures_go_before_sessions() {
         let path = path("prune");
         let mut history = History::load(path.clone(), 0);
-        history.session_started("old", "203.0.113.24", 0);
+        history.session_started("old", "203.0.113.24", 0, None);
         history.session_ended("old", "viewer disconnected", 5);
         history.auth_failed("198.51.100.7", 1, KEEP_FOR_SECS);
         assert_eq!(history.recent().entries.len(), 2, "exactly 30 days old is still kept");
@@ -427,7 +439,7 @@ mod tests {
         assert!(entries.iter().all(|e| e.kind == LogKind::AuthFailed), "the session from 30 days ago is gone");
 
         let now = KEEP_FOR_SECS + 10;
-        history.session_started("kept", "203.0.113.24", now);
+        history.session_started("kept", "203.0.113.24", now, None);
         history.session_ended("kept", "viewer disconnected", now + 1);
         for i in 0..(MAX_ENTRIES as u64 * 2) {
             history.auth_failed("198.51.100.7", 5, now + 2 + i);
@@ -448,7 +460,7 @@ mod tests {
     fn long_text_from_the_host_is_cut() {
         let path = path("long");
         let mut history = History::load(path.clone(), 0);
-        history.session_started("s", &"a".repeat(500), 1);
+        history.session_started("s", &"a".repeat(500), 1, None);
         history.session_ended("s", &"r".repeat(500), 2);
         let entry = &history.recent().entries[0];
         assert_eq!(entry.address.chars().count(), LogReply::MAX_TEXT_CHARS);

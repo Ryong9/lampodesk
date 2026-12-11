@@ -51,6 +51,10 @@ pub struct SessionInfo {
 /// A viewer that proved the password and waits for the person at this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentInfo {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previously_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<lampodesk_trust::Device>,
     pub session: String,
     /// The viewer's address as the host sees it; may be a NAT's or a relay's.
     pub address: String,
@@ -167,6 +171,7 @@ pub struct PasswordReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogKind {
+    UpdateRequired,
     /// A viewer proved the password and was connected.
     Session,
     /// A viewer started authenticating and did not prove the password.
@@ -188,6 +193,8 @@ pub enum LogKind {
 /// One line of the connection log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<lampodesk_trust::Device>,
     pub kind: LogKind,
     /// When the attempt was made, in seconds since the Unix epoch.
     pub at_unix: u64,
@@ -240,6 +247,23 @@ impl LogReply {
     pub const SHA256_CHARS: usize = 64;
 }
 
+/// A page fits comfortably within the local control channel's line limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePage {
+    pub own_code: String,
+    pub entries: Vec<lampodesk_trust::Seen>,
+    pub next: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TrustChange {
+    TrustAndAllow { session: String, key: String },
+    Select { keys: Vec<String>, enable_consent: bool },
+    Edit { key: String, name: Option<String> },
+    SetConsent { required: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "req", rename_all = "snake_case")]
 pub enum Request {
@@ -253,6 +277,8 @@ pub enum Request {
     /// Answer to a `consent_request` event.
     AnswerConsent { session: String, allow: bool },
     GetSettings,
+    GetDevices { offset: usize },
+    ChangeTrust { change: TrustChange },
     SetSettings { settings: SettingsPatch },
     /// Replaces the access password: with the given one, or with a generated one when absent.
     SetPassword {
@@ -273,6 +299,8 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    TrustChanged,
+    UpdateRequired,
     State {
         state: AgentState,
         device_id: String,
@@ -506,6 +534,7 @@ mod tests {
     #[test]
     fn log_entries_are_compact_and_tolerate_a_newer_agent() {
         let failed = LogEntry {
+            device: None,
             kind: LogKind::AuthFailed,
             at_unix: 1_795_000_000,
             address: "198.51.100.7".into(),
@@ -559,6 +588,7 @@ mod tests {
     fn a_full_log_reply_fits_in_one_line() {
         let longest = "x".repeat(LogReply::MAX_TEXT_CHARS);
         let entry = LogEntry {
+            device: None,
             kind: LogKind::AuthFailed,
             at_unix: u64::MAX,
             address: longest.clone(),

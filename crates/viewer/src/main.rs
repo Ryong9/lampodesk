@@ -15,6 +15,7 @@ mod session;
 mod shortcuts;
 mod system_keys;
 mod words;
+mod trust;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -51,6 +52,8 @@ struct Cli {
 enum Command {
     /// Print the public signing key for enrolling this viewer with a signaling administrator.
     DevicePublicKey,
+    /// Show this viewer’s device code for comparison with the host consent prompt.
+    DeviceCode,
     /// Connect to a host by its ID.
     Connect {
         /// The host's ID, e.g. 123-456-789.
@@ -67,6 +70,9 @@ enum Command {
         /// Watch only: do not send mouse or keyboard input.
         #[arg(long)]
         view_only: bool,
+        /// Trust the verified host after this connection succeeds.
+        #[arg(long)]
+        trust_pc: bool,
     },
     /// Play a raw .h264 file in a loop. Exercises the decoder and renderer without a network.
     Play {
@@ -103,17 +109,23 @@ fn main() -> Result<()> {
     // A viewer showing a 4K screen uses well under a gigabyte.
     lampodesk_guard::watch("lampodesk-viewer", 3072);
     match cli.command {
-        Command::DevicePublicKey => {
+        Command::DevicePublicKey | Command::DeviceCode => {
             let profile = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
-            println!("{}", lampodesk_core::device::public_key(&profile)?);
+            let key = lampodesk_core::device::public_key(&profile)?;
+            if matches!(cli.command, Command::DeviceCode) {
+                println!("{}", lampodesk_trust::device_code(&key)?);
+            } else {
+                println!("{key}");
+            }
             Ok(())
         }
-        Command::Connect { id, view_only, test_pointer, test_send_file, test_pick } => {
+        Command::Connect { id, view_only, trust_pc, test_pointer, test_send_file, test_pick } => {
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
             lampodesk_core::logging::ended(connect(
                 config_path,
                 id,
                 view_only,
+                trust_pc,
                 test_pointer,
                 test_send_file,
                 test_pick,
@@ -173,6 +185,7 @@ fn connect(
     config_path: PathBuf,
     id: String,
     view_only: bool,
+    trust_pc: bool,
     test_pointer: Option<(f32, f32)>,
     test_send_file: Option<PathBuf>,
     test_pick: bool,
@@ -211,7 +224,7 @@ fn connect(
         let _guard = QuitIfPanicking(ui.clone(), "network session");
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let quit = ui.clone();
-        let params = session::Params { config, device_id, password, view_only };
+        let params = session::Params { config, device_id, password, view_only, trust_pc };
         let result = runtime.block_on(session::run(params, session_shared, ui, units_tx, input_rx));
         // Whatever the reason, the session is over: close the window.
         let _ = quit.send_event(app::UiEvent::Quit(String::new()));

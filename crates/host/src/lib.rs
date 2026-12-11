@@ -41,13 +41,14 @@ pub enum HostEvent {
     /// gave it this one in its place. The host has stopped: whoever runs it writes the id into
     /// the configuration and starts it again.
     IdAssigned(String),
+    UpdateRequired { address: String },
     /// A viewer proved the password and waits for [`Host::answer_consent`]. Only reported when
     /// the configuration asks for consent.
-    ConsentRequested { session: String, address: String, timeout_secs: u32 },
+    ConsentRequested { session: String, address: String, timeout_secs: u32, previously_connected: bool, device: Option<lampodesk_trust::Device> },
     /// That wait is over. `SessionStarted` follows if the viewer was let in.
     ConsentClosed { session: String, outcome: ConsentOutcome },
     /// A viewer proved the password, was let in, and now sees the screen.
-    SessionStarted { session: String, address: String },
+    SessionStarted { session: String, address: String, device: Option<lampodesk_trust::Device> },
     SessionEnded { session: String, reason: String },
     /// A viewer started authenticating and did not prove the password.
     AuthFailed { address: String, recent_failures: u32 },
@@ -108,6 +109,8 @@ impl Host {
     pub fn start(config: Config, options: HostOptions, events: impl Fn(HostEvent) + Send + Sync + 'static) -> Self {
         let (stop, stopping) = watch::channel(false);
         let shared = Arc::new(session::Shared {
+            #[cfg(test)]
+            skip_capture: false,
             config,
             guard: options.guard.unwrap_or_else(AuthGuard::new),
             active: session::ActiveSession::default(),
@@ -116,6 +119,7 @@ impl Host {
             stopping,
             sessions: session::Sessions::default(),
             consents: session::Consents::default(),
+            update_notices: Default::default(),
         });
         let task = tokio::spawn(service::run(shared.clone()));
         Self { shared, stop, task: Some(task) }
@@ -128,8 +132,8 @@ impl Host {
 
     /// Answers a [`HostEvent::ConsentRequested`]. Returns false when that viewer is no longer
     /// waiting: it was answered already, timed out, or left.
-    pub fn answer_consent(&self, session: &str, allow: bool) -> bool {
-        self.shared.consents.answer(session, allow)
+    pub fn answer_consent(&self, session: &str, allow: bool, trust_key: Option<&str>) -> bool {
+        self.shared.consents.answer(session, allow, trust_key)
     }
 
     /// Leaves the signaling server and ends every session. No event is delivered after this

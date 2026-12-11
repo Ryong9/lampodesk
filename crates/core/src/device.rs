@@ -89,6 +89,17 @@ fn stored(profile: &Path) -> Result<Stored> {
     Ok(id)
 }
 
+/// The peer supplies a display label; trust decisions always use the verified full key.
+pub fn computer_name() -> String {
+    let name = gethostname::gethostname().to_string_lossy().into_owned();
+    let mut label = String::new();
+    for c in name.trim().chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        if label.len() + c.len_utf8() > 128 { break; }
+        label.push(c);
+    }
+    if label.trim().is_empty() { std::env::consts::OS.to_string() } else { label }
+}
+
 pub fn public_key(profile: &Path) -> Result<String> {
     Ok(stored(profile)?.public_key)
 }

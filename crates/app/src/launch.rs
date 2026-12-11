@@ -53,10 +53,12 @@ pub enum ViewerEvent {
 
 /// Starts the viewer for one connection and hands it the password on its standard input.
 /// The channel reports progress and ends after both output pipes have drained.
-pub fn start_viewer(device_id: &str, password: &str, view_only: bool) -> Result<mpsc::Receiver<ViewerEvent>> {
+pub fn start_viewer(device_id: &str, password: &str, view_only: bool, trust_pc: bool) -> Result<mpsc::Receiver<ViewerEvent>> {
     let program = sibling("lampodesk-viewer");
     let mut child = in_background(&mut Command::new(&program))
+        .arg("--config").arg(viewer_profile())
         .args(viewer_args(device_id, view_only))
+        .args(trust_pc.then_some("--trust-pc"))
         // The viewer prefers this variable over its input; it must not pick up a stale one.
         .env_remove("LAMPODESK_PASSWORD")
         .env(REPORT_ENV, "1")
@@ -248,10 +250,25 @@ pub fn restart_agent(rights: Rights) -> Result<bool> {
     }
 }
 
-/// Arguments as one Windows command line: each in quotes. A path cannot contain a quote, and
-/// none of these ends in a backslash, the two things that would need more.
+/// Quote arguments for CommandLineToArgvW, including JSON names, quotes and trailing slashes.
 fn command_line(args: &[std::ffi::OsString]) -> String {
-    args.iter().map(|arg| format!("\"{}\"", arg.to_string_lossy())).collect::<Vec<_>>().join(" ")
+    args.iter().map(|arg| {
+        let mut quoted = String::from("\"");
+        let mut slashes = 0;
+        for c in arg.to_string_lossy().chars() {
+            if c == '\\' { slashes += 1; continue; }
+            if c == '"' {
+                quoted.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+            } else {
+                quoted.extend(std::iter::repeat_n('\\', slashes));
+            }
+            slashes = 0;
+            quoted.push(c);
+        }
+        quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+        quoted.push('"');
+        quoted
+    }).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(windows)]
@@ -283,6 +300,31 @@ fn start_elevated(program: &Path, args: &str) -> Result<bool> {
         }
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
         Err(e) => Err(anyhow::anyhow!(e)).with_context(|| format!("starting {} as administrator", program.display())),
+    }
+}
+
+/// Called by the viewer after checking the signature, or by the controller to edit a name.
+pub fn edit_pc(change: lampodesk_trust::pc::Change) -> Result<()> {
+    #[cfg(windows)]
+    if !lampodesk_control::elevated() {
+        let args = ["--apply-pc-trust".into(), serde_json::to_string(&change)?.into()];
+        anyhow::ensure!(run_elevated(&std::env::current_exe()?, &command_line(&args))? == Some(0), "Windows did not apply the trusted PC change");
+        return Ok(());
+    }
+    lampodesk_trust::pc::apply(&viewer_profile(), change)
+}
+
+pub fn viewer_profile() -> PathBuf {
+    AGENT_PLACE.get().and_then(|p| p.config.clone()).unwrap_or_else(lampodesk_trust::pc::default_profile)
+}
+
+/// Repeat only the requested trust change on the service pipe after Windows grants elevation.
+pub fn change_trust(change: &lampodesk_control::TrustChange) -> Result<()> {
+    let args = ["--endpoint".into(), lampodesk_control::service_endpoint().into_os_string(), "ctl".into(), "change-trust".into(), serde_json::to_string(change)?.into()];
+    match run_elevated(&sibling("lampodesk-agent"), &command_line(&args))? {
+        Some(0) => Ok(()),
+        None => anyhow::bail!("Windows administrator approval was cancelled"),
+        Some(_) => anyhow::bail!("the service could not apply the trusted device change"),
     }
 }
 

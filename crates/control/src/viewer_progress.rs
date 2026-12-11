@@ -15,6 +15,7 @@ pub enum ViewerProgress {
     ServerLost,
     AuthFailed,
     WaitingForConsent,
+    HostIdChanged { previous: String, current: String },
     Picture { view_only: bool },
     Interrupted,
     Restored,

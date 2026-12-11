@@ -23,11 +23,12 @@ pub enum BackendEvent {
     /// The signaling server gave this machine another id, and the backend has stopped for it
     /// to be written down and started again.
     IdAssigned(String),
-    SessionStarted { session: String, address: String },
+    UpdateRequired { address: String },
+    SessionStarted { session: String, address: String, device: Option<lampodesk_trust::Device> },
     SessionEnded { session: String, reason: String },
     AuthFailed { address: String, recent_failures: u32 },
     /// A viewer proved the password and waits for `answer_consent`.
-    ConsentRequested { session: String, address: String, timeout_secs: u32 },
+    ConsentRequested { session: String, address: String, timeout_secs: u32, previously_connected: bool, device: Option<lampodesk_trust::Device> },
     /// That wait is over. `SessionStarted` follows if the viewer was let in.
     ConsentClosed { session: String, outcome: ConsentEnd },
     /// The viewer of a session sent a file, or tried to.
@@ -61,7 +62,7 @@ pub trait HostBackend: Send + Sync + 'static {
     fn disconnect(&self, session: Option<&str>);
 
     /// Lets a waiting viewer in, or turns it away. False when it is no longer waiting.
-    fn answer_consent(&self, session: &str, allow: bool) -> bool;
+    fn answer_consent(&self, session: &str, allow: bool, trust_key: Option<&str>) -> bool;
 
     /// How many times a second the display that is shared is refreshed, where that can be told.
     fn display_refresh_hz(&self) -> Option<u32> {
@@ -87,7 +88,7 @@ impl HostBackend for Unsupported {
 
     fn disconnect(&self, _session: Option<&str>) {}
 
-    fn answer_consent(&self, _session: &str, _allow: bool) -> bool {
+    fn answer_consent(&self, _session: &str, _allow: bool, _trust_key: Option<&str>) -> bool {
         false
     }
 }
@@ -149,16 +150,17 @@ impl HostBackend for LocalHost {
                 HostEvent::Registered => BackendEvent::Registered,
                 HostEvent::Reconnecting => BackendEvent::Reconnecting,
                 HostEvent::Refused(reason) => BackendEvent::Refused(reason),
+                HostEvent::UpdateRequired { address } => BackendEvent::UpdateRequired { address },
                 HostEvent::IdAssigned(device_id) => BackendEvent::IdAssigned(device_id),
-                HostEvent::SessionStarted { session, address } => BackendEvent::SessionStarted { session, address },
+                HostEvent::SessionStarted { session, address, device } => BackendEvent::SessionStarted { session, address, device },
                 HostEvent::SessionEnded { session, reason } => BackendEvent::SessionEnded { session, reason },
                 HostEvent::AuthFailed { address, recent_failures } => {
                     BackendEvent::AuthFailed { address, recent_failures }
                 }
                 HostEvent::FileReceived { session, file } => BackendEvent::FileReceived { session, file },
                 HostEvent::FileGiven { session, file } => BackendEvent::FileGiven { session, file },
-                HostEvent::ConsentRequested { session, address, timeout_secs } => {
-                    BackendEvent::ConsentRequested { session, address, timeout_secs }
+                HostEvent::ConsentRequested { session, address, timeout_secs, previously_connected, device } => {
+                    BackendEvent::ConsentRequested { session, address, timeout_secs, previously_connected, device }
                 }
                 HostEvent::ConsentClosed { session, outcome } => BackendEvent::ConsentClosed {
                     session,
@@ -185,9 +187,9 @@ impl HostBackend for LocalHost {
         }
     }
 
-    fn answer_consent(&self, session: &str, allow: bool) -> bool {
+    fn answer_consent(&self, session: &str, allow: bool, trust_key: Option<&str>) -> bool {
         match &*self.running.lock().unwrap() {
-            Some(host) => host.answer_consent(session, allow),
+            Some(host) => host.answer_consent(session, allow, trust_key),
             None => false,
         }
     }
