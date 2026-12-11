@@ -1,5 +1,9 @@
 //! The controller's window.
 
+#[cfg(target_os = "macos")]
+mod login_prompt;
+#[cfg(test)]
+mod test_frame;
 mod trusted_devices;
 
 use std::collections::HashSet;
@@ -190,6 +194,8 @@ pub struct Controller {
     agent_note: Option<Note>,
     /// Whether the agent starts at login, as last read or set.
     autostart: bool,
+    #[cfg(target_os = "macos")]
+    login_prompt: Option<login_prompt::Prompt>,
     /// An agent being started, why, with which rights, and then whether it was (false when the
     /// user said no to Windows' prompt) or why not.
     restart: Option<(Start, launch::Rights, Receiver<Result<bool, String>>)>,
@@ -275,6 +281,8 @@ impl Controller {
             restart_agent: false,
             agent_note: None,
             autostart: autostart::enabled(),
+            #[cfg(target_os = "macos")]
+            login_prompt: None,
             restart: None,
             rights_note: None,
             want_admin: launch::wants_administrator(),
@@ -841,6 +849,10 @@ impl eframe::App for Controller {
         });
 
         self.consent(ui.ctx(), &snapshot);
+        #[cfg(target_os = "macos")]
+        if self.consent_showing.is_none() {
+            self.show_login_prompt(ui.ctx());
+        }
         self.show_toast(ui.ctx());
     }
 }

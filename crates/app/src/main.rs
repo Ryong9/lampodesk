@@ -153,8 +153,15 @@ fn main() -> eframe::Result {
             let lang = ui::install_fonts(&cc.egui_ctx);
             ui::apply_style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
+            // A controller pointed at a test agent should never change the user's login items.
+            #[cfg(target_os = "macos")]
+            let standard_profile = matches!(&endpoint, link::Endpoint::Auto { .. });
             let link = link::Link::start(endpoint, move || ctx.request_repaint());
             let mut controller = ui::Controller::new(link, lang);
+            #[cfg(target_os = "macos")]
+            if standard_profile {
+                controller.offer_login_start(&cc.egui_ctx);
+            }
             controller.install_tray(&cc.egui_ctx);
             Ok(Box::new(controller))
         }),
