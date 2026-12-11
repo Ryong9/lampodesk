@@ -17,6 +17,8 @@ mod service;
 mod session;
 #[cfg(windows)]
 mod user;
+#[cfg(windows)]
+pub use user::is_system;
 
 use std::sync::{Arc, Mutex};
 

@@ -60,6 +60,11 @@ macOS Finder의 정보 창에 버전이 나오려면 앱 번들이 있어야 한
 
 ## 실행
 
+Windows 릴리스에서는 `lampodesk.exe`를 연다. 서비스가 없는 PC의 첫 실행에서 **자동 시작 켜기**를 선택하고
+관리자 승인을 하면 Windows 서비스가 설치된다. **나중에**를 선택하면 설정 › 에이전트에서 켤 수 있다.
+자동 시작 체크는 다음 부팅에 적용된다. 실행 중인 에이전트는 같은 카드의 **끄기**로 중지한다.
+Windows의 단독 호스트 실행과 에이전트 사용자 모드는 디버그 빌드에서만 지원한다.
+
 ```
 lampodesk-signal --local-test                    # 루프백 개발 시험 전용
 lampodesk-host info                              # 이 PC의 ID와 비밀번호
@@ -233,12 +238,12 @@ bash scripts/install-server.sh
 macOS에서는 이 구성(Homebrew의 Caddy, DuckDNS 도메인, 공유기 포트 전달, hosts 항목)으로 맥과 Windows PC가
 서로 접속하는 것을 확인했다(2026-12-07). Windows PC를 서버로 쓰는 경우는 확인하지 않았다.
 
-## 설치 (Windows, 관리자 권한 불필요)
+## Windows 프로그램 파일 설치
 
 ```
 scripts\install.ps1                 # %LOCALAPPDATA%\Programs\lampodesk 에 복사
 scripts\install.ps1 -AddToPath      # 사용자 PATH에 추가
-scripts\install.ps1 -Autostart      # 로그인 시 호스트 자동 시작
+scripts\install.ps1 -Profile debug -Autostart  # 개발용 로그인 자동 시작
 scripts\install.ps1 -Uninstall
 ```
 

@@ -121,6 +121,47 @@ pub fn installed() -> bool {
     state() != State::NotInstalled
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Automatic,
+    Manual,
+}
+
+/// Keep the registration and the machine profile when controlling a running service.
+pub fn manage(action: Action) -> Result<()> {
+    use windows::Win32::System::Services::{SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_START, SERVICE_STOP};
+    let access = match action {
+        Action::Start => SERVICE_START,
+        Action::Stop => SERVICE_STOP,
+        Action::Restart => SERVICE_STOP | SERVICE_START,
+        Action::Automatic | Action::Manual => SERVICE_CHANGE_CONFIG,
+    };
+    let manager = Scm::open(SC_MANAGER_CONNECT)?;
+    let service = manager.service(access | SERVICE_QUERY_STATUS)?;
+    match action {
+        Action::Stop => service.stop(),
+        Action::Start if service.status()?.dwCurrentState == SERVICE_RUNNING => Ok(()),
+        Action::Start => service.start_and_wait(),
+        Action::Restart => {
+            service.stop()?;
+            service.start_and_wait()
+        }
+        Action::Automatic | Action::Manual => {
+            let start = if matches!(action, Action::Automatic) { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+            unsafe {
+                ChangeServiceConfigW(
+                    service.0, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), start,
+                    windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
+                    PCWSTR::null(), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null(),
+                )
+            }.context("changing the Windows service startup type")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Install and uninstall
 

@@ -68,7 +68,7 @@ pub struct Snapshot {
     /// Result of the latest command, until the window takes it.
     pub outcome: Option<Outcome>,
     /// Machine-wide installation state. A fixed endpoint can still use a different agent.
-    pub service_installed: bool,
+    pub service: lampodesk_control::ServiceInfo,
 }
 
 /// Where the agent is looked for.
@@ -84,13 +84,13 @@ pub enum Endpoint {
 
 impl Endpoint {
     /// Where to connect now, and whether Windows has the service installed.
-    fn now(&self) -> (PathBuf, bool) {
-        let installed = lampodesk_control::service_installed();
-        (self.resolve(installed), installed)
+    fn now(&self) -> (PathBuf, lampodesk_control::ServiceInfo) {
+        let service = lampodesk_control::service_info();
+        (self.resolve(service.installed), service)
     }
 
     fn resolve(&self, installed: bool) -> PathBuf {
-        if self.follows_service() && installed {
+        if self.follows_service() && (installed || crate::launch::SERVICE_ONLY) {
             lampodesk_control::service_endpoint()
         } else {
             self.user_path().to_owned()
@@ -121,7 +121,7 @@ impl Link {
     pub fn start(endpoint: Endpoint, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let follows_service = endpoint.follows_service();
         let snapshot = Arc::new(Mutex::new(Snapshot {
-            service_installed: lampodesk_control::service_installed(),
+            service: lampodesk_control::service_info(),
             ..Snapshot::default()
         }));
         let (commands, inbox) = mpsc::unbounded_channel();
@@ -171,9 +171,14 @@ mod endpoint_tests {
     fn only_the_default_window_switches_to_the_installed_service() {
         let user = PathBuf::from("agent.sock");
         let automatic = Endpoint::Auto { user: user.clone() };
-        assert_eq!(automatic.resolve(false), user);
+        let without_service = if crate::launch::SERVICE_ONLY {
+            lampodesk_control::service_endpoint()
+        } else {
+            user.clone()
+        };
+        assert_eq!(automatic.resolve(false), without_service);
         assert_eq!(automatic.resolve(true), lampodesk_control::service_endpoint());
-        assert_eq!(automatic.resolve(false), user);
+        assert_eq!(automatic.resolve(false), without_service);
 
         let preview = Endpoint::Fixed(PathBuf::from("preview.sock"));
         assert!(!preview.follows_service());
@@ -204,21 +209,21 @@ async fn run(
                 update(&shared, &repaint, |s| {
                     s.agent = Some(client.agent.clone());
                     s.problem = None;
-                    s.service_installed = service;
+                    s.service = service;
                 });
-                serve(&client, &shared, &mut inbox, &repaint, REFRESH, &endpoint, service).await;
+                serve(&client, &shared, &mut inbox, &repaint, REFRESH, &endpoint, service.installed).await;
                 update(&shared, &repaint, |s| {
                     *s = Snapshot {
                         problem: Some("the agent went away".into()),
                         outcome: s.outcome.take(),
-                        service_installed: service,
+                        service,
                         ..Snapshot::default()
                     };
                 });
             }
             Err(e) => update(&shared, &repaint, |s| {
                 s.problem = Some(format!("{e:#}"));
-                s.service_installed = service;
+                s.service = service;
             }),
         }
         // Commands given while there is no agent cannot be carried out; say so instead of
@@ -349,11 +354,11 @@ async fn serve(
             }
             _ = tick.tick() => {
                 // A fixed profile keeps its agent across machine-wide service changes.
-                let installed = lampodesk_control::service_installed();
-                if endpoint.follows_service() && installed != service {
+                let current = lampodesk_control::service_info();
+                if endpoint.follows_service() && current.installed != service {
                     return;
                 }
-                shared.lock().unwrap().service_installed = installed;
+                shared.lock().unwrap().service = current;
                 if refresh(client, shared, repaint, Log::Keep).await.is_err() {
                     return;
                 }

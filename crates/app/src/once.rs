@@ -25,6 +25,22 @@ fn place() -> PathBuf {
     lampodesk_control::default_endpoint().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Remember the first-run decision per Windows user, independently of the service profile.
+pub fn service_choice_path() -> PathBuf {
+    place().join("service-choice-seen")
+}
+
+pub fn remember_service_choice(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match File::options().create_new(true).write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// True when a controller of this user's is already up: it has been asked to show its window,
 /// and this one is to end. False for the first, and where the files cannot be made, in which
 /// case this controller simply opens as before.
@@ -87,6 +103,18 @@ pub fn take_request() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_run_choice_survives_another_launch() {
+        let dir = std::env::temp_dir().join(format!("lampodesk-service-choice-{}", std::process::id()));
+        let file = dir.join("service-choice-seen");
+        assert!(!file.exists());
+        remember_service_choice(&file).unwrap();
+        assert!(file.exists());
+        remember_service_choice(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn a_second_start_finds_the_first_and_leaves_its_request() {

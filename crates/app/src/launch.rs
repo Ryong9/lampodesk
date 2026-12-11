@@ -145,6 +145,7 @@ fn agent_args(command: &[&str]) -> Vec<std::ffi::OsString> {
 /// controller closes. Like [`restart_agent`], `Ok(false)` means the user said no to Windows'
 /// prompt for administrator rights and nothing was started; call it off the window's thread.
 pub fn start_agent(rights: Rights) -> Result<bool> {
+    anyhow::ensure!(user_mode(), "Windows hosting requires the lampodesk service");
     match rights {
         Rights::Normal => spawn_agent(&agent_args(&run_args(false))).map(|()| true),
         // Taking over is the same as starting when no agent runs, and settles the one that may
@@ -216,6 +217,9 @@ fn run_args(replace: bool) -> Vec<&'static str> {
 /// instead of the service. macOS has nothing else.
 pub const USER_MODE: &str = "--user-mode";
 
+/// Windows production builds always use the machine service for incoming connections.
+pub const SERVICE_ONLY: bool = cfg!(all(windows, not(debug_assertions)));
+
 static USER_MODE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Sets, once, whether this controller starts and keeps this user's agent.
@@ -226,7 +230,7 @@ pub fn set_user_mode(on: bool) {
 /// Whether this controller starts and keeps this user's agent: always on macOS, on Windows only
 /// when started with [`USER_MODE`]. Otherwise it only installs, removes and talks to the service.
 pub fn user_mode() -> bool {
-    !cfg!(windows) || USER_MODE_ON.get().copied().unwrap_or(false)
+    !cfg!(windows) || (!SERVICE_ONLY && USER_MODE_ON.get().copied().unwrap_or(false))
 }
 
 /// How an agent that takes over from the running one is started.
@@ -243,6 +247,7 @@ pub enum Rights {
 /// call it off the window's thread. `Ok(false)` means the user said no there; nothing was
 /// started and the running agent goes on as it was.
 pub fn restart_agent(rights: Rights) -> Result<bool> {
+    anyhow::ensure!(user_mode(), "Windows hosting requires the lampodesk service");
     let args = agent_args(&run_args(true));
     match rights {
         Rights::Normal => spawn_agent(&args).map(|()| true),
@@ -333,6 +338,10 @@ pub fn change_trust(change: &lampodesk_control::TrustChange) -> Result<()> {
 pub enum ServiceChange {
     Install,
     Uninstall,
+    Start,
+    Stop,
+    Restart,
+    AutoStart(bool),
 }
 
 pub fn open_default_controller() -> Result<()> {
@@ -347,11 +356,17 @@ pub fn change_service(change: ServiceChange) -> Result<bool> {
     if AGENT_PLACE.get().is_some_and(|place| place.config.is_some() || place.endpoint.is_some()) {
         anyhow::bail!("manage the Windows service in the main window");
     }
-    let action = match change {
-        ServiceChange::Install => "install",
-        ServiceChange::Uninstall => "uninstall",
+    let action: &[&str] = match change {
+        ServiceChange::Install => &["install"],
+        ServiceChange::Uninstall => &["uninstall"],
+        ServiceChange::Start => &["manage", "start"],
+        ServiceChange::Stop => &["manage", "stop"],
+        ServiceChange::Restart => &["manage", "restart"],
+        ServiceChange::AutoStart(true) => &["manage", "automatic"],
+        ServiceChange::AutoStart(false) => &["manage", "manual"],
     };
-    let mut args: Vec<std::ffi::OsString> = vec!["service".into(), action.into()];
+    let mut args: Vec<std::ffi::OsString> = vec!["service".into()];
+    args.extend(action.iter().map(std::ffi::OsString::from));
     let attempt = attempt_name();
     args.push("--attempt".into());
     args.push(attempt.clone().into());

@@ -30,6 +30,59 @@ pub fn service_endpoint() -> PathBuf {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceInfo {
+    pub installed: bool,
+    /// None while Windows is starting or stopping the service, or cannot query it.
+    pub running: Option<bool>,
+    /// None when Windows cannot read the startup type.
+    pub automatic: Option<bool>,
+}
+
+#[cfg(not(windows))]
+pub fn service_info() -> ServiceInfo { ServiceInfo::default() }
+
+#[cfg(windows)]
+pub fn service_info() -> ServiceInfo {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+        QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_QUERY_CONFIG,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED,
+    };
+    // An inaccessible service is not an invitation to install over it.
+    let mut info = ServiceInfo { installed: true, ..Default::default() };
+    let Ok(manager) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }) else {
+        return info;
+    };
+    let name = HSTRING::from(SERVICE_NAME);
+    let service = unsafe { OpenServiceW(manager, &name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG) };
+    let _ = unsafe { CloseServiceHandle(manager) };
+    let service = match service {
+        Ok(service) => service,
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return ServiceInfo::default(),
+        Err(_) => return info,
+    };
+    let mut status = SERVICE_STATUS::default();
+    if unsafe { QueryServiceStatus(service, &mut status) }.is_ok() {
+        info.running = match status.dwCurrentState {
+            SERVICE_RUNNING => Some(true),
+            SERVICE_STOPPED => Some(false),
+            _ => None,
+        };
+    }
+    // QueryServiceConfigW returns at most 8 KiB, including the strings following the struct.
+    let mut buffer = [0usize; 8192 / size_of::<usize>()];
+    let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    let mut needed = 0;
+    if unsafe { QueryServiceConfigW(service, Some(config), size_of_val(&buffer) as u32, &mut needed) }.is_ok() {
+        info.automatic = Some(unsafe { (*config).dwStartType } == SERVICE_AUTO_START);
+    }
+    let _ = unsafe { CloseServiceHandle(service) };
+    info
+}
+
 /// Whether the lampodesk Windows service is installed. Its agent is then the one that shares
 /// this PC, and controllers talk to it at [`service_endpoint`]. Any user may ask. Always false
 /// elsewhere.

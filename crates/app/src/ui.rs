@@ -203,6 +203,8 @@ pub struct Controller {
     /// user said no to Windows' prompt) or why not.
     service_change: Option<(launch::ServiceChange, Receiver<Result<bool, String>>)>,
     service_note: Option<Note>,
+    offer_service: bool,
+    offer_icon: Option<egui::TextureHandle>,
 }
 
 /// What an agent is started for. A no to Windows' prompt for administrator rights means
@@ -235,6 +237,8 @@ const COPIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Controller {
     pub fn new(link: Link, lang: Lang) -> Self {
+        let offer_service = launch::SERVICE_ONLY && link.follows_service
+            && !link.snapshot().service.installed && !crate::once::service_choice_path().exists();
         Self {
             link,
             lang,
@@ -277,10 +281,12 @@ impl Controller {
             autostart: autostart::enabled(),
             restart: None,
             rights_note: None,
-            want_admin: launch::wants_administrator(),
+            want_admin: launch::user_mode() && launch::wants_administrator(),
             opened_checked: false,
             service_change: None,
             service_note: None,
+            offer_service,
+            offer_icon: None,
         }
     }
 
@@ -581,7 +587,7 @@ impl Controller {
         }
         // The service starts its own; one of this user's would be a second. Nor while the
         // service is being installed or removed, nor on Windows unless asked for (`--user-mode`).
-        if !launch::user_mode() || (self.link.follows_service && snapshot.service_installed) || self.service_change.is_some() {
+        if !launch::user_mode() || (self.link.follows_service && snapshot.service.installed) || self.service_change.is_some() {
             return;
         }
         // Not known yet: the first attempt to reach it has not come back. Or one is being
@@ -613,6 +619,10 @@ impl Controller {
     /// Starting, ending and restarting the agent, and whether it starts at login. Shown with or
     /// without an agent: this is where one is started.
     fn agent_card(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        if cfg!(windows) && self.link.follows_service && (!launch::user_mode() || snapshot.service.installed) {
+            self.service_card(ui, snapshot);
+            return;
+        }
         card(ui, |ui| {
             ui.label(RichText::new(self.t("에이전트", "Agent")).strong().size(17.0));
             muted(ui, self.t(
@@ -649,7 +659,7 @@ impl Controller {
                 None if !launch::user_mode() && !self.link.follows_service => {
                     muted(ui, self.t("지정한 에이전트에 연결하는 중입니다.", "Connecting to the selected agent."));
                 }
-                None if snapshot.service_installed && self.link.follows_service => {
+                None if snapshot.service.installed && self.link.follows_service => {
                     muted(ui, self.t("서비스 에이전트에 연결하는 중입니다.", "Connecting to the service agent."));
                 }
                 None if !launch::user_mode() => {
@@ -668,7 +678,7 @@ impl Controller {
                 }
             }
             let manages_login = !cfg!(windows) || self.link.follows_service;
-            if autostart::supported() && launch::user_mode() && manages_login && !snapshot.service_installed {
+            if autostart::supported() && launch::user_mode() && manages_login && !snapshot.service.installed {
                 ui.add_space(6.0);
                 let mut on = self.autostart;
                 if check(ui, &mut on, self.t("로그인할 때 에이전트 자동 시작", "Start the agent at login")).changed() {
@@ -848,6 +858,22 @@ impl eframe::App for Controller {
         });
 
         self.consent(ui.ctx(), &snapshot);
+        if self.offer_service {
+            if snapshot.service.installed || self.service_change.is_some() {
+                self.offer_service = false;
+            } else if let Some(choice) = service_offer(ui.ctx(), self.lang, &mut self.offer_icon) {
+                self.offer_service = false;
+                self.offer_icon = None;
+                if let Err(e) = crate::once::remember_service_choice(&crate::once::service_choice_path()) {
+                    log::warn!("could not remember the first-run choice: {e}");
+                }
+                match choice {
+                    ServiceChoice::Enable => self.begin_service_change(launch::ServiceChange::Install, ui.ctx()),
+                    ServiceChoice::Later => self.deferred_service(),
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         self.show_toast(ui.ctx());
     }
 }
@@ -895,6 +921,63 @@ pub(crate) fn primary(text: &str) -> Button<'_> {
 
 pub(crate) fn quiet(text: &str) -> Button<'_> {
     Button::new(text).fill(SURFACE).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 40.0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceChoice {
+    Later,
+    Enable,
+}
+
+fn service_offer(ctx: &egui::Context, lang: Lang, icon: &mut Option<egui::TextureHandle>) -> Option<ServiceChoice> {
+    let icon = icon.get_or_insert_with(|| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([160, 160], &crate::app_icon(160));
+        ctx.load_texture("lampodesk-first-run", image, egui::TextureOptions::LINEAR)
+    });
+    let frame = Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE))
+        .inner_margin(Margin::same(28))
+        .corner_radius(CornerRadius::same(14));
+    let result = egui::Modal::new(egui::Id::unique("service-first-run"))
+        .backdrop_color(Color32::from_rgba_unmultiplied(239, 242, 248, 244))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(412.0);
+            ui.vertical_centered(|ui| {
+                ui.image((icon.id(), Vec2::splat(72.0)));
+                ui.add_space(8.0);
+                ui.label(RichText::new(lang.pick("Windows와 함께 자동 시작", "Start with Windows")).strong().size(21.0));
+                ui.add_space(5.0);
+                ui.label(lang.pick(
+                    "PC를 켤 때마다 에이전트가 자동으로 실행됩니다.",
+                    "Install the Windows service to start the agent whenever this PC starts.",
+                ));
+                ui.label(lang.pick(
+                    "lampodesk 창을 열지 않아도 로그인 전부터\n이 PC로 원격 접속을 받을 수 있습니다.",
+                    "This PC can receive remote connections before sign-in, even when the lampodesk window is closed.",
+                ));
+                ui.add_space(6.0);
+                muted(ui, lang.pick(
+                    "Windows 서비스 설치 시 관리자 승인이 필요합니다.\n나중에 설정 › 에이전트에서 바꿀 수 있습니다.",
+                    "Windows will ask for administrator approval.\nYou can change this later in Settings › Agent.",
+                ));
+            });
+            ui.add_space(15.0);
+            ui.horizontal(|ui| {
+                let size = Vec2::new((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 44.0);
+                let later = ui.add_sized(size, quiet(lang.pick("나중에", "Later")).fill(QUIET_TINT));
+                let enable = ui.add_sized(size, primary(lang.pick("자동 시작 켜기", "Enable auto-start")));
+                if later.clicked() {
+                    Some(ServiceChoice::Later)
+                } else if enable.clicked() {
+                    Some(ServiceChoice::Enable)
+                } else {
+                    None
+                }
+            }).inner
+        });
+    result.inner.or_else(|| result.should_close().then_some(ServiceChoice::Later))
 }
 
 fn show_note(ui: &mut Ui, note: &Option<Note>) {
@@ -1307,12 +1390,16 @@ impl Controller {
             self.agent_card(ui, snapshot);
             return;
         }
-        if self.link.follows_service && snapshot.service_installed {
+        if self.link.follows_service && snapshot.service.installed {
+            if snapshot.service.running == Some(false) {
+                self.service_card(ui, snapshot);
+                return;
+            }
             card(ui, |ui| {
                 ui.label(RichText::new(self.t("서비스의 에이전트에 연결하지 못했습니다", "The service's agent cannot be reached")).strong());
                 ui.label(self.t(
-                    "이 PC는 Windows 서비스가 공유합니다. 서비스가 시작되는 중이면 잠시 뒤 연결됩니다. 계속 연결되지 않으면 서비스 관리자(services.msc)에서 lampodesk 서비스가 실행 중인지 확인하세요.",
-                    "The Windows service shares this machine. If it is starting, this window connects in a moment. If it does not, check in services.msc that the lampodesk service runs.",
+                    "서비스가 시작되면 자동으로 연결됩니다. 계속 연결되지 않으면 설정 › 에이전트에서 서비스 상태를 확인하세요.",
+                    "This window connects when the service starts. If it stays disconnected, check Settings › Agent.",
                 ));
                 if let Some(problem) = &snapshot.problem {
                     muted(ui, problem);
@@ -1324,11 +1411,11 @@ impl Controller {
             card(ui, |ui| {
                 ui.label(RichText::new(self.t("이 PC는 아직 공유되지 않습니다", "This machine is not shared yet")).strong());
                 ui.label(self.t(
-                    "Windows 서비스로 설치하면 이 PC를 공유합니다. 잠금 화면과 로그인 화면도 보이고, 재부팅한 뒤 로그인하기 전에도 접속을 받습니다. 다른 PC로 접속하는 것은 설치하지 않아도 됩니다.",
-                    "Installed as a Windows service, it shares this machine, the lock screen and sign-in included, and takes connections after a restart before anybody signs in. Connecting to another machine works without it.",
+                    "다른 PC로 접속할 수 있습니다. 이 PC로도 접속을 받으려면 설정 › 에이전트에서 자동 시작을 켜세요.",
+                    "You can connect to other PCs. To receive connections here, enable auto-start in Settings › Agent.",
                 ));
                 let busy = self.service_change.is_some();
-                if ui.add_enabled(!busy, primary(self.t("서비스로 설치", "Install the service"))).clicked() {
+                if ui.add_enabled(!busy, primary(self.t("자동 시작 켜기", "Enable auto-start"))).clicked() {
                     self.begin_service_change(launch::ServiceChange::Install, ui.ctx());
                 }
                 if busy {
@@ -1525,7 +1612,7 @@ impl Controller {
             });
             ui.add_space(6.0);
             self.agent_card(ui, snapshot);
-            if cfg!(windows) {
+            if cfg!(windows) && !self.link.follows_service {
                 ui.add_space(6.0);
                 self.service_card(ui, snapshot);
             }
@@ -1640,8 +1727,10 @@ impl Controller {
         self.agent_card(ui, snapshot);
 
         if cfg!(windows) {
-            ui.add_space(6.0);
-            self.service_card(ui, snapshot);
+            if !self.link.follows_service {
+                ui.add_space(6.0);
+                self.service_card(ui, snapshot);
+            }
             // The service's agent runs as SYSTEM: the switch has nothing to say about it.
             if let Some(status) = snapshot.status.as_ref().filter(|s| s.host_supported && !service && launch::user_mode()) {
                 ui.add_space(6.0);
@@ -1653,61 +1742,90 @@ impl Controller {
     /// Installing and removing the Windows service, which shares this PC from Windows' start on,
     /// the lock screen and sign-in included.
     fn service_card(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        use launch::ServiceChange;
         card(ui, |ui| {
             let busy = self.service_change.is_some();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(self.t("Windows 서비스", "Windows service")).strong().size(17.0));
-                if snapshot.service_installed {
-                    pill(ui, self.t("설치됨", "Installed"), ACCENT_TINT, ACCENT_DEEP);
-                } else {
-                    pill(ui, self.t("설치 안 됨", "Not installed"), QUIET_TINT, MUTED);
-                }
-            });
+            let service = snapshot.service;
             if !self.link.follows_service {
-                ui.label(self.t(
-                    "이 창은 별도 에이전트에 연결됩니다. 서비스 설치와 제거는 기본 창에서 관리하세요.",
-                    "This window uses a specific agent. Manage the Windows service in the main window.",
-                ));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.t("Windows 서비스", "Windows service")).strong().size(17.0));
+                    let state = if service.installed { self.t("설치됨", "Installed") } else { self.t("설치 안 됨", "Not installed") };
+                    pill(ui, state, QUIET_TINT, MUTED);
+                });
+                muted(ui, self.t("이 창은 별도의 시험용 에이전트를 사용합니다.", "This window uses a separate test agent."));
                 if ui.add(quiet(self.t("기본 창 열기", "Open main window"))).clicked() {
                     self.service_note = launch::open_default_controller().err().map(|e| Note::bad(format!("{e:#}")));
                 }
                 show_note(ui, &self.service_note);
                 return;
             }
-            if snapshot.service_installed {
-                ui.label(self.t(
-                    "서비스는 Windows가 시작될 때 실행됩니다. 원격 접속 상태는 홈에서 확인하세요.",
-                    "The service starts with Windows. Check Home for the current remote access status.",
-                ));
-                if launch::user_mode() {
-                    muted(ui, self.t(
-                        "제거하면 이 PC의 ID와 비밀번호가 이 사용자의 에이전트로 돌아오고, 에이전트를 이 사용자 권한으로 다시 시작합니다. Windows가 관리자 권한을 한 번 묻습니다.",
-                        "Removing it hands this machine's ID and password back to this user's agent, which starts again with this user's rights. Windows asks once for administrator rights.",
-                    ));
-                } else {
-                    muted(ui, self.t(
-                        "제거하면 이 PC를 더 이상 공유하지 않습니다. ID와 비밀번호는 이 사용자의 설정에 돌려 두어, 다시 설치하면 그대로 씁니다. Windows가 관리자 권한을 한 번 묻습니다.",
-                        "Removed, this machine is no longer shared. Its ID and password are handed back to this user's settings and used again when it is installed again. Windows asks once for administrator rights.",
-                    ));
-                }
-                if ui.add_enabled(!busy, quiet(self.t("서비스 제거", "Remove the service"))).clicked() {
-                    self.begin_service_change(launch::ServiceChange::Uninstall, ui.ctx());
-                }
+
+            ui.label(RichText::new(self.t("에이전트", "Agent")).strong().size(17.0));
+            muted(ui, self.t(
+                "에이전트는 이 PC의 화면을 공유하고 설정을 보관하는 백그라운드 프로그램입니다. 이 창을 닫아도 계속 실행됩니다.",
+                "The agent shares this PC and keeps its settings. It runs in the background even when you close this window.",
+            ));
+            if let Some(agent) = snapshot.agent.as_ref().filter(|a| a.mode == Mode::Service) {
+                ui.label(RichText::new(format!("{} · {}", self.t("실행 중", "Running"), agent.agent_version)).color(GOOD).strong());
             } else {
-                ui.label(self.t(
-                    "설치하면 잠금 화면과 로그인 화면도 원격으로 보고 입력할 수 있고, 재부팅한 뒤 로그인하기 전에도 접속을 받습니다.",
-                    "Installed, it shows the lock screen and sign-in to viewers, who can type there, and takes connections after a restart before anybody signs in.",
-                ));
+                let state = match (service.installed, service.running) {
+                    (false, _) => self.t("설치 안 됨", "Not installed"),
+                    (_, Some(false)) => self.t("꺼짐", "Stopped"),
+                    (_, Some(true)) => self.t("서비스에 연결 중", "Connecting to the service"),
+                    _ => self.t("서비스 상태 확인 중", "Checking service status"),
+                };
+                ui.label(RichText::new(state).color(MUTED).strong());
+            }
+
+            if service.running == Some(true) {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, quiet(self.t("다시 시작", "Restart"))).clicked() {
+                        self.begin_service_change(ServiceChange::Restart, ui.ctx());
+                    }
+                    if ui.add_enabled(!busy, quiet(self.t("끄기", "Stop"))).clicked() {
+                        self.begin_service_change(ServiceChange::Stop, ui.ctx());
+                    }
+                });
                 muted(ui, self.t(
-                    "이 PC의 ID와 비밀번호는 그대로 서비스로 옮겨 갑니다. 서비스는 SYSTEM 권한으로 실행되어, 접속한 뷰어가 로그인 화면과 관리자 권한 창까지 조작할 수 있습니다. Windows가 관리자 권한을 한 번 묻습니다.",
-                    "This machine's ID and password move to the service as they are. The service runs as SYSTEM: a connected viewer can use the sign-in screen and windows opened as administrator. Windows asks once for administrator rights.",
+                    "끄거나 다시 시작하면 접속 중인 뷰어가 끊깁니다. 꺼진 동안에는 원격 접속을 받을 수 없습니다.",
+                    "Stopping or restarting disconnects viewers. This PC cannot receive connections while the agent is stopped.",
                 ));
-                if ui.add_enabled(!busy, primary(self.t("서비스로 설치", "Install the service"))).clicked() {
-                    self.begin_service_change(launch::ServiceChange::Install, ui.ctx());
-                }
+            } else if service.running == Some(false) && ui.add_enabled(!busy, quiet(self.t("시작", "Start"))).clicked() {
+                self.begin_service_change(ServiceChange::Start, ui.ctx());
+            }
+
+            let mut automatic = service.automatic.unwrap_or(false);
+            let ready = !busy && (!service.installed || service.automatic.is_some());
+            let label = self.t("Windows 시작 시 에이전트 자동 시작", "Start the agent with Windows");
+            let changed = ui.add_enabled_ui(ready, |ui| check(ui, &mut automatic, label).changed()).inner;
+            if ready && changed {
+                let change = if service.installed { ServiceChange::AutoStart(automatic) } else { ServiceChange::Install };
+                self.begin_service_change(change, ui.ctx());
+            }
+            muted(ui, if service.installed {
+                self.t(
+                    "켜 두면 다음 부팅부터 로그인 전에도 원격 접속을 받을 수 있습니다. 변경할 때 Windows가 관리자 권한을 요청합니다.",
+                    "When enabled, the agent starts before sign-in on the next boot. Changes require administrator approval.",
+                )
+            } else {
+                self.t(
+                    "켜면 Windows 서비스를 설치합니다. 관리자 승인 후 로그인 화면과 관리자 권한 창에도 원격 접속할 수 있습니다.",
+                    "Enable this to install the Windows service with administrator approval. Viewers can then access the sign-in screen and administrator windows.",
+                )
+            });
+            if service.installed {
+                ui.collapsing(self.t("Windows 서비스 관리", "Manage Windows service"), |ui| {
+                    muted(ui, self.t(
+                        "서비스를 제거하면 이 PC의 공유가 중단됩니다. ID와 설정은 이 사용자의 프로필에 보관됩니다.",
+                        "Removing the service ends sharing. This PC’s ID and settings are kept in your user profile.",
+                    ));
+                    if ui.add_enabled(!busy, quiet(self.t("서비스 제거", "Remove service"))).clicked() {
+                        self.begin_service_change(ServiceChange::Uninstall, ui.ctx());
+                    }
+                });
             }
             if busy {
-                muted(ui, self.t("Windows의 확인과 설치를 기다리는 중입니다.", "Waiting for Windows to confirm, and for the change."));
+                muted(ui, self.t("Windows에서 변경을 처리하고 있습니다.", "Waiting for Windows to apply the change."));
             }
             show_note(ui, &self.service_note);
         });
@@ -1731,6 +1849,14 @@ impl Controller {
         }
     }
 
+    fn deferred_service(&mut self) {
+        let text = self.t(
+            "이 PC로 접속을 받으려면 설정 › 에이전트에서 자동 시작을 켜세요.",
+            "To receive connections on this PC, enable auto-start in Settings › Agent.",
+        );
+        self.toast(text);
+    }
+
     fn watch_service_change(&mut self, ctx: &egui::Context) {
         let Some((change, outcome)) = &self.service_change else { return };
         let change = *change;
@@ -1741,6 +1867,13 @@ impl Controller {
         };
         self.service_change = None;
         match (change, result) {
+            (launch::ServiceChange::Install, Ok(false)) => {
+                self.service_note = Some(Note::bad(self.t(
+                    "설치를 취소했습니다. 설정 › 에이전트에서 다시 시도할 수 있습니다.",
+                    "Installation canceled. Try again in Settings › Agent.",
+                )));
+                self.deferred_service();
+            }
             (_, Ok(false)) => {
                 self.service_note = Some(Note::bad(self.t(
                     "관리자 권한을 받지 못해 아무것도 바꾸지 않았습니다.",
@@ -1758,6 +1891,19 @@ impl Controller {
             }
             (launch::ServiceChange::Uninstall, Ok(true)) => {
                 self.toast(self.t("서비스를 제거했습니다. 이 PC는 더 이상 공유되지 않습니다.", "The service is removed. This machine is no longer shared."));
+            }
+            (change, Ok(true)) => {
+                use launch::ServiceChange;
+                let text = match change {
+                    ServiceChange::Start => self.t("에이전트를 시작했습니다.", "Agent started."),
+                    ServiceChange::Stop => self.t("에이전트를 껐습니다.", "Agent stopped."),
+                    ServiceChange::Restart => self.t("에이전트를 다시 시작했습니다.", "Agent restarted."),
+                    ServiceChange::AutoStart(true) => self.t("자동 시작을 켰습니다.", "Auto-start enabled."),
+                    ServiceChange::AutoStart(false) => self.t("자동 시작을 껐습니다.", "Auto-start disabled."),
+                    _ => unreachable!(),
+                };
+                self.service_note = None;
+                self.toast(text);
             }
             (_, Err(e)) => {
                 log::warn!("changing the service: {e}");
@@ -2351,7 +2497,7 @@ mod tests {
             update_required: false,
             log,
             outcome: None,
-            service_installed: false,
+            service: Default::default(),
         }
     }
 
@@ -2366,13 +2512,46 @@ mod tests {
     }
 
     #[test]
+    fn the_first_run_buttons_return_the_selected_action() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        for (lang, text, choice) in [
+            (Lang::Ko, "나중에", ServiceChoice::Later),
+            (Lang::Ko, "자동 시작 켜기", ServiceChoice::Enable),
+            (Lang::En, "Later", ServiceChoice::Later),
+            (Lang::En, "Enable auto-start", ServiceChoice::Enable),
+        ] {
+            let ctx = egui::Context::default();
+            apply_style(&ctx);
+            let mut icon = None;
+            let mut render = |events| {
+                let mut result = None;
+                let mut frame = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    result = service_offer(ui.ctx(), lang, &mut icon);
+                });
+                frame.textures_delta.clear();
+                (result, frame.shapes)
+            };
+            for _ in 0..3 {
+                assert_eq!(render(vec![]).0, None);
+            }
+            let pos = render(vec![]).1.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).expect("first-run button");
+            let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            render(vec![Event::PointerMoved(pos), click(true)]);
+            assert_eq!(render(vec![click(false)]).0, Some(choice));
+        }
+    }
+
+    #[test]
     fn a_fixed_profile_reports_the_service_but_leaves_changes_to_the_main_window() {
         let path = std::env::temp_dir().join(format!("ldk-service-card-{}", std::process::id()));
         let link = Link::start(crate::link::Endpoint::Fixed(path), || {});
         let mut controller = Controller::new(link, Lang::En);
         let ctx = egui::Context::default();
         for installed in [false, true] {
-            let snapshot = Snapshot { service_installed: installed, ..Snapshot::default() };
+            let snapshot = Snapshot { service: lampodesk_control::ServiceInfo { installed, ..Default::default() }, ..Snapshot::default() };
             let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| controller.service_card(ui, &snapshot));
             frame.textures_delta.clear();
             let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {

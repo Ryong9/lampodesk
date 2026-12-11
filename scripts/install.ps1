@@ -7,7 +7,7 @@
 
     Nothing else is changed unless asked for:
       -AddToPath   adds the install directory to the user PATH
-      -Autostart   starts the host at every login (HKCU Run key)
+      -Autostart   starts a debug host at login (debug builds only)
       -Uninstall   removes the binaries, the PATH entry and the autostart entry
                    (the configuration in %APPDATA%\lampodesk is kept)
 
@@ -16,7 +16,7 @@
 
 .EXAMPLE
     scripts\install.ps1
-    scripts\install.ps1 -AddToPath -Autostart
+    scripts\install.ps1 -AddToPath
     scripts\install.ps1 -Uninstall
 #>
 [CmdletBinding()]
@@ -32,14 +32,14 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $repo "target\$Profile"
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\lampodesk'
-$binaries = 'lampodesk-host.exe', 'lampodesk-viewer.exe', 'lampodesk-signal.exe'
+$binaries = 'lampodesk.exe', 'lampodesk-agent.exe', 'lampodesk-host.exe', 'lampodesk-viewer.exe', 'lampodesk-signal.exe'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'lampodesk-host'
 
 function Stop-Installed {
     # Only processes running from the install directory; a development build stays untouched.
-    Get-Process -Name 'lampodesk-host', 'lampodesk-viewer', 'lampodesk-signal' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($dest, [StringComparison]::OrdinalIgnoreCase) } |
+    Get-Process -Name 'lampodesk', 'lampodesk-agent', 'lampodesk-host', 'lampodesk-viewer', 'lampodesk-signal' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and [IO.Path]::GetDirectoryName($_.Path) -eq $dest } |
         ForEach-Object {
             Write-Host "stopping $($_.ProcessName) (pid $($_.Id))"
             Stop-Process -Id $_.Id -Force -Confirm:$false
@@ -76,6 +76,10 @@ if ($Uninstall) {
     return
 }
 
+if ($Profile -eq 'release' -and $Autostart) {
+    throw 'To receive connections, open lampodesk.exe and choose Enable auto-start. The login option is for debug builds only.'
+}
+
 foreach ($name in $binaries) {
     if (-not (Test-Path (Join-Path $source $name))) {
         throw "$name was not found in $source. Build first: cargo build --$Profile"
@@ -107,6 +111,10 @@ if ($Autostart) {
 
 Write-Host ''
 Write-Host "Installed to $dest"
+if ($Profile -eq 'release') {
+    Write-Host 'Open lampodesk.exe. Choose Enable auto-start to install the Windows service, or Later to decide in Settings > Agent.'
+    return
+}
 Write-Host 'Next steps:'
 Write-Host "  1. Set signal_url in $(Join-Path $env:APPDATA 'lampodesk\config.toml') to your signaling server."
 Write-Host "  2. Show this machine's ID and password:  `"$dest\lampodesk-host.exe`" info"
