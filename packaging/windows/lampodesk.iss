@@ -129,6 +129,29 @@ begin
   RegisterExtraCloseApplicationsResource(True, ExpandConstant('{app}\lampodesk-viewer.exe'));
 end;
 
+function ProgramClosed(const Name: String): Boolean;
+var
+  Target: String;
+  Probe: TFileStream;
+begin
+  Target := ExpandConstant('{app}\') + Name;
+  Result := True;
+  if FileExists(Target) then begin
+    try
+      Probe := TFileStream.Create(Target, fmOpenReadWrite or fmShareExclusive);
+      Probe.Free;
+    except
+      Result := False;
+    end;
+  end;
+end;
+
+procedure RequireClosedPrograms;
+begin
+  while not (ProgramClosed('lampodesk.exe') and ProgramClosed('lampodesk-viewer.exe')) do
+    if SuppressibleMsgBox(CustomMessage('CopyFailed'), mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then Abort;
+end;
+
 procedure ReplaceProgram(const Name, Digest: String);
 var
   Target: String;
@@ -175,9 +198,13 @@ var
   Reason: String;
 begin
   if Step = ssInstall then begin
+    if not ExpectedPaths then begin
+      SuppressibleMsgBox(CustomMessage('WrongPath'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    RequireClosedPrograms;
     { Abort terminates Setup at ssInstall. AfterInstall only reports a callback exception. }
     try
-      if not ExpectedPaths then RaiseException(CustomMessage('WrongPath'));
       ExtractTemporaryFile('lampodesk.exe');
       ExtractTemporaryFile('lampodesk-viewer.exe');
       ExtractTemporaryFile('{#Agent}');
@@ -216,6 +243,7 @@ begin
     SuppressibleMsgBox(CustomMessage('WrongPath'), mbError, MB_OK, IDOK);
     Abort;
   end;
+  RequireClosedPrograms;
   Action := 'remove';
   if not UninstallSilent then
     if MsgBox(CustomMessage('Purge'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
