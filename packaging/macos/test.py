@@ -24,6 +24,8 @@ def smoke(app, home):
     config = home / "Library/Application Support/lampodesk/config.toml"
     config.parent.mkdir(parents=True)
     config.write_text("ice_servers = []\n[host]\nsharing = false\n")
+    legacy = config.with_name("appearance")
+    legacy.write_text("dark")
     endpoint = home / "test.sock"
     env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home))
     env.pop("LAMPODESK_CONTROLLER_ENDPOINT", None)
@@ -45,6 +47,9 @@ def smoke(app, home):
             raise SystemExit("The controller did not start its bundled agent")
         subprocess.run([macos / "lampodesk-viewer", "--config", config, "device-code"],
                        env=env, stdout=subprocess.DEVNULL, check=True, timeout=10)
+        preferences = home / "Library/Preferences/com.lampodesk.app.plist"
+        if legacy.exists() or plistlib.loads(preferences.read_bytes()).get("Appearance") != "dark":
+            raise SystemExit("The controller did not migrate its appearance to the bundle preferences")
     finally:
         if controller.poll() is None:
             controller.terminate()

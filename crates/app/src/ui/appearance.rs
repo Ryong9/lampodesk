@@ -105,10 +105,18 @@ fn path() -> PathBuf {
     lampodesk_control::default_endpoint().with_file_name("appearance")
 }
 
-fn load(path: &Path) -> ThemePreference {
-    match fs::read_to_string(path).as_deref().map(str::trim) {
-        Ok("dark") => ThemePreference::Dark,
-        Ok("light") => ThemePreference::Light,
+fn load(file: &Path) -> ThemePreference {
+    #[cfg(target_os = "macos")]
+    let value = if file == path() {
+        preferences::load_or_migrate(preferences::APPEARANCE, file)
+    } else {
+        fs::read_to_string(file).ok()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let value = fs::read_to_string(file).ok();
+    match value.as_deref().map(str::trim) {
+        Some("dark") => ThemePreference::Dark,
+        Some("light") => ThemePreference::Light,
         _ => ThemePreference::System,
     }
 }
@@ -118,6 +126,10 @@ pub(crate) fn sync_appearance(ctx: &egui::Context) {
 }
 
 fn save(path: &Path, preference: ThemePreference) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if path == self::path() {
+        return preferences::write(preferences::APPEARANCE, preference.name());
+    }
     fs::create_dir_all(path.parent().unwrap())?;
     // The separate device verification window may be reading the same file.
     let temp = path.with_extension("tmp");

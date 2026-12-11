@@ -205,6 +205,15 @@ fn agent_command(args: &[std::ffi::OsString]) -> Command {
 }
 
 #[cfg(target_os = "macos")]
+pub fn open_data_folder() -> Result<()> {
+    let profile = viewer_profile();
+    let dir = profile.parent().context("missing data folder")?;
+    anyhow::ensure!(dir.is_dir(), "the data folder does not exist yet");
+    Command::new("/usr/bin/open").arg(dir).spawn().context("opening the data folder in Finder")?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub fn start_after_screen_recording() -> Result<()> {
     // The previous agent already acknowledged shutdown. Never replace a different
     // agent that may have started on the same socket in the meantime.

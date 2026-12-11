@@ -1,6 +1,8 @@
 //! One startup choice per user. The OS remains the source of truth for the current setting.
 use super::*;
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use std::fs;
 
 pub(super) struct Prompt {
     marker: PathBuf,
@@ -19,7 +21,11 @@ impl Controller {
         let marker = lampodesk_control::default_endpoint().with_file_name("service-choice-seen");
         #[cfg(target_os = "macos")]
         let marker = lampodesk_control::default_endpoint().with_file_name("login-start-answered");
-        if marker.exists() {
+        #[cfg(target_os = "macos")]
+        let answered = preferences::load_or_migrate(preferences::LOGIN_ANSWERED, &marker).as_deref() == Some("1");
+        #[cfg(windows)]
+        let answered = marker.exists();
+        if answered {
             return;
         }
         #[cfg(windows)]
@@ -87,6 +93,14 @@ fn startup_change(service: lampodesk_control::ServiceInfo) -> Option<launch::Ser
     }
 }
 
+#[cfg(target_os = "macos")]
+fn remember(_path: &std::path::Path) {
+    if let Err(error) = preferences::write(preferences::LOGIN_ANSWERED, "1") {
+        log::warn!("could not remember the login prompt choice: {error}");
+    }
+}
+
+#[cfg(windows)]
 fn remember(path: &std::path::Path) {
     let written = fs::create_dir_all(path.parent().unwrap())
         .and_then(|()| fs::File::options().write(true).create_new(true).open(path));
@@ -286,7 +300,12 @@ mod tests {
         c.offer_login_start(&ctx);
         assert!(c.login_prompt.is_none());
 
-        fs::remove_file(&marker).unwrap();
+        let clear_answer = || {
+            let domain = home.join("Library/Preferences/com.lampodesk.app");
+            assert!(std::process::Command::new("/usr/bin/defaults").arg("delete").arg(domain)
+                .arg(preferences::LOGIN_ANSWERED).status().unwrap().success());
+        };
+        clear_answer();
         c.offer_login_start(&ctx);
         ctx.set_theme(egui::Theme::Dark);
         let agents = home.join("Library/LaunchAgents");
@@ -300,7 +319,9 @@ mod tests {
         test_frame::click(&ctx, "자동 시작 켜기", |ui| {
             c.show_login_prompt(ui.ctx())
         });
-        assert!(c.autostart && autostart::enabled() && marker.exists());
+        assert!(c.autostart && autostart::enabled());
+        assert_eq!(preferences::read(preferences::LOGIN_ANSWERED).as_deref(), Some("1"));
+        assert!(!marker.exists());
         assert!(c.login_prompt.is_none());
         let plist = fs::read_to_string(agents.join("com.lampodesk.agent.plist")).unwrap();
         assert!(
@@ -308,12 +329,27 @@ mod tests {
         );
 
         // Existing login items suppress the prompt, even after a manual opt-out.
-        fs::remove_file(&marker).unwrap();
+        clear_answer();
         c.offer_login_start(&ctx);
         assert!(c.login_prompt.is_none());
         autostart::set(false).unwrap();
         c.autostart = autostart::enabled();
         c.offer_login_start(&ctx);
         assert!(c.login_prompt.is_none());
+
+        // Upgrading preserves the previous choice and the appearance in one plist.
+        clear_answer();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"").unwrap();
+        let appearance = marker.with_file_name("appearance");
+        fs::write(&appearance, b"dark").unwrap();
+        c.offer_login_start(&ctx);
+        assert!(c.login_prompt.is_none());
+        sync_appearance(&ctx);
+        assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark);
+        assert!(!marker.exists() && !appearance.exists());
+        assert!(home.join("Library/Preferences/com.lampodesk.app.plist").is_file());
+        assert_eq!(preferences::read(preferences::LOGIN_ANSWERED).as_deref(), Some("1"));
+        assert_eq!(preferences::read(preferences::APPEARANCE).as_deref(), Some("dark"));
     }
 }

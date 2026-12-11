@@ -15,6 +15,8 @@ from signing import APP_ID, sign, verify
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "target" / "macos"
 PROGRAMS = ("lampodesk", "lampodesk-agent", "lampodesk-viewer")
+GUIDE = Path(__file__).with_name("install.html").resolve()
+GUIDE_NAME = "설치와 데이터 관리.html"
 
 
 def run(*args, **kwargs):
@@ -80,6 +82,7 @@ def disk_image(app, version, identity, work):
     contents.mkdir()
     run("/usr/bin/ditto", "--norsrc", app, contents / app.name)
     (contents / "Applications").symlink_to("/Applications")
+    shutil.copyfile(GUIDE, contents / GUIDE_NAME)
     run("/usr/bin/hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname",
         "lampodesk", "-srcfolder", contents, image)
     run("/usr/bin/hdiutil", "verify", image)
@@ -90,6 +93,8 @@ def disk_image(app, version, identity, work):
     try:
         if os.readlink(mount / "Applications") != "/Applications":
             raise SystemExit("Unexpected Applications link")
+        if (mount / GUIDE_NAME).read_bytes() != GUIDE.read_bytes():
+            raise SystemExit("Missing or changed installation guide")
         verify(mount / app.name, identity)
         check_versions(mount / app.name, version)
     finally:

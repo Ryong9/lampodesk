@@ -1,6 +1,8 @@
 //! The controller's window.
 
 mod appearance;
+#[cfg(target_os = "macos")]
+mod preferences;
 #[cfg(any(windows, target_os = "macos"))]
 mod login_prompt;
 #[cfg(test)]
@@ -709,6 +711,19 @@ impl Controller {
             }
             if self.service_change.is_some() {
                 muted(ui, self.t("Windows에서 변경을 처리하고 있습니다.", "Waiting for Windows to apply the change."));
+            }
+            #[cfg(target_os = "macos")]
+            if self.link.follows_service {
+                ui.add_space(6.0);
+                if ui.add(quiet(ui, self.t("데이터 폴더 열기", "Open data folder"))).clicked() {
+                    if let Err(error) = launch::open_data_folder() {
+                        self.agent_note = Some(Note::bad(error.to_string()));
+                    }
+                }
+                muted(ui, self.t(
+                    "설정, 기기 정보, 신뢰 목록과 접속 기록은 ~/Library/Application Support/lampodesk에 저장됩니다.",
+                    "Settings, device identity, trusted devices and history are stored in ~/Library/Application Support/lampodesk.",
+                ));
             }
             show_note(ui, if managed { &self.service_note } else { &self.agent_note });
         });
