@@ -14,6 +14,7 @@ default = ["software-decoder"]
 software-decoder = ["dep:openh264"]
 
 [dependencies]
+lampodesk-trust.workspace = true
 lampodesk-guard.workspace = true
 lampodesk-control.workspace = true
 rpassword = "7"
@@ -26,7 +27,7 @@ bytes.workspace = true
 clap.workspace = true
 log.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 rtc.workspace = true
 webrtc.workspace = true
 winit = "0.30"
@@ -48,6 +49,7 @@ openh264 = { version = "0.9", optional = true }
 lampodesk-icon = { workspace = true, features = ["build"] }
 
 [target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",

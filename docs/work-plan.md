@@ -202,7 +202,7 @@ macOS에서 `cargo test --workspace` 전체 통과. 캡처를 반복해서 시�
 |---|---|---|---|---|
 | 설계 문서 | `docs/protocol-v2.md`. 인증 방식, 메시지, 버전 협상, v1과의 호환 기간 | macOS | `protocol-v2-design` | 대기 |
 | 되돌릴 수 없는 비밀번호 저장 | 설정 파일에서 비밀번호 원문 제거. 방식은 설계에서 결정 | macOS 구현, Windows 확인 | `protocol-v2` | 대기 |
-| 기기 등록 | 등록된 기기만 접속 허용. 등록·해제 화면 포함 | macOS 구현, Windows 확인 | `protocol-v2` | 대기 |
+| 기기 신뢰 | 비밀번호와 기기 서명 확인, 모르는 뷰어의 접속 수락, 신뢰한 호스트의 키 변경 경고. [설계와 검증 범위](trusted-devices-design.md) | macOS 및 로컬 WebRTC 검증 | `codex/trusted-devices` | 구현 완료 · Windows 화면 조작 검증 대기 |
 | 시그널링 단계의 선인증 | 인증 통과 후에만 연결 후보 교환. `docs/signal-hardening.md` "조치 계획"의 4단계 | macOS 구현, Windows 확인 | `protocol-v2` | 대기 |
 
 **완료 기준**

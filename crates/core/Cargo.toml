@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lampodesk-trust.workspace = true
+gethostname = "1.1"
 lampodesk-proto.workspace = true
 lampodesk-enroll.workspace = true
 lampodesk-logging.workspace = true

@@ -308,6 +308,7 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
                 Some(_) => (failed.to_string(), Tone::Bad, size),
             }
         }
+        LogKind::UpdateRequired => (lang.pick("버전 불일치 · 양쪽 앱 업데이트 필요", "Version mismatch · update both apps").into(), Tone::Quiet, dash()),
         LogKind::Other => (lang.pick("기타", "Other").to_string(), Tone::Quiet, dash()),
     };
     // Shown when the pointer rests on the row: why it ended or failed, or what tells this file
@@ -317,6 +318,11 @@ pub fn log_row<Tz: TimeZone>(entry: &LogEntry, now: &DateTime<Tz>, lang: Lang) -
         (None, Some(sha256)) => Some(format!("SHA-256 {sha256}")),
         (None, None) => None,
     };
+    let note = if let Some(device) = &entry.device {
+        let code = lampodesk_trust::device_code(&device.key).unwrap_or_default();
+        let details = format!("{} · {} · {code}", device.name, device.os);
+        Some(match note { Some(reason) => format!("{details}\n{reason}"), None => details })
+    } else { note };
     LogRow { when, address: entry.address.clone(), result, tone, duration, note }
 }
 
@@ -445,6 +451,7 @@ mod tests {
 
     fn entry(kind: LogKind, at_unix: u64) -> LogEntry {
         LogEntry {
+            device: None,
             kind,
             at_unix,
             address: "203.0.113.24".into(),
@@ -693,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_waiting_viewer_is_told_what_it_would_get_and_how_long_is_left() {
-        let request = ConsentInfo { session: "s".into(), address: "203.0.113.24".into(), expires_unix: 1_030 };
+        let request = ConsentInfo { previously_connected: false, device: None, session: "s".into(), address: "203.0.113.24".into(), expires_unix: 1_030 };
         assert_eq!(seconds_left(&request, 1_000), 30);
         assert_eq!(seconds_left(&request, 1_029), 1);
         assert_eq!(seconds_left(&request, 1_100), 0, "never negative once the time has passed");

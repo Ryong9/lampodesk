@@ -15,6 +15,7 @@ pub fn korean() -> bool {
 /// host offers it: an empty name is said as "a file from the remote PC".
 #[derive(Debug, Clone)]
 pub enum Notice {
+    HostIdChanged(String, String),
     Sending(String),
     Sent(String),
     Receiving(String),
@@ -30,6 +31,8 @@ impl Notice {
             (true, false) => "the remote file".to_string(),
         };
         match (self, korean) {
+            (Notice::HostIdChanged(old, new), true) => format!("신뢰하는 PC의 ID 변경 · {old} → {new}"),
+            (Notice::HostIdChanged(old, new), false) => format!("Trusted PC ID changed · {old} → {new}"),
             (Notice::Sending(name), true) => format!("{name} 보내는 중…"),
             (Notice::Sent(name), true) => format!("{name} 보냄"),
             (Notice::Receiving(name), true) => format!("{name} 받는 중…"),

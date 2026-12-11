@@ -52,7 +52,7 @@ pub struct IceServer {
 
 /// Whether `id` can be a device id: what a server may hand out and a viewer may dial.
 pub fn valid_device_id(id: &str) -> bool {
-    (6..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    lampodesk_trust::valid_pc_id(id)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,8 +83,8 @@ pub struct HostConfig {
     pub allow_file_transfer: bool,
     /// Where received files are stored. Empty means the user's Downloads folder.
     pub download_dir: String,
-    /// Ask the person at this machine before letting in a viewer that proved the password. Off
-    /// by default: with it on, nobody can connect while nobody is there to answer.
+    /// Ask the console user before admitting an untrusted viewer with the correct password.
+    /// Trusted viewers still prove their password and device key on every connection.
     pub require_consent: bool,
 }
 
@@ -214,7 +214,7 @@ impl Config {
     }
 
     pub fn default_path() -> PathBuf {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("lampodesk").join("config.toml")
+        lampodesk_trust::pc::default_profile()
     }
 
     pub fn log_dir() -> PathBuf {

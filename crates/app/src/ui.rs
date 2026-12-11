@@ -1,5 +1,7 @@
 //! The controller's window.
 
+mod trusted_devices;
+
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -135,6 +137,10 @@ pub struct Controller {
     // Connecting to another machine.
     peer_id: String,
     peer_password: String,
+    pcs: Result<lampodesk_trust::ViewerPcs, String>,
+    pcs_loaded: std::time::Instant,
+    trust_pc: bool,
+    rename_pc: Option<(String, String)>,
     view_only: bool,
     viewer: Option<Receiver<ViewerEvent>>,
     connection: Connection,
@@ -142,6 +148,8 @@ pub struct Controller {
     // Settings.
     draft: Option<SettingsDraft>,
     settings_note: Option<Note>,
+    device_picker: Option<(bool, HashSet<String>)>,
+    rename_device: Option<(String, String)>,
     new_password: String,
     new_password_again: String,
     /// A connection code being entered. Kept out of sight like a password: whoever reads it
@@ -163,6 +171,7 @@ pub struct Controller {
     /// The request on screen and since when, to keep its buttons from taking a click at once.
     consent_showing: Option<(String, std::time::Instant)>,
     consent_note: Option<Note>,
+    trust_asking: bool,
     /// Who was connected at the last look, to tell when somebody new is. `None` until the agent
     /// has been heard from.
     known_sessions: Option<HashSet<String>>,
@@ -232,12 +241,18 @@ impl Controller {
             page: Page::Home,
             peer_id: String::new(),
             peer_password: String::new(),
+            pcs: lampodesk_trust::pc::list(&launch::viewer_profile()).map_err(|e| e.to_string()),
+            pcs_loaded: std::time::Instant::now(),
+            trust_pc: false,
+            rename_pc: None,
             view_only: false,
             viewer: None,
             connection: Connection::default(),
             connect_note: None,
             draft: None,
             settings_note: None,
+            device_picker: None,
+            rename_device: None,
             new_password: String::new(),
             new_password_again: String::new(),
             connection_code: String::new(),
@@ -250,6 +265,7 @@ impl Controller {
             consent_answered: None,
             consent_showing: None,
             consent_note: None,
+            trust_asking: false,
             known_sessions: None,
             tray: None,
             quitting: false,
@@ -681,6 +697,10 @@ impl Controller {
                 self.consent_answered = None;
                 self.consent_note = Some(Note::bad(message));
             }
+            Outcome::Done(Done::TrustChanged) => {
+                self.settings_note = None;
+                self.toast(self.t("저장했습니다.", "Saved."));
+            }
             Outcome::Done(Done::SettingsSaved) => {
                 self.draft = None;
                 self.settings_note = None;
@@ -736,6 +756,12 @@ impl Controller {
         let Some(viewer) = &self.viewer else { return };
         loop {
             match viewer.try_recv() {
+                Ok(ViewerEvent::Progress(lampodesk_control::viewer_progress::ViewerProgress::HostIdChanged { previous, current })) => {
+                    let title = self.t("신뢰하는 PC의 ID 변경", "Trusted PC ID changed");
+                    let text = format!("{} → {}", model::format_device_id(&previous), model::format_device_id(&current));
+                    notify::show(title, &text);
+                    self.connect_note = Some(Note { good: true, text });
+                }
                 Ok(ViewerEvent::Progress(event)) => self.connection.progress(event),
                 Ok(ViewerEvent::Ended(end)) => {
                     self.connection.ended(end.is_some());
@@ -775,6 +801,9 @@ impl eframe::App for Controller {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.take_outcome();
+        if self.link.take_update_required() {
+            self.toast(self.t("접속 버전이 다릅니다. 양쪽 앱을 업데이트하세요.", "Incompatible connection version. Update both apps."));
+        }
         let snapshot = self.link.snapshot();
 
         Panel::left("nav")
@@ -1277,6 +1306,12 @@ impl Controller {
     fn connect(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.label(RichText::new(self.t("다른 PC로 접속", "Connect to another machine")).strong().size(17.0));
+            if self.pcs_loaded.elapsed() >= std::time::Duration::from_secs(2) {
+                self.pcs = lampodesk_trust::pc::list(&launch::viewer_profile()).map_err(|e| e.to_string());
+                self.pcs_loaded = std::time::Instant::now();
+            }
+            self.trusted_pcs(ui);
+            let previous_id = self.peer_id.clone();
             let entered = ui.columns(2, |cols| {
                 cols[0].label(self.t("상대 PC의 ID", "The other machine's ID"));
                 peer_id_input(&mut cols[0], &mut self.peer_id);
@@ -1286,17 +1321,22 @@ impl Controller {
                 submitted(&cols[1], &password)
             });
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
+            if self.peer_id != previous_id { self.trust_pc = false; }
+            if self.pcs.as_ref().is_ok_and(|p| !p.entries.iter().any(|pc| pc.id == model::normalize_device_id(&self.peer_id))) && model::plausible_device_id(&self.peer_id) {
+                let label = self.t("이 PC를 신뢰", "Trust this PC");
+                ui.checkbox(&mut self.trust_pc, label);
+            }
             let view_only_label = self.t("보기 전용 (마우스와 키보드를 보내지 않음)", "View only (no mouse or keyboard)");
             ui.checkbox(&mut self.view_only, view_only_label);
 
             let busy = self.viewer.is_some();
-            let ready = !busy && model::plausible_device_id(&self.peer_id) && !self.peer_password.is_empty();
+            let ready = self.pcs.is_ok() && !busy && model::plausible_device_id(&self.peer_id) && !self.peer_password.is_empty();
             let caption = if busy { self.t("접속 중…", "In progress…") } else { self.t("접속", "Connect") };
             let clicked = ui.add_enabled(ready, primary(caption)).clicked();
             if clicked || (entered && ready) {
                 let id = model::normalize_device_id(&self.peer_id);
                 self.connection = Connection::begin(model::format_device_id(&id));
-                match launch::start_viewer(&id, &self.peer_password, self.view_only) {
+                match launch::start_viewer(&id, &self.peer_password, self.view_only, self.trust_pc) {
                     Ok(viewer) => {
                         self.viewer = Some(viewer);
                         self.connect_note = None;
@@ -1308,6 +1348,7 @@ impl Controller {
                 }
                 // The password has done its job; do not keep it in the window.
                 self.peer_password.clear();
+                self.trust_pc = false;
             }
         });
     }
@@ -1370,25 +1411,8 @@ impl Controller {
             });
         });
         ui.add_space(6.0);
-        card(ui, |ui| {
-            ui.label(RichText::new(self.t("접속 수락 방식", "Letting a viewer in")).strong().size(17.0));
-            ui.radio_value(
-                &mut draft.require_consent,
-                false,
-                self.t("비밀번호가 맞으면 바로 접속", "Whoever has the password gets in"),
-            );
-            ui.radio_value(
-                &mut draft.require_consent,
-                true,
-                self.t("비밀번호가 맞아도 이 PC에서 수락해야 접속", "The password, and then a yes at this machine"),
-            );
-            if draft.require_consent {
-                muted(ui, self.t(
-                    "요청은 이 창에 뜹니다. 이 창이 닫혀 있거나 30초 안에 답하지 않으면 접속이 거부됩니다.",
-                    "Requests appear in this window. With it closed, or without an answer in 30 seconds, the viewer is refused.",
-                ));
-            }
-        });
+        self.trusted_devices(ui, snapshot, saved);
+        draft.require_consent = saved.require_consent;
         ui.add_space(6.0);
         card(ui, |ui| {
             ui.label(RichText::new(self.t("뷰어에게 허용할 것", "What viewers may do")).strong().size(17.0));
@@ -1847,6 +1871,7 @@ impl Controller {
         // Counted from when this request, not the window, came up: answering one brings the
         // next one up in its place.
         if self.consent_showing.as_ref().map(|(session, _)| session.as_str()) != Some(request.session.as_str()) {
+            self.trust_asking = false;
             self.consent_showing = Some((request.session.clone(), std::time::Instant::now()));
         }
         let armed = self.consent_showing.as_ref().is_some_and(|(_, since)| model::consent_armed(since.elapsed()));
@@ -1869,13 +1894,19 @@ impl Controller {
         if let Some(allow) = answer {
             self.consent_answered = Some(request.session.clone());
             self.consent_note = None;
-            self.link.send(Command::AnswerConsent { session: request.session.clone(), allow });
+            if let Some(device) = request.device.as_ref().filter(|_| allow && self.trust_asking) {
+                self.link.send(Command::ChangeTrust(lampodesk_control::TrustChange::TrustAndAllow {
+                    session: request.session.clone(), key: device.key.clone(),
+                }));
+            } else {
+                self.link.send(Command::AnswerConsent { session: request.session.clone(), allow });
+            }
         }
     }
 
     /// Returns the answer when one of the buttons was pressed.
     fn consent_request(
-        &self,
+        &mut self,
         ui: &mut Ui,
         request: &ConsentInfo,
         settings: Option<&Settings>,
@@ -1895,6 +1926,13 @@ impl Controller {
             ));
         });
 
+        if let Some(device) = &request.device {
+            ui.strong(if request.previously_connected { self.t("신뢰하지 않은 기기", "Untrusted device") } else { self.t("처음 접속하는 기기", "First connection from this device") });
+            ui.label(format!("{} · {}", device.name, device.os));
+            ui.monospace(lampodesk_trust::device_code(&device.key).unwrap_or_default());
+            let label = self.t("이 기기를 신뢰", "Trust this device");
+            ui.checkbox(&mut self.trust_asking, label);
+        }
         if let Some(settings) = settings {
             Frame::new().fill(GROUND).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2085,6 +2123,7 @@ mod tests {
     fn entry(kind: LogKind, seconds_ago: u64) -> LogEntry {
         let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();
         LogEntry {
+            device: None,
             kind,
             at_unix: now - seconds_ago,
             address: "203.0.113.24".into(),
@@ -2116,6 +2155,9 @@ mod tests {
                 elevated: false,
             }),
             settings: None,
+            devices: None,
+            devices_error: None,
+            update_required: false,
             log,
             outcome: None,
             service_installed: false,
@@ -2150,6 +2192,13 @@ mod tests {
                     display_hz: Some(60),
                 });
                 let mut controller = Controller::new(Link::start(crate::link::Endpoint::Fixed(nowhere.clone()), || {}), lang);
+                if enrolled {
+                    let viewer = lampodesk_trust::Device { key: "A".repeat(43), name: "Office".into(), os: "test".into() };
+                    let mut history = lampodesk_trust::HostDevices::default();
+                    history.connected(viewer.clone(), 1, false).unwrap();
+                    snapshot.devices = Some(("6668-7AAD-F862-BD77".into(), history.entries));
+                    controller.device_picker = Some((true, HashSet::from([viewer.key])));
+                }
                 // Half typed, and typed whole: the button is drawn disabled and enabled.
                 for code in ["", "LD1.abc", &format!("LD1.{}", "a".repeat(80))] {
                     controller.connection_code = code.to_string();
@@ -2161,6 +2210,8 @@ mod tests {
                 }
                 // Drawing sends nothing and keeps what was typed.
                 assert_eq!(controller.connection_code.len(), 84);
+                assert_eq!(controller.device_picker.is_some(), enrolled);
+                assert!(!snapshot.settings.as_ref().unwrap().require_consent);
             }
         }
     }
@@ -2170,6 +2221,8 @@ mod tests {
         let nowhere = std::env::temp_dir().join(format!("ldk-ui-consent-{}", std::process::id()));
         let now = u64::try_from(chrono::Local::now().timestamp()).unwrap();
         let request = |session: &str, left: u64| ConsentInfo {
+            previously_connected: false,
+            device: Some(lampodesk_trust::Device { key: "A".repeat(43), name: "Test viewer".into(), os: "test".into() }),
             session: session.into(),
             address: "2001:db8:1f:3a:9abc:def0:1234:5678".into(),
             expires_unix: now + left,

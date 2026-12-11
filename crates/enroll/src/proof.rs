@@ -44,10 +44,27 @@ impl DeviceKey {
     pub fn public(&self) -> String {
         B64.encode(self.0.public_key().as_ref())
     }
+    /// Peer signatures have a domain disjoint from the signaling server's challenge.
+    pub fn sign_peer(&self, transcript: &[u8]) -> Vec<u8> {
+        self.0.sign(&peer_message(transcript)).as_ref().to_vec()
+    }
+    pub fn raw_public(&self) -> &[u8] { self.0.public_key().as_ref() }
     pub fn prove(&self, server: &str, challenge: &str) -> Result<String> {
         let signature = self.0.sign(&message(server, challenge)?);
         Ok(format!("{}.{}", self.public(), B64.encode(signature.as_ref())))
     }
+}
+
+fn peer_message(transcript: &[u8]) -> Vec<u8> {
+    let mut data = b"lampodesk/peer/device-proof/v2\0".to_vec();
+    data.extend_from_slice(transcript);
+    data
+}
+
+pub fn verify_peer(key: &[u8], transcript: &[u8], sig: &[u8]) -> Result<()> {
+    ensure!(key.len() == 32 && sig.len() == 64, "invalid peer device proof length");
+    signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(&peer_message(transcript), sig)
+        .map_err(|_| anyhow::anyhow!("invalid peer device signature"))
 }
 
 pub fn verify<'a>(server: &str, challenge: &str, proof: &'a str) -> Result<&'a str> {

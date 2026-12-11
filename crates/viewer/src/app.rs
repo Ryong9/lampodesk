@@ -732,6 +732,7 @@ impl ApplicationHandler<UiEvent> for App {
             return;
         }
         let attributes = Window::default_attributes()
+            .with_visible(self.options.input.is_none() || self.link == Link::Connected)
             .with_title(format!("lampodesk — {}", self.status))
             .with_window_icon(crate::icon::window_icon(self.link))
             .with_inner_size(PhysicalSize::new(1280u32, 800u32));
@@ -802,6 +803,13 @@ impl ApplicationHandler<UiEvent> for App {
                 if link != self.link {
                     self.link = link;
                     if let Some(window) = &self.window {
+                        if link == Link::Connected {
+                            // Shown only now, so nothing brought it forward when the program
+                            // started: without this it can come up behind the window the
+                            // connection was asked for in, where nothing is drawn to it.
+                            window.set_visible(true);
+                            window.focus_window();
+                        }
                         window.set_window_icon(crate::icon::window_icon(link));
                         #[cfg(target_os = "macos")]
                         crate::icon::show_in_dock(link);

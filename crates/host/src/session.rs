@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use lampodesk_core::auth::{HostAuth, Transcript};
+use lampodesk_core::auth::{HostAuth, Role, Transcript};
 use lampodesk_core::clipboard::ClipboardSync;
 use lampodesk_core::config::Config;
 use lampodesk_core::peer::{self, Bitrates, Peer};
@@ -195,14 +195,49 @@ fn start_auth(
     Ok(Some((state, attempt, proto::AuthChallenge { spake, confirm })))
 }
 
-/// Handles `AuthFinish`: true if the viewer proved the password, in which case the attempt is
-/// refunded. A wrong answer needs no bookkeeping; the attempt was charged when it began.
-fn finish_auth(guard: &AuthGuard, state: &HostAuth, attempt: &Attempt, viewer_confirm: &[u8]) -> bool {
-    let ok = state.verify_viewer(viewer_confirm);
-    if ok {
-        guard.succeeded(attempt);
+/// Refund the attempt only after both password confirmation and the peer signature succeed.
+fn finish_auth(guard: &AuthGuard, state: &HostAuth, attempt: &Attempt, finish: &proto::AuthFinish)
+    -> Result<(lampodesk_core::auth::SessionBinding, lampodesk_trust::Device), &'static str>
+{
+    let binding = state.binding(&finish.confirm).map_err(|_| "wrong password")?;
+    let device = binding.verify(Role::Viewer, finish.device.as_ref()).map_err(|_| "invalid viewer device proof")?;
+    guard.succeeded(attempt);
+    Ok((binding, device))
+}
+
+/// What this host shows of itself to a viewer that proved the password.
+fn host_proof(profile: &std::path::Path, binding: &lampodesk_core::auth::SessionBinding) -> Result<proto::DeviceProof> {
+    let key = lampodesk_core::device::load_key(profile)?;
+    binding.sign(Role::Host, &key, lampodesk_core::device::computer_name(), std::env::consts::OS.into())
+}
+
+/// Whether the device with this key is trusted, and whether it has connected before. A list that
+/// could not be read trusts nobody: where unknown devices need a yes at this machine its user is
+/// asked, and where the password is enough it still is. Refusing everybody instead would leave
+/// an unattended host unreachable over one damaged file.
+fn standing(list: Option<&lampodesk_trust::HostDevices>, key: &str) -> (bool, bool) {
+    match list {
+        Some(list) => (list.trusts(key), list.entries.iter().any(|e| e.device.key == key)),
+        None => (false, false),
     }
-    ok
+}
+
+/// How often at most a viewer of another protocol version is reported.
+const UPDATE_NOTICE_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Lets a report through once per interval.
+#[derive(Default)]
+pub(crate) struct Sparse(Mutex<Option<Instant>>);
+
+impl Sparse {
+    fn due(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap();
+        if last.is_some_and(|at| now.saturating_duration_since(at) < UPDATE_NOTICE_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
 }
 
 /// At most one viewer controls the machine. A newly authenticated viewer takes over from the
@@ -299,12 +334,12 @@ impl Sessions {
 /// Viewers that proved the password and wait for this machine's user to let them in.
 #[derive(Default)]
 pub(crate) struct Consents {
-    waiting: Mutex<HashMap<String, mpsc::UnboundedSender<Event>>>,
+    waiting: Mutex<HashMap<String, (String, mpsc::UnboundedSender<Event>)>>,
 }
 
 impl Consents {
-    fn ask(&self, session: &str, answer_to: mpsc::UnboundedSender<Event>) {
-        self.waiting.lock().unwrap().insert(session.to_string(), answer_to);
+    fn ask(&self, session: &str, key: &str, answer_to: mpsc::UnboundedSender<Event>) {
+        self.waiting.lock().unwrap().insert(session.to_string(), (key.to_owned(), answer_to));
     }
 
     fn done(&self, session: &str) {
@@ -313,9 +348,13 @@ impl Consents {
 
     /// Passes the answer to the waiting session. False when nobody is waiting under that name;
     /// each request can be answered once.
-    pub(crate) fn answer(&self, session: &str, allow: bool) -> bool {
-        match self.waiting.lock().unwrap().remove(session) {
-            Some(waiting) => waiting.send(Event::Consent(allow)).is_ok(),
+    pub(crate) fn answer(&self, session: &str, allow: bool, trust_key: Option<&str>) -> bool {
+        let mut pending = self.waiting.lock().unwrap();
+        if let Some(key) = trust_key {
+            if !allow || pending.get(session).is_none_or(|(waiting_key, _)| waiting_key != key) { return false; }
+        }
+        match pending.remove(session) {
+            Some((_, waiting)) => waiting.send(Event::Consent { allow, trust: trust_key.is_some() }).is_ok(),
             None => false,
         }
     }
@@ -328,6 +367,8 @@ pub(crate) async fn stopped(stopping: &mut watch::Receiver<bool>) {
 }
 
 pub(crate) struct Shared {
+    #[cfg(test)]
+    pub skip_capture: bool,
     pub config: Config,
     pub guard: Arc<AuthGuard>,
     pub active: ActiveSession,
@@ -338,6 +379,8 @@ pub(crate) struct Shared {
     pub stopping: watch::Receiver<bool>,
     pub sessions: Sessions,
     pub consents: Consents,
+    /// When a viewer of another protocol version was last reported.
+    pub update_notices: Sparse,
 }
 
 pub(crate) enum Event {
@@ -352,7 +395,7 @@ pub(crate) enum Event {
     /// The user of this machine copied new text.
     LocalClipboard(String),
     /// Whether the viewer that proved the password is let in.
-    Consent(bool),
+    Consent { allow: bool, trust: bool },
 }
 
 struct Handler {
@@ -446,7 +489,7 @@ enum AuthState {
     AwaitHello,
     AwaitFinish(HostAuth, Attempt),
     /// The password was proven; whether the viewer gets in has not been decided yet.
-    AwaitConsent { address: String },
+    AwaitConsent { address: String, device: lampodesk_trust::Device, host_proof: proto::DeviceProof },
     Authenticated,
 }
 
@@ -700,8 +743,15 @@ pub(crate) async fn run(
                         match (&auth, body) {
                             (AuthState::AwaitHello, Body::AuthHello(hello)) if label == channel::CONTROL => {
                                 if hello.protocol != proto::PROTOCOL_VERSION {
-                                    fail_auth(&control, "incompatible viewer version").await;
-                                    bail!("viewer speaks protocol {} (this host: {})", hello.protocol, proto::PROTOCOL_VERSION);
+                                    // Reached before any password is checked, and not counted
+                                    // by the guard: reported sparsely, so that whoever can reach
+                                    // this host cannot fill its log and its screen with notices.
+                                    if shared.update_notices.due(Instant::now()) {
+                                        let address = viewer_source(&pc).await;
+                                        shared.events.send(HostEvent::UpdateRequired { address });
+                                    }
+                                    fail_auth(&control, proto::UPDATE_REQUIRED).await;
+                                    bail!("{} (viewer {}, host {})", proto::UPDATE_REQUIRED, hello.protocol, proto::PROTOCOL_VERSION);
                                 }
                                 let source = viewer_source(&pc).await;
                                 log::debug!("[{session}] authentication attempt from {source}");
@@ -727,32 +777,47 @@ pub(crate) async fn run(
                                 auth = AuthState::AwaitFinish(state, attempt);
                             }
                             (AuthState::AwaitFinish(state, attempt), Body::AuthFinish(finish)) if label == channel::CONTROL => {
-                                if !finish_auth(&shared.guard, state, attempt, &finish.confirm) {
-                                    fail_auth(&control, "wrong password").await;
-                                    bail!("viewer failed authentication");
-                                }
+                                let (binding, device) = match finish_auth(&shared.guard, state, attempt, &finish) {
+                                    Ok(pair) => pair,
+                                    Err(reason) => { fail_auth(&control, reason).await; bail!("{reason}"); }
+                                };
                                 // The attempt was refunded; from here on it is not a failure.
                                 let address = charged.take().unwrap_or_else(|| UNKNOWN_SOURCE.to_string());
                                 match peer::path(&pc).await {
                                     Some(path) => log::info!("[{session}] viewer authenticated; the connection is {path}"),
                                     None => log::info!("[{session}] viewer authenticated"),
                                 }
-                                if config.host.require_consent {
+                                let profile = config.profile_path.clone().unwrap_or_else(Config::default_path);
+                                let host_proof = match host_proof(&profile, &binding) {
+                                    Ok(proof) => proof,
+                                    Err(e) => {
+                                        fail_auth(&control, "the host could not prove its own device identity").await;
+                                        return Err(e.context("signing this host's device identity"));
+                                    }
+                                };
+                                let viewers = lampodesk_trust::read::<lampodesk_trust::HostDevices>(&profile);
+                                if let Err(e) = &viewers {
+                                    log::warn!("[{session}] the trusted device list cannot be read, so every device is unknown: {e:#}");
+                                }
+                                let (known, previously_connected) = standing(viewers.as_ref().ok(), &device.key);
+                                if config.host.require_consent && !known {
                                     let timeout_secs = CONSENT_TIMEOUT.as_secs() as u32;
-                                    shared.consents.ask(&session, events_tx.clone());
+                                    shared.consents.ask(&session, &device.key, events_tx.clone());
                                     asking = true;
                                     deadline.as_mut().reset(tokio::time::Instant::now() + CONSENT_TIMEOUT);
-                                    peer::send(&control, Body::AuthPending(proto::AuthPending { timeout_secs })).await?;
+                                    peer::send(&control, Body::AuthPending(proto::AuthPending { timeout_secs, device: Some(host_proof.clone()) })).await?;
                                     log::info!("[{session}] asking this machine's user whether to let {address} in");
                                     shared.events.send(HostEvent::ConsentRequested {
                                         session: session.clone(),
                                         address: address.clone(),
                                         timeout_secs,
+                                        previously_connected,
+                                        device: Some(device.clone()),
                                     });
                                 } else {
-                                    let _ = events_tx.send(Event::Consent(true));
+                                    let _ = events_tx.send(Event::Consent { allow: true, trust: false });
                                 }
-                                auth = AuthState::AwaitConsent { address };
+                                auth = AuthState::AwaitConsent { address, device, host_proof };
                             }
                             (AuthState::Authenticated, Body::Clipboard(clip)) if label == channel::CONTROL => {
                                 if let Some(sync) = &clipboard {
@@ -871,9 +936,11 @@ pub(crate) async fn run(
                             _ => {}
                         }
                     }
-                    Event::Consent(allow) => {
-                        let AuthState::AwaitConsent { address } = &auth else { continue };
+                    Event::Consent { allow, trust } => {
+                        let AuthState::AwaitConsent { address, device, host_proof } = &auth else { continue };
                         let address = address.clone();
+                        let device = device.clone();
+                        let host_proof = host_proof.clone();
                         if asking {
                             asking = false;
                             let outcome = if allow { ConsentOutcome::Allowed } else { ConsentOutcome::Declined };
@@ -882,6 +949,23 @@ pub(crate) async fn run(
                         if !allow {
                             fail_auth(&control, "the person at the host declined the connection").await;
                             return Ok("declined at this machine");
+                        }
+                        peer::send(&control, Body::AuthOk(proto::AuthOk {
+                            host_name: host_proof.name.clone(),
+                            os: host_proof.os.clone(),
+                            device: Some(host_proof),
+                        })).await?;
+
+                        // The viewer is in either way: who gets in was decided above. A list that
+                        // cannot be written loses this connection's record, and a trust asked for
+                        // with it; the next connection from this device is asked about again.
+                        {
+                            let profile = config.profile_path.clone().unwrap_or_else(Config::default_path);
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                            if let Err(e) = lampodesk_trust::update(&profile, |l: &mut lampodesk_trust::HostDevices| l.connected(device.clone(), now, trust)) {
+                                let lost = if trust { "this connection and the trust asked for with it were not recorded" } else { "this connection was not recorded" };
+                                log::warn!("[{session}] the trusted device list cannot be written; {lost}: {e:#}");
+                            }
                         }
                         auth = AuthState::Authenticated;
                         let injector = if config.host.allow_input {
@@ -895,12 +979,10 @@ pub(crate) async fn run(
                             _session_power = crate::power::SessionPower::acquire();
                         }
                         started = true;
-                        shared.events.send(HostEvent::SessionStarted { session: session.clone(), address });
-                        peer::send(&control, Body::AuthOk(proto::AuthOk {
-                            host_name: host_name(),
-                            os: std::env::consts::OS.to_string(),
-                        })).await?;
+                        shared.events.send(HostEvent::SessionStarted { session: session.clone(), address, device: Some(device) });
 
+                        #[cfg(test)]
+                        if shared.skip_capture { continue; }
                         if config.host.allow_clipboard {
                             let to_session = events_tx.clone();
                             // Only on the ordinary desktop: not the lock or sign-in screen, which
@@ -1216,12 +1298,6 @@ async fn next_video(frames: &mut Option<mpsc::Receiver<VideoEvent>>) -> VideoEve
     std::future::pending().await
 }
 
-fn host_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "lampodesk host".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1357,7 +1433,11 @@ mod tests {
             let (state, attempt, challenge) =
                 start_auth(&guard, "hunter2", SOURCE, &hello, Ok(transcript())).unwrap().expect("not locked out");
             let confirm = viewer.finish(&challenge.spake, &challenge.confirm, &transcript()).unwrap();
-            assert!(finish_auth(&guard, &state, &attempt, &confirm));
+            let key = lampodesk_core::enroll::proof::DeviceKey::from_seed(&[9; 32]).unwrap();
+            let device = confirm.sign(Role::Viewer, &key, "Test".into(), "test".into()).unwrap();
+            assert!(finish_auth(&guard, &state, &attempt, &proto::AuthFinish {
+                confirm: confirm.confirmation().to_vec(), device: Some(device),
+            }).is_ok());
         }
         assert!(guard.failures.lock().unwrap().is_empty());
     }
@@ -1368,7 +1448,7 @@ mod tests {
         // One wrong answer...
         let (_viewer, hello) = ViewerAuth::start("guess");
         let (state, attempt, _) = start_auth(&guard, "hunter2", SOURCE, &hello, Ok(transcript())).unwrap().unwrap();
-        assert!(!finish_auth(&guard, &state, &attempt, &[0u8; 32]));
+        assert!(finish_auth(&guard, &state, &attempt, &proto::AuthFinish { confirm: vec![0;32], device: None }).is_err());
         // ...and the rest abandoned after the challenge, as a guesser (or the stock viewer on a
         // wrong password) does.
         for _ in 1..AuthGuard::MAX_FAILURES {
@@ -1554,30 +1634,55 @@ mod tests {
         assert!(ended(&b).await);
     }
 
+    #[test]
+    fn an_unreadable_trust_list_makes_every_device_unknown() {
+        let device = lampodesk_trust::Device { key: "A".repeat(43), name: "office".into(), os: "test".into() };
+        let mut list = lampodesk_trust::HostDevices::default();
+        assert_eq!(standing(Some(&list), &device.key), (false, false));
+        list.connected(device.clone(), 1, false).unwrap();
+        assert_eq!(standing(Some(&list), &device.key), (false, true));
+        list.connected(device.clone(), 2, true).unwrap();
+        assert_eq!(standing(Some(&list), &device.key), (true, true));
+        // Nobody is trusted on the word of a file that could not be read.
+        assert_eq!(standing(None, &device.key), (false, false));
+    }
+
+    #[test]
+    fn viewers_of_another_version_are_reported_sparsely() {
+        let notices = Sparse::default();
+        let start = Instant::now();
+        assert!(notices.due(start));
+        assert!(!notices.due(start));
+        assert!(!notices.due(start + UPDATE_NOTICE_EVERY - Duration::from_secs(1)));
+        assert!(notices.due(start + UPDATE_NOTICE_EVERY));
+        assert!(!notices.due(start + UPDATE_NOTICE_EVERY + Duration::from_secs(1)));
+    }
+
     #[tokio::test]
     async fn a_consent_request_is_answered_once_and_only_while_it_waits() {
         let consents = Consents::default();
-        assert!(!consents.answer("nobody", true), "nothing is waiting under that name");
+        assert!(!consents.answer("nobody", true, None), "nothing is waiting under that name");
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        consents.ask("s1", tx);
-        assert!(consents.answer("s1", false));
-        assert!(matches!(rx.recv().await, Some(Event::Consent(false))));
-        assert!(!consents.answer("s1", true), "a second answer changes nothing");
+        consents.ask("s1", "viewer-key", tx);
+        assert!(!consents.answer("s1", true, Some("wrong-key")));
+        assert!(consents.answer("s1", false, None));
+        assert!(matches!(rx.recv().await, Some(Event::Consent { allow: false, trust: false })));
+        assert!(!consents.answer("s1", true, None), "a second answer changes nothing");
         assert!(rx.try_recv().is_err());
 
         // The viewer gave up, or the wait timed out.
         let (tx, mut rx) = mpsc::unbounded_channel();
-        consents.ask("s2", tx);
+        consents.ask("s2", "viewer-key", tx);
         consents.done("s2");
-        assert!(!consents.answer("s2", true));
+        assert!(!consents.answer("s2", true, None));
         assert!(rx.try_recv().is_err());
 
         // The session is gone but was never taken off the list.
         let (tx, rx) = mpsc::unbounded_channel();
-        consents.ask("s3", tx);
+        consents.ask("s3", "viewer-key", tx);
         drop(rx);
-        assert!(!consents.answer("s3", true));
+        assert!(!consents.answer("s3", true, None));
     }
 
     #[tokio::test]
@@ -1628,3 +1733,7 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), ["down", "release", "down", "up", "release"]);
     }
 }
+
+#[cfg(test)]
+#[path = "session_trust_tests.rs"]
+mod trust_tests;

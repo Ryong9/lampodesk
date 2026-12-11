@@ -13,6 +13,7 @@ name = "lampodesk-host"
 path = "src/main.rs"
 
 [dependencies]
+lampodesk-trust.workspace = true
 lampodesk-guard.workspace = true
 lampodesk-proto.workspace = true
 lampodesk-core.workspace = true

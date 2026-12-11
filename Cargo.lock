@@ -2481,6 +2481,7 @@ dependencies = [
  "lampodesk-guard",
  "lampodesk-host",
  "lampodesk-icon",
+ "lampodesk-trust",
  "log",
  "rpassword",
  "serde",
@@ -2500,10 +2501,12 @@ dependencies = [
  "lampodesk-guard",
  "lampodesk-icon",
  "lampodesk-logging",
+ "lampodesk-trust",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "raw-window-handle",
+ "serde_json",
  "tokio",
  "tray-icon",
  "windows",
@@ -2516,6 +2519,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dirs 6.0.0",
+ "lampodesk-trust",
  "libc",
  "log",
  "serde",
@@ -2535,10 +2539,12 @@ dependencies = [
  "bytes",
  "dirs 6.0.0",
  "futures-util",
+ "gethostname",
  "hmac",
  "lampodesk-enroll",
  "lampodesk-logging",
  "lampodesk-proto",
+ "lampodesk-trust",
  "libc",
  "log",
  "rand 0.9.5",
@@ -2593,6 +2599,7 @@ dependencies = [
  "lampodesk-core",
  "lampodesk-guard",
  "lampodesk-proto",
+ "lampodesk-trust",
  "lampodesk-vt",
  "log",
  "objc2 0.6.5",
@@ -2699,6 +2706,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lampodesk-trust"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows",
+]
+
+[[package]]
 name = "lampodesk-viewer"
 version = "0.1.0"
 dependencies = [
@@ -2717,6 +2738,7 @@ dependencies = [
  "lampodesk-guard",
  "lampodesk-icon",
  "lampodesk-proto",
+ "lampodesk-trust",
  "lampodesk-vt",
  "log",
  "objc2 0.6.5",
@@ -2728,6 +2750,7 @@ dependencies = [
  "rfd",
  "rpassword",
  "rtc",
+ "serde_json",
  "sha2",
  "tokio",
  "webrtc",

@@ -17,6 +17,7 @@ pub enum Command {
     SetSharing(bool),
     Disconnect(String),
     SaveSettings(SettingsPatch),
+    ChangeTrust(lampodesk_control::TrustChange),
     /// Replace the access password: with this one, or with a generated one when `None`.
     SetPassword(Option<String>),
     /// Let a waiting viewer in, or turn it away.
@@ -39,6 +40,7 @@ pub enum Done {
     Sharing,
     Disconnected,
     SettingsSaved,
+    TrustChanged,
     ConsentAnswered,
     PasswordChanged,
     /// A connection code was taken; the agent now uses the server it names.
@@ -58,6 +60,9 @@ pub struct Snapshot {
     pub problem: Option<String>,
     pub status: Option<Status>,
     pub settings: Option<Settings>,
+    pub devices: Option<(String, Vec<lampodesk_trust::Seen>)>,
+    pub update_required: bool,
+    pub devices_error: Option<String>,
     /// The connection log. `None` from an agent too old to keep one.
     pub log: Option<LogReply>,
     /// Result of the latest command, until the window takes it.
@@ -125,6 +130,11 @@ impl Link {
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
+    }
+
+    /// Show a protocol mismatch once even when native notifications are unavailable.
+    pub fn take_update_required(&self) -> bool {
+        std::mem::take(&mut self.snapshot.lock().unwrap().update_required)
     }
 
     /// Takes the result of the latest command, if one has arrived.
@@ -207,6 +217,9 @@ enum Log {
 async fn refresh(client: &Client, shared: &Mutex<Snapshot>, repaint: &Repaint, log: Log) -> Result<(), ControlError> {
     let status = client.status().await?;
     let settings = client.settings().await?;
+    let devices = if log == Log::Fetch {
+        Some(client.devices().await)
+    } else { None };
     let log = match log {
         Log::Keep => None,
         Log::Fetch => match client.recent_log().await {
@@ -217,6 +230,12 @@ async fn refresh(client: &Client, shared: &Mutex<Snapshot>, repaint: &Repaint, l
         },
     };
     update(shared, repaint, |s| {
+        if let Some(devices) = devices {
+            match devices {
+                Ok(d) => { s.devices = Some(d); s.devices_error = None; }
+                Err(e) => { s.devices = None; s.devices_error = Some(e.message); }
+            }
+        }
         s.status = Some(status);
         s.settings = Some(settings);
         if let Some(log) = log {
@@ -233,6 +252,15 @@ async fn carry_out(client: &Client, command: Command) -> Result<Done, ControlErr
             .request(lampodesk_control::Request::DisconnectSession { session })
             .await
             .map(|_| Done::Disconnected),
+        Command::ChangeTrust(change) => {
+            let result = client.request(lampodesk_control::Request::ChangeTrust { change: change.clone() }).await;
+            if result.as_ref().is_err_and(|e| e.code == ControlError::NEEDS_ELEVATION) {
+                tokio::task::spawn_blocking(move || crate::launch::change_trust(&change)).await
+                    .map_err(|e| ControlError::new(ControlError::INTERNAL, e.to_string()))?
+                    .map_err(|e| ControlError::new(ControlError::NEEDS_ELEVATION, e.to_string()))?;
+            } else { result?; }
+            Ok(Done::TrustChanged)
+        }
         Command::SaveSettings(patch) => client.set_settings(patch).await.map(|_| Done::SettingsSaved),
         Command::AnswerConsent { session, allow } => client
             .request(lampodesk_control::Request::AnswerConsent { session, allow })
@@ -278,6 +306,10 @@ async fn serve(
         tokio::select! {
             event = events.recv() => {
                 // Events say that something changed; the status says what is true now.
+                if matches!(event, Some(lampodesk_control::Event::UpdateRequired)) {
+                    update(shared, repaint, |s| s.update_required = true);
+                    crate::notify::show("lampodesk", "접속 버전이 다릅니다. 양쪽 앱을 업데이트하세요. / Update both apps.");
+                }
                 if event.is_none() || refresh(client, shared, repaint, Log::Fetch).await.is_err() {
                     return;
                 }

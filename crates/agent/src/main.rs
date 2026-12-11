@@ -59,6 +59,8 @@ enum Command {
 enum Ctl {
     /// Show whether this machine is shared and who is connected.
     Status,
+    #[command(hide = true)]
+    ChangeTrust { change: String },
     /// Start accepting viewers.
     On,
     /// Stop accepting viewers and end every session.
@@ -652,6 +654,10 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
     }
     let client: Client = lampodesk_control::connect(&endpoint).await.context("is the agent running?")?;
     match action {
+        Ctl::ChangeTrust { change } => {
+            anyhow::ensure!(client.agent.mode == lampodesk_control::Mode::Service, "expected the service agent");
+            client.request(lampodesk_control::Request::ChangeTrust { change: serde_json::from_str(&change)? }).await?;
+        }
         Ctl::Status => print_status(&client.status().await?),
         Ctl::On => {
             client.set_sharing(true).await?;
@@ -721,6 +727,7 @@ async fn ctl(endpoint: PathBuf, config_path: PathBuf, action: Ctl) -> Result<()>
                         let sha256 = entry.sha256.as_deref().map(|hash| format!(", sha256 {hash}")).unwrap_or_default();
                         format!("{outcome}: {} bytes, {kind}{sha256}", entry.bytes.unwrap_or(0))
                     }
+                    LogKind::UpdateRequired => "incompatible remote protocol; update both apps".into(),
                     LogKind::Other => "other".to_string(),
                 };
                 let reason = entry.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();

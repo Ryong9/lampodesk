@@ -135,6 +135,20 @@ impl Client {
         self.request(Request::SetSharing { on }).await.map(|_| ())
     }
 
+    pub async fn devices(&self) -> Result<(String, Vec<lampodesk_trust::Seen>), ControlError> {
+        let mut entries = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page: crate::DevicePage = self.call(Request::GetDevices { offset }).await?;
+            entries.extend(page.entries);
+            match page.next {
+                None => return Ok((page.own_code, entries)),
+                Some(next) if next > offset && next == entries.len() => offset = next,
+                _ => return Err(ControlError::new(ControlError::INVALID, "invalid trusted device page")),
+            }
+        }
+    }
+
     pub async fn settings(&self) -> Result<Settings, ControlError> {
         self.call(Request::GetSettings).await
     }

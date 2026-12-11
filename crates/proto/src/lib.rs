@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod h264;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const UPDATE_REQUIRED: &str = "incompatible remote protocol; update both the host and the viewer";
 
 /// Data channel labels. The host creates all of them; the viewer matches on the label.
 pub mod channel {
@@ -185,15 +186,32 @@ pub struct AuthChallenge {
     pub confirm: Vec<u8>,
 }
 
+/// Signed, session-bound peer identity. A missing or malformed proof always fails v2 authentication.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeviceProof {
+    #[prost(bytes = "vec", tag = "1")]
+    pub public_key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub signature: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(string, tag = "4")]
+    pub os: String,
+}
+
 /// viewer → host: the viewer's key confirmation.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AuthFinish {
+    #[prost(message, optional, tag = "2")]
+    pub device: Option<DeviceProof>,
     #[prost(bytes = "vec", tag = "1")]
     pub confirm: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AuthOk {
+    #[prost(message, optional, tag = "3")]
+    pub device: Option<DeviceProof>,
     #[prost(string, tag = "1")]
     pub host_name: String,
     #[prost(string, tag = "2")]
@@ -209,8 +227,10 @@ pub struct AuthFail {
 /// host → viewer: the password was right, and the person at the host is now being asked whether
 /// to let the viewer in. `AuthOk` or `AuthFail` follows. A viewer that does not know this message
 /// ignores it and simply keeps waiting.
-#[derive(Clone, Copy, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct AuthPending {
+    #[prost(message, optional, tag = "2")]
+    pub device: Option<DeviceProof>,
     /// How long the host waits for an answer before it refuses, in seconds.
     #[prost(uint32, tag = "1")]
     pub timeout_secs: u32,
@@ -467,7 +487,7 @@ mod tests {
 
     #[test]
     fn auth_pending_has_its_own_tag_and_old_peers_skip_it() {
-        let pending = Envelope::new(Body::AuthPending(AuthPending { timeout_secs: 30 }));
+        let pending = Envelope::new(Body::AuthPending(AuthPending { timeout_secs: 30, device: None }));
         let bytes = pending.encode_bytes();
         // Field 6, length-delimited: { field 1, varint 30 }.
         assert_eq!(&bytes[..], &[0x32, 0x02, 0x08, 30]);

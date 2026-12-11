@@ -12,6 +12,7 @@ NAT 뒤의 PC를 원격으로 보고 조작하는 원격 데스크톱. Rust, Web
 | `crates/app` | `lampodesk` | 에이전트를 조작하고 다른 PC로 접속하는 컨트롤러 창 |
 | `crates/control` | – | 에이전트와 컨트롤러 사이의 로컬 제어 통로 |
 | `crates/core`, `crates/proto` | – | 공용 코드와 통신 규격 |
+| `crates/trust` | – | 기기 코드 계산과 호스트·뷰어의 로컬 신뢰 목록 |
 | `crates/enroll` | – | 서버의 접근 키를 앱에 전하는 연결 코드와 그 전송 규약 |
 | `crates/vt` | – | macOS VideoToolbox 디코더와 인코더 |
 
@@ -71,6 +72,16 @@ Windows에서 `Ctrl+Alt+Enter`, macOS에서 `Ctrl+Cmd+F`로도 바꾼다. 전체
 [viewer]
 accept_files = true
 ```
+
+## 신뢰하는 기기
+
+호스트와 뷰어를 모두 원격 프로토콜 v2로 업데이트한다. 신뢰한 기기도 접속할 때마다 비밀번호가 필요하다.
+
+- 호스트의 **설정 → 신뢰하는 기기**에서 모르는 기기의 접속을 직접 허용하도록 바꿀 수 있다. 요청에 30초 동안 응답하지 않으면 거절된다. 한 번 허용한 기기는 자동으로 신뢰하지 않는다.
+- 뷰어의 **다른 PC로 접속**에서 **이 PC를 신뢰**를 선택하거나 `lampodesk-viewer connect <ID> --trust-pc`로 접속한다. 저장한 ID에 다른 키가 나타나면 화면을 열기 전에 이전 코드와 현재 코드를 보여 준다.
+- 양쪽 코드를 대조하려면 호스트는 설정 카드를 열고 뷰어는 `lampodesk-viewer device-code`를 실행한다. Windows에서 신뢰 목록을 변경하려면 관리자 확인이 필요하다.
+
+[신뢰하는 기기 설계 및 검증 범위](docs/trusted-devices-design.md)
 
 ## Linux 서버 설치
 

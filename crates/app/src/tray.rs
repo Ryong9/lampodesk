@@ -523,7 +523,7 @@ mod tests {
     fn someone_asking_to_be_let_in_comes_before_everything_else() {
         let mut asking = snapshot(AgentState::InSession);
         asking.status.as_mut().unwrap().consent_requests =
-            vec![ConsentInfo { session: "s9".into(), address: "198.51.100.7".into(), expires_unix: 0 }];
+            vec![ConsentInfo { previously_connected: false, device: None, session: "s9".into(), address: "198.51.100.7".into(), expires_unix: 0 }];
         let model = model_of(&asking, &now(), Lang::Ko);
         assert_eq!((model.mood, model.headline.as_str()), (Mood::Asking, "접속 요청 1건 대기 중"));
         assert_eq!(model.detail.as_deref(), Some("198.51.100.7"));

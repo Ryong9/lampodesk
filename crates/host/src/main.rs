@@ -146,7 +146,7 @@ fn run(config_path: PathBuf, display: usize) -> Result<()> {
     if config.host.require_consent {
         // Refusing is the safe reading of a setting this program cannot honour.
         log::warn!(
-            "the configuration asks for consent at this machine, and lampodesk-host has nobody to ask: every viewer \
+            "unknown devices need consent, and lampodesk-host has nobody to ask: unknown viewers \
              will be refused. Run the agent and its controller instead, or switch the setting off."
         );
     }

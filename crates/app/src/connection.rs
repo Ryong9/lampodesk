@@ -68,6 +68,7 @@ impl Connection {
             }
             ViewerProgress::ServerConnected => self.server = Some(Server::Online),
             ViewerProgress::ServerFailed | ViewerProgress::ServerLost => self.server = Some(Server::Failed),
+            ViewerProgress::HostIdChanged { .. } => {}
             ViewerProgress::WaitingForConsent => self.remote = Remote::Consent,
             ViewerProgress::AuthFailed => self.remote = Remote::AuthFailed,
             ViewerProgress::Picture { view_only } => {
