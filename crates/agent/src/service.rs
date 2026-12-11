@@ -122,6 +122,47 @@ pub fn installed() -> bool {
     state() != State::NotInstalled
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Automatic,
+    Manual,
+}
+
+/// Keep the registration and the machine profile when controlling a running service.
+pub fn manage(action: Action) -> Result<()> {
+    use windows::Win32::System::Services::{SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_START, SERVICE_STOP};
+    let access = match action {
+        Action::Start => SERVICE_START,
+        Action::Stop => SERVICE_STOP,
+        Action::Restart => SERVICE_STOP | SERVICE_START,
+        Action::Automatic | Action::Manual => SERVICE_CHANGE_CONFIG,
+    };
+    let manager = Scm::open(SC_MANAGER_CONNECT)?;
+    let service = manager.service(access | SERVICE_QUERY_STATUS)?;
+    match action {
+        Action::Stop => service.stop(),
+        Action::Start if service.status()?.dwCurrentState == SERVICE_RUNNING => Ok(()),
+        Action::Start => service.start_and_wait(),
+        Action::Restart => {
+            service.stop()?;
+            service.start_and_wait()
+        }
+        Action::Automatic | Action::Manual => {
+            let start = if matches!(action, Action::Automatic) { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+            unsafe {
+                ChangeServiceConfigW(
+                    service.0, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), start,
+                    windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
+                    PCWSTR::null(), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null(),
+                )
+            }.context("changing the Windows service startup type")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Install and uninstall
 
@@ -191,7 +232,7 @@ fn install_service(from: Option<&Path>, packaged: bool) -> Result<()> {
             service.reconfigure(&command)?;
             service
         }
-        None => manager.create(&command)?,
+        None => manager.create(&command, packaged)?,
     };
     service.describe()?;
     service.start_and_wait().context("starting the service")?;
@@ -425,7 +466,7 @@ impl Scm {
         unsafe { OpenServiceW(self.0, &HSTRING::from(NAME), access) }.map(Service)
     }
 
-    fn create(&self, command: &str) -> Result<Service> {
+    fn create(&self, command: &str, packaged: bool) -> Result<Service> {
         unsafe {
             CreateServiceW(
                 self.0,
@@ -433,7 +474,7 @@ impl Scm {
                 &HSTRING::from(DISPLAY_NAME),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                initial_start_type(packaged),
                 SERVICE_ERROR_NORMAL,
                 &HSTRING::from(command),
                 PCWSTR::null(),
@@ -468,7 +509,7 @@ impl Service {
             ChangeServiceConfigW(
                 self.0,
                 ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
-                SERVICE_AUTO_START,
+                windows::Win32::System::Services::SERVICE_START_TYPE(SERVICE_NO_CHANGE),
                 windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
                 &HSTRING::from(command),
                 PCWSTR::null(),
@@ -549,6 +590,18 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = unsafe { CloseServiceHandle(self.0) };
     }
+}
+
+/// Setup starts the service immediately so the controller can configure it. Starting on
+/// future boots is a separate decision, made in the controller. A direct install is opt-in.
+fn initial_start_type(packaged: bool) -> windows::Win32::System::Services::SERVICE_START_TYPE {
+    if packaged { windows::Win32::System::Services::SERVICE_DEMAND_START } else { SERVICE_AUTO_START }
+}
+
+#[test]
+fn initial_service_startup_respects_the_install_path() {
+    assert_eq!(initial_start_type(true), windows::Win32::System::Services::SERVICE_DEMAND_START);
+    assert_eq!(initial_start_type(false), SERVICE_AUTO_START);
 }
 
 // ---------------------------------------------------------------------------------------------

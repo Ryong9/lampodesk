@@ -104,6 +104,13 @@ enum ServiceAction {
         #[arg(value_enum)]
         action: service::installer::Action,
     },
+    /// Start, stop or restart the installed service, or change its startup type.
+    Manage {
+        #[arg(value_enum)]
+        action: service::Action,
+        #[arg(long, hide = true)]
+        attempt: Option<String>,
+    },
     /// Install the service, or bring the installed one up to this program. This PC's ID and
     /// password move to it from the configuration of the agent that shared it until now.
     Install {
@@ -143,10 +150,8 @@ struct RunArgs {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     service: bool,
-    /// Run as this user's agent, with this user's rights, instead of as the service. The lock
-    /// screen and sign-in do not show then. For a PC without administrator rights, and for
-    /// development.
-    #[cfg(windows)]
+    /// Run an isolated per-user agent for development.
+    #[cfg(all(windows, debug_assertions))]
     #[arg(long)]
     user_mode: bool,
 }
@@ -166,6 +171,7 @@ fn main() -> Result<()> {
     }
     #[cfg(windows)]
     if let Command::Run(RunArgs { service: true, .. }) = &command {
+        anyhow::ensure!(lampodesk_host::is_system()?, "only the Windows service can start its agent");
         // SYSTEM's own folders are no place for what an administrator looks into.
         let logs = service::log_dir();
         lampodesk_core::logging::init_with_records("lampodesk-agent", Some(&logs.join("agent-output.log")), &logs);
@@ -201,25 +207,22 @@ fn main() -> Result<()> {
                     args,
                 )));
             }
-            // A PC the service shares has its ID there. A second agent would be a second
-            // registration of the same machine. One given a place of its own may run, for tests.
-            #[cfg(windows)]
-            if !explicit && service::installed() {
-                anyhow::bail!(
-                    "this PC is shared by the lampodesk service; use the controller, or `lampodesk-agent ctl`, which talk to it"
-                );
+            #[cfg(all(windows, not(debug_assertions)))]
+            anyhow::bail!("open lampodesk and install the Windows service to share this PC");
+            #[cfg(any(not(windows), debug_assertions))]
+            {
+                #[cfg(windows)]
+                if !explicit && service::installed() {
+                    anyhow::bail!("this PC is shared by the lampodesk service");
+                }
+                #[cfg(windows)]
+                if !explicit && !args.user_mode {
+                    anyhow::bail!("pass --user-mode to run a Windows development agent");
+                }
+                let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
+                let config_path = cli.config.unwrap_or_else(Config::default_path);
+                lampodesk_core::logging::ended(runtime.block_on(run(config_path, endpoint, args)))
             }
-            // On Windows the service shares the PC. This user's agent runs only when asked for.
-            #[cfg(windows)]
-            if !explicit && !args.user_mode {
-                anyhow::bail!(
-                    "on Windows the lampodesk service shares this PC: install it with `lampodesk-agent service install` as administrator, or pass --user-mode to run this user's agent instead"
-                );
-            }
-            let endpoint = cli.endpoint.unwrap_or_else(lampodesk_control::default_endpoint);
-            let config_path = cli.config.unwrap_or_else(Config::default_path);
-            // Kept in the record if this is how the agent ends: nothing else says why it is gone.
-            lampodesk_core::logging::ended(runtime.block_on(run(config_path, endpoint, args)))
         }
         #[cfg(windows)]
         Command::Service { .. } => unreachable!("handled above"),
@@ -255,6 +258,9 @@ fn service_config_path() -> PathBuf {
 fn service_command(action: ServiceAction) -> Result<()> {
     match action {
         ServiceAction::Package { action } => service::installer::run(action),
+        ServiceAction::Manage { action, attempt } => {
+            record_install("managing the service", attempt.as_deref(), service::manage(action))
+        }
         ServiceAction::Run => {
             let logs = service::log_dir();
             lampodesk_core::logging::init_with_records("lampodesk-service", Some(&logs.join("service-output.log")), &logs);

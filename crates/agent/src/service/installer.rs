@@ -14,7 +14,7 @@ use super::{data_dir, machine_dir, only_administrators_change, program_dir, Scm,
 
 const RETAINED: &str = "retained-by-installer";
 
-/// The service starts with Windows. A first-time user enables sharing from the controller.
+/// On a fresh install, receiving connections and automatic startup are separate opt-ins.
 pub(super) fn new_profile() -> lampodesk_core::config::Config {
     let mut config = lampodesk_core::config::Config::default();
     config.host.sharing = false;
