@@ -62,6 +62,9 @@ macOS 앱 번들의 `Info.plist`에는 `crates/buildinfo`의 릴리스 번호(`C
 
 ## 실행
 
+컨트롤러의 **설정 → 화면 모드**에서 시스템(기본값), 라이트, 다크를 선택할 수 있다.
+선택한 모드는 컨트롤러와 안내창에 바로 적용되고 사용자별로 저장된다. 에이전트가 꺼져 있어도 변경할 수 있다.
+
 ```
 lampodesk-signal --local-test                    # 루프백 개발 시험 전용
 lampodesk-host info                              # 이 PC의 ID와 비밀번호

@@ -14,9 +14,20 @@ struct Warning {
     result: Arc<AtomicI32>,
     lang: Lang,
     first: bool,
+    last_sync: std::time::Instant,
 }
 
 impl eframe::App for Warning {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // This window runs in another process. Follow changes made while it is open.
+        let interval = std::time::Duration::from_millis(400);
+        if self.last_sync.elapsed() >= interval {
+            crate::ui::sync_appearance(ctx);
+            self.last_sync = std::time::Instant::now();
+        }
+        ctx.request_repaint_after(interval.saturating_sub(self.last_sync.elapsed()));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -24,9 +35,10 @@ impl eframe::App for Warning {
 
 impl Warning {
     fn draw(&mut self, ui: &mut egui::Ui) {
-        use crate::ui::{check, muted, primary, quiet, BAD, BAD_TINT, SURFACE};
+        use crate::ui::{check, muted, palette, primary, quiet};
         use egui::{CornerRadius, Frame, Margin, RichText, Vec2};
-        let frame = Frame::new().fill(SURFACE).inner_margin(Margin::same(24));
+        let colors = palette(ui);
+        let frame = Frame::new().fill(colors.surface).inner_margin(Margin::same(24));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let l = self.lang;
             if self.first {
@@ -37,7 +49,7 @@ impl Warning {
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.label(
                 RichText::new(l.pick("신뢰하는 PC와 다른 기기입니다", "This is not the device you trusted"))
-                    .color(BAD)
+                    .color(colors.bad)
                     .strong()
                     .size(18.0),
             );
@@ -50,7 +62,7 @@ impl Warning {
                     "The device code of {id} is not the one you trusted. That is expected if the app was installed again on that PC. If it was not, somebody else may be using this ID."
                 ),
             });
-            Frame::new().fill(BAD_TINT).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            Frame::new().fill(colors.bad_tint).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // In two columns, so that the codes stand one under the other to be compared.
                 egui::Grid::new("codes").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -58,8 +70,8 @@ impl Warning {
                         (l.pick("신뢰한 코드", "Trusted code"), &self.previous),
                         (l.pick("지금 코드", "Code now"), &self.current),
                     ] {
-                        ui.label(RichText::new(what).color(BAD).small());
-                        ui.label(RichText::new(code).color(BAD).monospace());
+                        ui.label(RichText::new(what).color(colors.bad).small());
+                        ui.label(RichText::new(code).color(colors.bad).monospace());
                         ui.end_row();
                     }
                 });
@@ -74,12 +86,12 @@ impl Warning {
             // Stopping is the button at the end and the one Enter presses: going on takes a
             // deliberate click.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let stop = ui.add(primary(l.pick("접속 중단", "Stop connecting")).min_size(Vec2::new(110.0, 40.0)));
+                let stop = ui.add(primary(ui, l.pick("접속 중단", "Stop connecting")).min_size(Vec2::new(110.0, 40.0)));
                 if self.first {
                     stop.request_focus();
                     self.first = false;
                 }
-                let go = ui.add(quiet(l.pick("그래도 접속", "Connect anyway")).min_size(Vec2::new(110.0, 40.0)));
+                let go = ui.add(quiet(ui, l.pick("그래도 접속", "Connect anyway")).min_size(Vec2::new(110.0, 40.0)));
                 if stop.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if go.clicked() {
@@ -142,6 +154,7 @@ pub fn review(args: &[String]) -> i32 {
                 result: decision,
                 lang,
                 first: true,
+                last_sync: std::time::Instant::now(),
             }))
         }),
     )
@@ -160,6 +173,8 @@ mod tests {
     fn escape_and_the_initial_enter_close_without_consent() {
         for key in [egui::Key::Escape, egui::Key::Enter] {
             let ctx = egui::Context::default();
+            crate::ui::apply_style(&ctx);
+            ctx.set_theme(if key == egui::Key::Enter { egui::Theme::Light } else { egui::Theme::Dark });
             let mut warning = Warning {
                 id: "123456789".into(),
                 previous: "old".into(),
@@ -168,6 +183,7 @@ mod tests {
                 result: Arc::new(AtomicI32::new(0)),
                 lang: Lang::En,
                 first: true,
+                last_sync: std::time::Instant::now(),
             };
             ctx.run_ui(Default::default(), |ui| warning.draw(ui))
                 .textures_delta
