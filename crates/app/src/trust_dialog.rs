@@ -24,38 +24,65 @@ impl eframe::App for Warning {
 
 impl Warning {
     fn draw(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().show(ui, |ui| {
+        use crate::ui::{check, muted, primary, quiet, BAD, BAD_TINT, SURFACE};
+        use egui::{CornerRadius, Frame, Margin, RichText, Vec2};
+        let frame = Frame::new().fill(SURFACE).inner_margin(Margin::same(24));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let l = self.lang;
-            ui.heading(l.pick("기기 코드가 바뀌었습니다", "The device code has changed"));
-            ui.label(format!("ID  {}", crate::model::format_device_id(&self.id)));
-            ui.label(l.pick(
-                "다른 PC일 수 있습니다. 상대에게 직접 기기 코드를 확인하세요.",
-                "This could be another PC. Confirm the new device code with its owner.",
-            ));
-            ui.separator();
-            ui.monospace(format!(
-                "{}   {}",
-                l.pick("이전 코드", "Previous code"),
-                self.previous
-            ));
-            ui.monospace(format!(
-                "{}   {}",
-                l.pick("현재 코드", "Current code"),
-                self.current
-            ));
-            ui.checkbox(
-                &mut self.remember,
-                l.pick("지금 기기를 새로 신뢰", "Trust the new device"),
+            if self.first {
+                // The language is known only once the window is up; its title follows it.
+                let title = l.pick("lampodesk · 기기 확인", "lampodesk · Device verification");
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
+            }
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(
+                RichText::new(l.pick("신뢰하는 PC와 다른 기기입니다", "This is not the device you trusted"))
+                    .color(BAD)
+                    .strong()
+                    .size(18.0),
             );
-            ui.horizontal(|ui| {
-                let stop = ui.button(l.pick("접속 중단", "Stop connecting"));
+            let id = crate::model::format_device_id(&self.id);
+            ui.label(match l {
+                Lang::Ko => format!(
+                    "{id}의 기기 코드가 신뢰해 둔 것과 다릅니다. 상대 PC에서 앱을 다시 설치했다면 문제없습니다. 그렇지 않다면 다른 누군가가 이 ID를 쓰고 있을 수 있습니다."
+                ),
+                Lang::En => format!(
+                    "The device code of {id} is not the one you trusted. That is expected if the app was installed again on that PC. If it was not, somebody else may be using this ID."
+                ),
+            });
+            Frame::new().fill(BAD_TINT).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // In two columns, so that the codes stand one under the other to be compared.
+                egui::Grid::new("codes").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    for (what, code) in [
+                        (l.pick("신뢰한 코드", "Trusted code"), &self.previous),
+                        (l.pick("지금 코드", "Code now"), &self.current),
+                    ] {
+                        ui.label(RichText::new(what).color(BAD).small());
+                        ui.label(RichText::new(code).color(BAD).monospace());
+                        ui.end_row();
+                    }
+                });
+            });
+            check(
+                ui,
+                &mut self.remember,
+                l.pick("지금 기기를 새로 신뢰 (신뢰한 코드를 바꿈)", "Trust the device there now (replaces the trusted code)"),
+            );
+            muted(ui, l.pick("확실하지 않으면 접속을 중단하고 상대에게 기기 코드를 확인하세요.", "When unsure, stop and ask the other side for its device code."));
+            ui.add_space(4.0);
+            // Stopping is the button at the end and the one Enter presses: going on takes a
+            // deliberate click.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let stop = ui.add(primary(l.pick("접속 중단", "Stop connecting")).min_size(Vec2::new(110.0, 40.0)));
                 if self.first {
                     stop.request_focus();
                     self.first = false;
                 }
+                let go = ui.add(quiet(l.pick("그래도 접속", "Connect anyway")).min_size(Vec2::new(110.0, 40.0)));
                 if stop.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                } else if ui.button(l.pick("그래도 접속", "Connect anyway")).clicked() {
+                } else if go.clicked() {
                     self.result.store(
                         if self.remember {
                             lampodesk_trust::pc::TRUST_AND_CONTINUE
@@ -93,7 +120,11 @@ pub fn review(args: &[String]) -> i32 {
     let (id, previous, current) = (id.clone(), previous.clone(), current.clone());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480., 252.])
+            // The app's own icon, as the controller's window has.
+            .with_icon(Arc::new(egui::IconData { rgba: crate::app_icon(256), width: 256, height: 256 }))
+            // Tall enough to leave room under the buttons.
+            .with_inner_size([520., 356.])
+            .with_resizable(false)
             .with_always_on_top(),
         ..Default::default()
     };

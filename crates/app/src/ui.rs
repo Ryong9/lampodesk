@@ -21,20 +21,20 @@ use crate::model::{self, Lang, LogFilter, SettingsDraft, Tone};
 use crate::notify;
 use crate::tray::{self, Tray};
 
-const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
-const SURFACE: Color32 = Color32::WHITE;
-const LINE: Color32 = Color32::from_rgb(0xD9, 0xDC, 0xE3);
+pub(crate) const GROUND: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
+pub(crate) const SURFACE: Color32 = Color32::WHITE;
+pub(crate) const LINE: Color32 = Color32::from_rgb(0xD9, 0xDC, 0xE3);
 /// The outline of a field that can be typed into: dark enough to be seen on white (3:1).
 const FIELD_LINE: Color32 = Color32::from_rgb(0x8B, 0x93, 0xA4);
-const INK: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
-const MUTED: Color32 = Color32::from_rgb(0x4B, 0x52, 0x61);
-const ACCENT: Color32 = Color32::from_rgb(0x33, 0x40, 0xB8);
+pub(crate) const INK: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(0x4B, 0x52, 0x61);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(0x33, 0x40, 0xB8);
 const ACCENT_TINT: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xFB);
 const ACCENT_DEEP: Color32 = Color32::from_rgb(0x23, 0x2C, 0x85);
 const GOOD: Color32 = Color32::from_rgb(0x0B, 0x6B, 0x4F);
 const GOOD_TINT: Color32 = Color32::from_rgb(0xE6, 0xF4, 0xEE);
-const BAD: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
-const BAD_TINT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xE8);
+pub(crate) const BAD: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
+pub(crate) const BAD_TINT: Color32 = Color32::from_rgb(0xFB, 0xEA, 0xE8);
 const QUIET_TINT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF2);
 const TRACK_OFF: Color32 = Color32::from_rgb(0x6B, 0x72, 0x83);
 const WARN: Color32 = Color32::from_rgb(0x6B, 0x42, 0x00);
@@ -552,7 +552,12 @@ impl Controller {
             .show(ctx, |ui| {
                 ui.set_opacity(opacity);
                 Frame::new().fill(INK).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
-                    ui.label(RichText::new(format!("✔  {text}")).color(Color32::WHITE));
+                    // The check is drawn: as a sign in the text it was an empty box on Windows.
+                    ui.horizontal(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        paint_check(ui.painter(), mark, Stroke::new(2.0, Color32::WHITE));
+                        ui.label(RichText::new(text).color(Color32::WHITE));
+                    });
                 });
             });
         // Drawn again to fade it, and to take it away.
@@ -656,7 +661,7 @@ impl Controller {
             if autostart::supported() && launch::user_mode() && !snapshot.service_installed {
                 ui.add_space(6.0);
                 let mut on = self.autostart;
-                if ui.checkbox(&mut on, self.t("로그인할 때 에이전트 자동 시작", "Start the agent at login")).changed() {
+                if check(ui, &mut on, self.t("로그인할 때 에이전트 자동 시작", "Start the agent at login")).changed() {
                     match autostart::set(on) {
                         Ok(()) => {
                             self.autostart = on;
@@ -764,6 +769,9 @@ impl Controller {
                 }
                 Ok(ViewerEvent::Progress(event)) => self.connection.progress(event),
                 Ok(ViewerEvent::Ended(end)) => {
+                    if end.is_none() {
+                        self.trust_pc = false;
+                    }
                     self.connection.ended(end.is_some());
                     self.connect_note = end.map(Note::bad);
                     break;
@@ -867,7 +875,7 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, ink: Color32) {
     });
 }
 
-fn primary(text: &str) -> Button<'_> {
+pub(crate) fn primary(text: &str) -> Button<'_> {
     Button::new(RichText::new(text).color(Color32::WHITE).strong())
         .fill(ACCENT)
         .stroke(Stroke::NONE)
@@ -875,7 +883,7 @@ fn primary(text: &str) -> Button<'_> {
         .min_size(Vec2::new(0.0, 40.0))
 }
 
-fn quiet(text: &str) -> Button<'_> {
+pub(crate) fn quiet(text: &str) -> Button<'_> {
     Button::new(text).fill(SURFACE).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 40.0))
 }
 
@@ -888,8 +896,110 @@ fn show_note(ui: &mut Ui, note: &Option<Note>) {
     }
 }
 
-fn muted(ui: &mut Ui, text: &str) {
+pub(crate) fn muted(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED).small());
+}
+
+/// The side of a checkbox's box and the width of a radio button's circle.
+const TOGGLE_SIDE: f32 = 18.0;
+
+/// A check mark drawn as two strokes inside `rect`. Painted, not typed: the check signs are
+/// in neither the bundled font nor Windows' Korean font, and came out as an empty box there.
+fn paint_check(painter: &egui::Painter, rect: egui::Rect, stroke: Stroke) {
+    let at = |x: f32, y: f32| rect.min + Vec2::new(rect.width() * x, rect.height() * y);
+    painter.line(vec![at(0.24, 0.53), at(0.43, 0.71), at(0.77, 0.31)], stroke);
+}
+
+/// Paints the box of a checkbox or the circle of a radio button. On is the accent filling it
+/// with a white mark inside, a check or a dot; off is an empty outline. The marks are drawn
+/// here and not taken from a font, so they look the same on every system.
+fn paint_toggle(ui: &Ui, rect: egui::Rect, on: bool, round: bool, response: &egui::Response) {
+    let radius = if round { rect.width() / 2.0 } else { 4.0 };
+    let (fill, line) = match (on, ui.is_enabled()) {
+        (true, true) if response.hovered() => (ACCENT_DEEP, ACCENT_DEEP),
+        (true, true) => (ACCENT, ACCENT),
+        (true, false) => (FIELD_LINE, FIELD_LINE),
+        (false, true) if response.hovered() => (SURFACE, MUTED),
+        (false, true) => (SURFACE, FIELD_LINE),
+        (false, false) => (GROUND, LINE),
+    };
+    ui.painter().rect(rect, radius, fill, Stroke::new(1.5, line), egui::StrokeKind::Inside);
+    if on && round {
+        ui.painter().circle_filled(rect.center(), rect.width() * 0.2, Color32::WHITE);
+    } else if on {
+        paint_check(ui.painter(), rect, Stroke::new(2.0, Color32::WHITE));
+    }
+    if response.has_focus() {
+        // Reached with the keyboard: a ring around it, as the fields have.
+        ui.painter().rect_stroke(rect.expand(3.0), radius + 3.0, Stroke::new(2.0, ACCENT.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+    }
+}
+
+/// A checkbox or a radio button with its label. The whole row takes the click, and Space or
+/// Enter while it has the keyboard.
+fn toggle(ui: &mut Ui, on: bool, round: bool, label: &str) -> egui::Response {
+    let gap = 8.0;
+    let enabled = ui.is_enabled();
+    let ink = if enabled { INK } else { MUTED };
+    let wrap = (ui.available_width() - TOGGLE_SIDE - gap).max(40.0);
+    let galley = egui::WidgetText::from(label).into_galley(ui, Some(egui::TextWrapMode::Wrap), wrap, TextStyle::Body);
+    let line = ui.text_style_height(&TextStyle::Body);
+    let size = Vec2::new(TOGGLE_SIDE + gap + galley.size().x, galley.size().y.max(26.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let role = if round { egui::Role::RadioButton } else { egui::Role::CheckBox };
+    response.widget_info(|| egui::WidgetInfo::selected(role, enabled, on, label));
+    if ui.is_rect_visible(rect) {
+        let top = rect.top() + (size.y - galley.size().y) / 2.0;
+        let mark = egui::Rect::from_min_size(egui::pos2(rect.left(), top + (line - TOGGLE_SIDE) / 2.0), Vec2::splat(TOGGLE_SIDE));
+        paint_toggle(ui, mark, on, round, &response);
+        ui.painter().galley(egui::pos2(rect.left() + TOGGLE_SIDE + gap, top), galley, ink);
+    }
+    response
+}
+
+/// A checkbox: the accent with a white check when on. `changed()` on the response says it was
+/// toggled.
+pub(crate) fn check(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
+    let mut response = toggle(ui, *on, false, label);
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+}
+
+/// One of a set of radio buttons: the accent with a white dot when it is the one chosen.
+/// `clicked()` on the response says it was picked.
+fn radio(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    toggle(ui, selected, true, label)
+}
+
+/// A thin line across, between the rows of a list.
+fn rule(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, LINE));
+}
+
+/// How a device's own word for its system is shown.
+fn os_name(os: &str) -> &str {
+    match os {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+/// What is known of a device, in three lines: its name, what it says of itself, and the code
+/// that tells its key from every other. `room` is left free at the right for the row's buttons.
+fn device_block(ui: &mut Ui, name: &str, detail: &str, code: &str, room: f32) {
+    ui.vertical(|ui| {
+        ui.set_max_width((ui.available_width() - room).max(120.0));
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+        ui.add(egui::Label::new(RichText::new(detail).color(MUTED).small()).truncate());
+        ui.label(RichText::new(code).monospace().size(12.5).color(MUTED));
+    });
 }
 
 /// An on/off switch. Returns true when it was clicked.
@@ -1097,9 +1207,14 @@ impl Controller {
         let outgoing = &self.connection;
         let same_server = agent_authority.is_none_or(|a| a == outgoing.authority);
         let retrying = host_retrying(host);
-        // A viewer's failed try at the agent's server stays shown, until the agent is trying again.
-        let use_viewer = self.viewer.is_some() || (outgoing.server == Some(Server::Failed) && same_server && !retrying);
+        // A viewer's failed try at the agent's server stays shown, until the agent is trying
+        // again. Where the agent is connected to that server, the server is plainly there: it
+        // turned the viewer away, and that is a failed connection, told on the right.
+        let viewer_failed = outgoing.server == Some(Server::Failed) && same_server && !retrying;
+        let use_viewer = self.viewer.is_some() || (viewer_failed && Server::from_host(host) != Server::Online);
         let server = outgoing.server.filter(|_| use_viewer).unwrap_or_else(|| Server::from_host(host));
+        let turned_away = viewer_failed && !use_viewer;
+        let remote = if turned_away && outgoing.remote == Remote::Idle { Remote::Failed } else { outgoing.remote };
         let address = if use_viewer && !outgoing.authority.is_empty() { &outgoing.authority } else { agent_authority.unwrap_or("—") };
         let (server_text, server_color) = match server {
             Server::Online => (self.t("연결됨", "Connected"), GOOD),
@@ -1107,7 +1222,7 @@ impl Controller {
             Server::Connecting => (self.t("연결 중", "Connecting"), MUTED),
             Server::Failed => (self.t("연결 실패", "Failed"), BAD),
         };
-        let (remote_text, remote_color) = match outgoing.remote {
+        let (remote_text, remote_color) = match remote {
             Remote::Idle => (self.t("접속 대기", "Idle"), MUTED),
             Remote::Connecting => (self.t("연결 중", "Connecting"), ACCENT),
             Remote::Consent => (self.t("승인 대기", "Awaiting consent"), ACCENT),
@@ -1124,11 +1239,15 @@ impl Controller {
         });
         let message = self.connect_note.as_ref().filter(|_| same_server || outgoing.authority.is_empty() || self.viewer.is_some())
             .map(|note| note.text.as_str());
-        let reason = match (server, outgoing.remote, message) {
+        let told;
+        let reason = match (server, remote, message) {
             (_, Remote::AuthFailed, _) => Some(self.t("상대 PC의 비밀번호를 확인해 주세요.", "Check the remote PC’s password.")),
             (Server::Failed, _, Some(text)) if text.starts_with("timed out connecting to ") =>
                 Some(self.t("서버 응답 시간이 초과되었습니다. 네트워크와 서버 주소를 확인해 주세요.", "The server timed out. Check the network and server address.")),
-            (_, _, Some(text)) => Some(text),
+            (_, _, Some(text)) => {
+                told = model::failure_text(text, self.lang);
+                Some(told.as_str())
+            }
             (Server::Failed, _, None) => Some(self.t("시그널링 서버 연결을 확인해 주세요.", "Check the signaling server connection.")),
             (Server::Connecting, _, None) if retrying => Some(self.t(
                 "시그널링 서버에 연결하지 못해 다시 시도하는 중입니다.",
@@ -1140,7 +1259,8 @@ impl Controller {
             ui.add_space(4.0);
             Frame::new().fill(BAD_TINT).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(reason).color(BAD)).truncate()).on_hover_text(reason);
+                // Whole, on as many lines as it takes: what to do about it is at the end.
+                ui.add(egui::Label::new(RichText::new(reason).color(BAD)).wrap());
             });
         }
     }
@@ -1322,12 +1442,25 @@ impl Controller {
             });
             muted(ui, self.t("저장되지 않으며 접속할 때마다 입력합니다.", "Never stored; typed for each connection."));
             if self.peer_id != previous_id { self.trust_pc = false; }
-            if self.pcs.as_ref().is_ok_and(|p| !p.entries.iter().any(|pc| pc.id == model::normalize_device_id(&self.peer_id))) && model::plausible_device_id(&self.peer_id) {
-                let label = self.t("이 PC를 신뢰", "Trust this PC");
-                ui.checkbox(&mut self.trust_pc, label);
+            // Always there, so that it is known to exist before an ID is typed: greyed until the ID
+            // is whole, and shown as already on for a PC that is trusted.
+            let trusted = self.pcs.as_ref().is_ok_and(|p| p.entries.iter().any(|pc| pc.id == model::normalize_device_id(&self.peer_id)));
+            let can_trust = self.pcs.is_ok() && !trusted && model::plausible_device_id(&self.peer_id);
+            if trusted {
+                self.trust_pc = false;
             }
+            let label = self.t(
+                "이 PC를 신뢰 (다음에 다른 기기가 나오면 알려 줌)",
+                "Trust this PC (and warn if another device answers later)",
+            );
+            ui.add_enabled_ui(can_trust, |ui| {
+                let mut shown = if can_trust { self.trust_pc } else { trusted };
+                if check(ui, &mut shown, label).changed() && can_trust {
+                    self.trust_pc = shown;
+                }
+            });
             let view_only_label = self.t("보기 전용 (마우스와 키보드를 보내지 않음)", "View only (no mouse or keyboard)");
-            ui.checkbox(&mut self.view_only, view_only_label);
+            check(ui, &mut self.view_only, view_only_label);
 
             let busy = self.viewer.is_some();
             let ready = self.pcs.is_ok() && !busy && model::plausible_device_id(&self.peer_id) && !self.peer_password.is_empty();
@@ -1347,8 +1480,9 @@ impl Controller {
                     }
                 }
                 // The password has done its job; do not keep it in the window.
+                // The choice to trust stays until a connection is made: a try that fails is
+                // made again, and would otherwise go without it unnoticed.
                 self.peer_password.clear();
-                self.trust_pc = false;
             }
         });
     }
@@ -1416,9 +1550,9 @@ impl Controller {
         ui.add_space(6.0);
         card(ui, |ui| {
             ui.label(RichText::new(self.t("뷰어에게 허용할 것", "What viewers may do")).strong().size(17.0));
-            ui.checkbox(&mut draft.allow_input, self.t("마우스와 키보드 조작", "Use the mouse and keyboard"));
-            ui.checkbox(&mut draft.allow_clipboard, self.t("클립보드 공유", "Share the clipboard"));
-            ui.checkbox(&mut draft.allow_file_transfer, self.t("파일 받기 (다운로드 폴더에 저장)", "Receive files (into Downloads)"));
+            check(ui, &mut draft.allow_input, self.t("마우스와 키보드 조작", "Use the mouse and keyboard"));
+            check(ui, &mut draft.allow_clipboard, self.t("클립보드 공유", "Share the clipboard"));
+            check(ui, &mut draft.allow_file_transfer, self.t("파일 받기 (다운로드 폴더에 저장)", "Receive files (into Downloads)"));
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -1430,7 +1564,9 @@ impl Controller {
                     // the display changed stays selected, and the note below says what is sent.
                     let shown = lampodesk_control::display_shows(choice, saved.display_hz);
                     ui.add_enabled_ui(shown || draft.fps == choice, |ui| {
-                        ui.radio_value(&mut draft.fps, choice, choice.to_string());
+                        if radio(ui, draft.fps == choice, &choice.to_string()).clicked() {
+                            draft.fps = choice;
+                        }
                     });
                 }
             });
@@ -1927,11 +2063,21 @@ impl Controller {
         });
 
         if let Some(device) = &request.device {
-            ui.strong(if request.previously_connected { self.t("신뢰하지 않은 기기", "Untrusted device") } else { self.t("처음 접속하는 기기", "First connection from this device") });
-            ui.label(format!("{} · {}", device.name, device.os));
-            ui.monospace(lampodesk_trust::device_code(&device.key).unwrap_or_default());
-            let label = self.t("이 기기를 신뢰", "Trust this device");
-            ui.checkbox(&mut self.trust_asking, label);
+            ui.add_space(2.0);
+            let standing = if request.previously_connected {
+                self.t("신뢰하지 않은 기기", "Untrusted device")
+            } else {
+                self.t("처음 접속하는 기기", "First connection from this device")
+            };
+            Frame::new()
+                .fill(WARN_TINT)
+                .stroke(Stroke::new(1.0, WARN_LINE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 3))
+                .show(ui, |ui| ui.label(RichText::new(standing).color(WARN).small()));
+            let detail = format!("{} · {}", os_name(&device.os), request.address);
+            device_block(ui, &device.name, &detail, &lampodesk_trust::device_code(&device.key).unwrap_or_default(), 0.0);
+            ui.add_space(2.0);
         }
         if let Some(settings) = settings {
             Frame::new().fill(GROUND).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(14)).show(ui, |ui| {
@@ -1943,6 +2089,10 @@ impl Controller {
             });
         }
 
+        if request.device.is_some() {
+            let label = self.t("이 기기를 신뢰 (다음부터 묻지 않음)", "Trust this device (and do not ask again)");
+            check(ui, &mut self.trust_asking, label);
+        }
         ui.label(RichText::new(match self.lang {
             Lang::Ko => format!("{left}초 안에 응답하지 않으면 거부합니다."),
             Lang::En => format!("Refused unless answered within {left} s."),
@@ -1958,16 +2108,19 @@ impl Controller {
         let mut answer = None;
         ui.add_space(6.0);
         ui.columns(2, |columns| {
+            // A button places its words as the layout around it places things: in the middle,
+            // then, of buttons this wide.
+            let centred = egui::Layout::top_down(egui::Align::Center);
             let deny = Button::new(RichText::new(self.t("거부", "Refuse")).color(BAD).strong())
                 .fill(SURFACE)
                 .stroke(Stroke::new(1.0, BAD))
                 .corner_radius(CornerRadius::same(8))
                 .min_size(Vec2::new(columns[0].available_width(), 46.0));
-            if columns[0].add_enabled(!sent, deny).clicked() {
+            if columns[0].with_layout(centred, |ui| ui.add_enabled(!sent, deny)).inner.clicked() {
                 answer = Some(false);
             }
             let allow = primary(self.t("허용", "Allow")).min_size(Vec2::new(columns[1].available_width(), 46.0));
-            if columns[1].add_enabled(!sent, allow).clicked() {
+            if columns[1].with_layout(centred, |ui| ui.add_enabled(!sent, allow)).inner.clicked() {
                 answer = Some(true);
             }
         });

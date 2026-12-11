@@ -501,7 +501,8 @@ mod tests {
         assert_eq!(model_of(&unnamed, &now(), Lang::En).device_id, None);
         let mut failed = snapshot(AgentState::Error);
         failed.status.as_mut().unwrap().detail = Some("device id is owned by another host".into());
-        assert_eq!(model_of(&failed, &now(), Lang::Ko).detail.as_deref(), Some("device id is owned by another host"));
+        assert_eq!(model_of(&failed, &now(), Lang::Ko).detail.as_deref(), Some("이 ID는 다른 PC가 쓰고 있습니다."));
+        assert_eq!(model_of(&failed, &now(), Lang::En).detail.as_deref(), Some("device id is owned by another host"));
     }
 
     #[test]
