@@ -24,3 +24,9 @@ winresource = { version = "0.1", optional = true }
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSData", "NSGeometry", "NSString"] }
 objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSImage"] }
+
+# Reuse the controller artwork and build version when packaging the macOS app.
+[[example]]
+name = "macos-resources"
+path = "../../packaging/macos/resources.rs"
+required-features = ["build"]

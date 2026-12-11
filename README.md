@@ -56,7 +56,9 @@ cargo test --workspace
 | macOS Spotlight | `mdls -name kMDItemVersion <실행 파일>`. 프로그램을 한 번 실행한 뒤부터 표시 |
 | macOS 실행 파일 안의 정보 | `otool -P <실행 파일>` |
 
-macOS Finder의 정보 창에 버전이 나오려면 앱 번들이 있어야 한다. 지금은 실행 파일만 있어 나오지 않는다.
+macOS 앱 번들의 `Info.plist`에는 `crates/buildinfo`의 릴리스 번호(`CFBundleShortVersionString`)와
+전체 버전(`CFBundleVersion`)이 들어간다. [macOS 앱과 DMG 빌드](packaging/macos/README.md)에서
+서명 키체인 설정과 설치 방법을 확인할 수 있다.
 
 ## 실행
 
