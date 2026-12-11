@@ -235,14 +235,16 @@ bash scripts/install-server.sh
 macOS에서는 이 구성(Homebrew의 Caddy, DuckDNS 도메인, 공유기 포트 전달, hosts 항목)으로 맥과 Windows PC가
 서로 접속하는 것을 확인했다(2026-12-07). Windows PC를 서버로 쓰는 경우는 확인하지 않았다.
 
-## 설치 (Windows, 관리자 권한 불필요)
+## Windows 설치와 업데이트
 
-```
-scripts\install.ps1                 # %LOCALAPPDATA%\Programs\lampodesk 에 복사
-scripts\install.ps1 -AddToPath      # 사용자 PATH에 추가
-scripts\install.ps1 -Autostart      # 로그인 시 호스트 자동 시작
-scripts\install.ps1 -Uninstall
-```
+`lampodesk-<버전>-windows-x64-setup.exe`를 실행하고 Windows 권한 상승을 승인한다.
+설치 프로그램은 컨트롤러·에이전트·뷰어를 `%ProgramFiles%\lampodesk`에 넣고 Windows 서비스를 등록한다.
+시작 메뉴에서 **lampodesk**를 연다. 처음 설치해 기존 설정이 없으면 **원격 접속 받기**를 직접 켠다.
+새 설치 파일로 업데이트하면 접속이 끊긴 뒤 기존 ID와 설정으로 서비스가 다시 시작된다.
+Windows의 **설치된 앱**에서 제거하면 기본적으로 서비스 ID와 설정을 재설치용으로 보존한다. 제거할 때 영구 삭제를 선택할 수 있다.
+
+빌드에는 Windows x64 MSVC Rust와 한국어 언어 파일을 포함한 Inno Setup 6(6.4 이상)이 필요하다.
+저장소 루트에서 PowerShell로 `.\packaging\windows\build.ps1`을 실행하면 `target\installers`에 서명되지 않은 설치 파일이 생성된다.
 
 ## 테스트
 
