@@ -6,6 +6,8 @@ use lampodesk_control::{viewer_progress::ViewerProgress, AgentState, Status};
 pub enum Server {
     #[default]
     Offline,
+    SharingOff,
+    ScreenRecording,
     Connecting,
     Online,
     Failed,
@@ -15,12 +17,16 @@ impl Server {
     pub fn from_host(status: Option<&Status>) -> Self {
         let Some(status) = status else { return Self::Offline };
         match status.state {
+            // Saving a connection code does not open a host socket while sharing is off.
+            AgentState::Off if status.host_supported => Self::SharingOff,
             AgentState::Off => Self::Offline,
             // The agent keeps trying a server it lost or has not reached yet, so it is still
             // connecting; why the last try failed is told beside it (`host_retrying`).
             AgentState::Connecting => Self::Connecting,
             AgentState::InSession if status.detail.is_some() => Self::Connecting,
             AgentState::Waiting | AgentState::InSession => Self::Online,
+            AgentState::Error if lampodesk_control::screen_recording_ready(status) => Self::Connecting,
+            AgentState::Error if lampodesk_control::screen_recording_blocked(status) => Self::ScreenRecording,
             AgentState::Error if status.detail.as_deref().is_some_and(|s| s.starts_with(lampodesk_control::HOST_START_ERROR)) => Self::Offline,
             AgentState::Error => Self::Failed,
         }
@@ -117,7 +123,7 @@ mod tests {
             detail: detail.map(Into::into),
             device_id: String::new(),
             signal_url: String::new(),
-            sharing: true,
+            sharing: state != AgentState::Off,
             host_supported: true,
             sessions: Vec::new(),
             consent_requests: Vec::new(),
@@ -125,6 +131,37 @@ mod tests {
             mode: lampodesk_control::Mode::User,
             elevated: false,
         }
+    }
+
+    #[test]
+    fn screen_recording_is_distinct_from_offline_and_server_refusal() {
+        use lampodesk_control::{HOST_START_ERROR, SCREEN_RECORDING_REQUIRED, SCREEN_RECORDING_RESTART};
+        for help in [SCREEN_RECORDING_REQUIRED, SCREEN_RECORDING_RESTART] {
+            let blocked = status(AgentState::Error, Some(&format!("{HOST_START_ERROR}{help}")));
+            assert_eq!(Server::from_host(Some(&blocked)), Server::ScreenRecording);
+            assert!(!host_retrying(Some(&blocked)));
+        }
+        let other = status(AgentState::Error, Some(&format!("{HOST_START_ERROR}no usable encoder")));
+        assert_eq!(Server::from_host(Some(&other)), Server::Offline);
+        let mut ready = status(AgentState::Error, Some(&format!("{HOST_START_ERROR}{}", lampodesk_control::SCREEN_RECORDING_READY)));
+        assert_eq!(Server::from_host(Some(&ready)), Server::Connecting);
+        assert!(!host_retrying(Some(&ready)));
+        ready.sharing = false;
+        assert!(!lampodesk_control::screen_recording_ready(&ready));
+        ready.sharing = true;
+        ready.mode = lampodesk_control::Mode::Service;
+        assert!(!lampodesk_control::screen_recording_ready(&ready));
+        assert_eq!(Server::from_host(Some(&status(AgentState::Waiting, None))), Server::Online);
+    }
+
+    #[test]
+    fn sharing_off_is_distinct_from_a_missing_or_unsupported_host() {
+        let mut host = status(AgentState::Off, None);
+        assert_eq!(Server::from_host(Some(&host)), Server::SharingOff);
+        assert!(!host_retrying(Some(&host)));
+        host.host_supported = false;
+        assert_eq!(Server::from_host(Some(&host)), Server::Offline);
+        assert_eq!(Server::from_host(None), Server::Offline);
     }
 
     #[test]

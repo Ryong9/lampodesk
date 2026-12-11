@@ -21,6 +21,9 @@ use tokio::sync::{broadcast, mpsc};
 use crate::backend::{BackendEvent, ConsentEnd, HostBackend};
 use crate::history::History;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod screen_recording;
+
 pub struct Agent {
     me: Weak<Agent>,
     config_path: PathBuf,
@@ -219,7 +222,14 @@ impl Agent {
                 }
                 Err(e) => {
                     inner.state = AgentState::Error;
-                    inner.detail = Some(format!("{}{e:#}", lampodesk_control::HOST_START_ERROR));
+                    let reason = format!("{e:#}");
+                    #[cfg(target_os = "macos")]
+                    let reason = if reason == lampodesk_host::permissions::SCREEN_RECORDING_HELP {
+                        screen_recording::watch(self.me.clone(), inner.generation).to_string()
+                    } else {
+                        reason
+                    };
+                    inner.detail = Some(format!("{}{reason}", lampodesk_control::HOST_START_ERROR));
                 }
             }
             self.emit_state(&inner);
@@ -762,7 +772,7 @@ mod tests {
         starts: Vec<(String, mpsc::UnboundedSender<BackendEvent>)>,
         stops: usize,
         disconnects: Vec<Option<String>>,
-        fail_start: bool,
+        fail_start: Option<&'static str>,
         /// Sessions the host would accept an answer for, and the answers it was given.
         asking: Vec<String>,
         answers: Vec<(String, bool)>,
@@ -793,8 +803,8 @@ mod tests {
 
         fn start(&self, config: &Config, events: mpsc::UnboundedSender<BackendEvent>) -> Result<()> {
             let mut calls = self.0.lock().unwrap();
-            if calls.fail_start {
-                anyhow::bail!("no usable encoder");
+            if let Some(reason) = calls.fail_start {
+                anyhow::bail!(reason);
             }
             calls.starts.push((config.host.password.clone(), events));
             calls.receives_files.push(config.host.allow_file_transfer);
@@ -1151,11 +1161,49 @@ mod tests {
         assert_eq!(fake.0.lock().unwrap().starts.len(), 2);
 
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
-        fake.0.lock().unwrap().fail_start = true;
+        fake.0.lock().unwrap().fail_start = Some("no usable encoder");
         agent.handle(Request::SetSharing { on: true }).await.unwrap();
         let status = agent.status();
         assert_eq!(status.state, AgentState::Error);
         assert!(status.detail.unwrap().contains("no usable encoder"));
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn screen_recording_recovery_follows_enrollment_and_respects_sharing_off() {
+        use lampodesk_core::enroll::{new_secret, ConnectionCode};
+
+        let path = seeded("screen-recording", true);
+        let fake = Fake::default();
+        fake.0.lock().unwrap().fail_start = Some(lampodesk_host::permissions::SCREEN_RECORDING_HELP);
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        assert!(lampodesk_control::screen_recording_blocked(&agent.status()));
+        let first = agent.inner.lock().unwrap().generation;
+        let code = ConnectionCode { signal_url: "wss://company.example".into(), key: new_secret(), relay: None };
+        agent.handle(Request::Enroll { code: code.encode() }).await.unwrap();
+        assert_eq!(agent.status().signal_url, code.signal_url);
+        let current = {
+            let inner = agent.inner.lock().unwrap();
+            assert!(!screen_recording::pending(&inner, first));
+            assert!(screen_recording::pending(&inner, inner.generation));
+            inner.generation
+        };
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        assert!(!screen_recording::pending(&agent.inner.lock().unwrap(), current));
+        assert_eq!(agent.status().state, AgentState::Off);
+        assert!(fake.0.lock().unwrap().starts.is_empty());
+
+        // A fresh process after permission was granted uses the saved enrollment.
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        drop(agent);
+        fake.0.lock().unwrap().fail_start = None;
+        let recovered = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        assert_eq!(recovered.status().signal_url, code.signal_url);
+        assert!(recovered.settings().enrolled);
+        assert_eq!(recovered.status().state, AgentState::Connecting);
+        fake.send(BackendEvent::Registered);
+        assert!(settle(&recovered, AgentState::Waiting).await.detail.is_none());
         cleanup(&path);
     }
 
@@ -1170,6 +1218,31 @@ mod tests {
         assert_eq!(error.code, ControlError::UNSUPPORTED);
         // Switching off is always allowed.
         agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn enrolling_while_off_waits_for_explicit_sharing_before_registering() {
+        use lampodesk_core::enroll::{new_secret, ConnectionCode};
+
+        let path = seeded("enroll-off", false);
+        let fake = Fake::default();
+        let agent = Agent::open(&path, Box::new(fake.clone())).unwrap();
+        let code = ConnectionCode { signal_url: "wss://company.example".into(), key: new_secret(), relay: None }.encode();
+        agent.handle(Request::Enroll { code }).await.unwrap();
+        assert!(agent.settings().enrolled);
+        assert_eq!(agent.status().state, AgentState::Off);
+        assert!(!Config::load(&path).unwrap().host.sharing);
+        assert!(fake.0.lock().unwrap().starts.is_empty());
+
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        assert_eq!(agent.status().state, AgentState::Connecting);
+        assert_eq!(fake.0.lock().unwrap().starts.len(), 1);
+        fake.send(BackendEvent::Registered);
+        settle(&agent, AgentState::Waiting).await;
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        assert_eq!(agent.status().state, AgentState::Off);
+        assert!(agent.settings().enrolled);
         cleanup(&path);
     }
 

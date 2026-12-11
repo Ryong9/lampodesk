@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>lampodesk · 설치와 데이터 관리</title>
+<style>
+  :root { --bg:#f3f4f6; --paper:white; --ink:#14171c; --accent:#3340b8; --line:#d9dce3; --muted:#4b5261 }
+  @media (prefers-color-scheme:dark) {
+    :root { --bg:#16181e; --paper:#20232b; --ink:#f3f4fa; --accent:#a9b3ff; --line:#454b58; --muted:#b2b9ca }
+  }
+  body { background:var(--bg); color:var(--ink); font:16px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;
+         margin:0 auto; max-width:740px; padding:36px 5vw; word-break:keep-all }
+  header { font-weight:700; color:var(--accent) }
+  h1 { font-size:30px; letter-spacing:-.04em; margin:4px 0 20px }
+  h2 { font-size:19px; margin:0 0 8px }
+  section { background:var(--paper); border:1px solid var(--line); border-radius:16px; margin:14px 0; padding:20px 24px }
+  ol { padding-left:22px; margin:0 }
+  li + li, p { margin:6px 0 0 }
+  li::marker, strong { color:var(--accent); font-weight:600 }
+  dl { margin-bottom:6px }
+  dt { border-top:1px solid var(--line); padding-top:12px; font-weight:600 }
+  dd { margin:2px 0 12px; color:var(--muted) }
+  code { font:14px/1.5 ui-monospace,Menlo,monospace; user-select:all; -webkit-user-select:all; overflow-wrap:anywhere }
+  .note { font-size:14px; color:var(--muted) }
+</style>
+<header>lampodesk &nbsp; / &nbsp; macOS</header>
+<h1>설치와 데이터 관리</h1>
+<section>
+  <h2>설치 및 업데이트</h2>
+  <ol>
+    <li>업데이트 시 기존 앱에서 <b>설정 → 에이전트 → 끄기</b>를 누르고 뷰어와 컨트롤러를 종료하세요.</li>
+    <li>이 디스크의 <strong>lampodesk.app</strong>을 <strong>Applications</strong> 폴더로 끌어 놓으세요. 업데이트 시 ‘대치’를 선택하세요.</li>
+    <li>디스크를 추출하고 <b>응용 프로그램</b>에서 lampodesk를 여세요. 복사만으로 앱이 실행되지는 않습니다.</li>
+  </ol>
+  <p class="note">이 Mac으로 접속을 받으려면 화면 기록을, 키보드와 마우스 조작도 허용하려면 손쉬운 사용을 허용하세요.</p>
+</section>
+<section>
+  <h2>파일 위치</h2>
+  <p>앱에서 <b>설정 → 에이전트 → 데이터 폴더 열기</b>를 누르세요. Finder에서는 <b>⇧⌘G</b>를 누르고 아래 경로를 붙여 넣을 수 있습니다.</p>
+  <dl>
+    <dt>컨트롤러 · 에이전트 · 뷰어</dt>
+    <dd><code>/Applications/lampodesk.app</code></dd>
+    <dt>서버 설정 · 기기 키 · 신뢰 목록 · 접속 기록 · 로그</dt>
+    <dd><code>~/Library/Application Support/lampodesk/</code></dd>
+    <dt>화면 모드 · 첫 실행 안내 응답</dt>
+    <dd><code>~/Library/Preferences/com.lampodesk.app.plist</code></dd>
+    <dt>로그인 자동 시작을 켠 경우</dt>
+    <dd><code>~/Library/LaunchAgents/com.lampodesk.agent.plist</code></dd>
+  </dl>
+  <p class="note">~는 현재 사용자의 홈 폴더입니다. 기기 키와 서버 등록 정보가 든 데이터 폴더를 다른 사람에게 보내지 마세요.</p>
+</section>
+<section>
+  <h2>앱 제거</h2>
+  <p>로그인 자동 시작을 해제하고 에이전트를 끈 다음 뷰어와 컨트롤러를 종료하세요. AppCleaner에서 lampodesk를 선택하고 위 경로와 비교하세요. 목록에서 빠진 항목은 Finder에서 직접 확인하세요.</p>
+  <p><strong>데이터 폴더까지 삭제하면 기기 ID와 신뢰 목록, 서버 등록 정보가 사라집니다.</strong> 업데이트할 때는 이 폴더를 유지하세요.</p>
+  <p class="note">다운로드한 파일과 별도 시그널링 서버 데이터는 삭제 대상에서 제외하세요. macOS 권한은 시스템 설정 → 개인정보 보호 및 보안에서 관리합니다.</p>
+</section>
+</html>

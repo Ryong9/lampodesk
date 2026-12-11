@@ -99,6 +99,10 @@ mod native {
 <dict>
 	<key>Label</key>
 	<string>{LABEL}</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.lampodesk.app</string>
+	</array>
 	<key>ProgramArguments</key>
 	<array>
 		<string>{}</string>
@@ -213,6 +217,7 @@ mod tests {
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(plist.contains("<key>KeepAlive</key>\n\t<false/>"), "an agent asked to end stays ended");
         assert!(plist.contains("<string>Aqua</string>"), "only in a graphical session, where the screen is");
+        assert!(plist.contains("<key>AssociatedBundleIdentifiers</key>") && plist.contains("<string>com.lampodesk.app</string>"));
         // A property list macOS can read.
         let dir = std::env::temp_dir().join(format!("ldk-autostart-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

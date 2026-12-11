@@ -56,9 +56,14 @@ cargo test --workspace
 | macOS Spotlight | `mdls -name kMDItemVersion <실행 파일>`. 프로그램을 한 번 실행한 뒤부터 표시 |
 | macOS 실행 파일 안의 정보 | `otool -P <실행 파일>` |
 
-macOS Finder의 정보 창에 버전이 나오려면 앱 번들이 있어야 한다. 지금은 실행 파일만 있어 나오지 않는다.
+macOS 앱 번들의 `Info.plist`에는 `crates/buildinfo`의 릴리스 번호(`CFBundleShortVersionString`)와
+전체 버전(`CFBundleVersion`)이 들어간다. [macOS 앱과 DMG 빌드](packaging/macos/README.md)에서
+서명 키체인 설정과 설치 방법을 확인할 수 있다.
 
 ## 실행
+
+컨트롤러의 **설정 → 화면 모드**에서 시스템(기본값), 라이트, 다크를 선택할 수 있다.
+선택한 모드는 컨트롤러와 안내창에 바로 적용되고 사용자별로 저장된다. 에이전트가 꺼져 있어도 변경할 수 있다.
 
 ```
 lampodesk-signal --local-test                    # 루프백 개발 시험 전용
@@ -233,14 +238,19 @@ bash scripts/install-server.sh
 macOS에서는 이 구성(Homebrew의 Caddy, DuckDNS 도메인, 공유기 포트 전달, hosts 항목)으로 맥과 Windows PC가
 서로 접속하는 것을 확인했다(2026-12-07). Windows PC를 서버로 쓰는 경우는 확인하지 않았다.
 
-## 설치 (Windows, 관리자 권한 불필요)
+## Windows 설치와 업데이트
 
-```
-scripts\install.ps1                 # %LOCALAPPDATA%\Programs\lampodesk 에 복사
-scripts\install.ps1 -AddToPath      # 사용자 PATH에 추가
-scripts\install.ps1 -Autostart      # 로그인 시 호스트 자동 시작
-scripts\install.ps1 -Uninstall
-```
+`lampodesk-<버전>-windows-x64-setup.exe`를 실행하고 Windows 권한 상승을 승인한다.
+설치 프로그램은 컨트롤러·에이전트·뷰어를 `%ProgramFiles%\lampodesk`에 넣고 Windows 서비스를 등록한다.
+설치 직후에는 서비스를 한 번 시작한다. 시작 메뉴에서 **lampodesk**를 열면 첫 실행 안내에서 **나중에** 또는 **자동 시작 켜기**를 선택할 수 있다.
+**설정 › 에이전트**에서 실행 상태와 버전을 확인하고 시작·중지·다시 시작하거나 다음 부팅부터 자동 시작할지 바꿀 수 있다.
+첫 설치에서 **원격 접속 받기**는 꺼져 있다. 이 PC로 접속받으려면 홈에서 직접 켠다.
+Windows 릴리스는 서비스로만 원격 접속을 받는다. 사용자 모드와 별도 에이전트 프로필은 디버그 빌드에서 사용한다.
+새 설치 파일로 업데이트하면 접속이 끊긴 뒤 기존 ID와 설정으로 서비스가 다시 시작된다.
+Windows의 **설치된 앱**에서 제거하면 기본적으로 서비스 ID와 설정을 재설치용으로 보존한다. 제거할 때 영구 삭제를 선택할 수 있다.
+
+빌드에는 Windows x64 MSVC Rust와 한국어 언어 파일을 포함한 Inno Setup 6(6.4 이상)이 필요하다.
+저장소 루트에서 PowerShell로 `.\packaging\windows\build.ps1`을 실행하면 `target\installers`에 서명되지 않은 설치 파일이 생성된다.
 
 ## 테스트
 

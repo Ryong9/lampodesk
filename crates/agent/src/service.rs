@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+pub mod installer;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE, HLOCAL,
@@ -121,6 +122,47 @@ pub fn installed() -> bool {
     state() != State::NotInstalled
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Automatic,
+    Manual,
+}
+
+/// Keep the registration and the machine profile when controlling a running service.
+pub fn manage(action: Action) -> Result<()> {
+    use windows::Win32::System::Services::{SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_START, SERVICE_STOP};
+    let access = match action {
+        Action::Start => SERVICE_START,
+        Action::Stop => SERVICE_STOP,
+        Action::Restart => SERVICE_STOP | SERVICE_START,
+        Action::Automatic | Action::Manual => SERVICE_CHANGE_CONFIG,
+    };
+    let manager = Scm::open(SC_MANAGER_CONNECT)?;
+    let service = manager.service(access | SERVICE_QUERY_STATUS)?;
+    match action {
+        Action::Stop => service.stop(),
+        Action::Start if service.status()?.dwCurrentState == SERVICE_RUNNING => Ok(()),
+        Action::Start => service.start_and_wait(),
+        Action::Restart => {
+            service.stop()?;
+            service.start_and_wait()
+        }
+        Action::Automatic | Action::Manual => {
+            let start = if matches!(action, Action::Automatic) { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+            unsafe {
+                ChangeServiceConfigW(
+                    service.0, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), start,
+                    windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
+                    PCWSTR::null(), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null(),
+                )
+            }.context("changing the Windows service startup type")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Install and uninstall
 
@@ -128,11 +170,19 @@ pub fn installed() -> bool {
 /// configuration this PC's identity is taken from when the service has none yet: that of the
 /// user whose agent shared this PC until now.
 pub fn install(from: Option<&Path>) -> Result<()> {
+    install_service(from, false)
+}
+
+fn install_service(from: Option<&Path>, packaged: bool) -> Result<()> {
     if !lampodesk_control::elevated() {
         bail!("installing the service takes administrator rights; run this from a prompt opened as administrator");
     }
     let manager = Scm::open(SC_MANAGER_ALL_ACCESS).context("opening the service control manager")?;
-    let existing = manager.service(SERVICE_ALL_ACCESS).ok();
+    let existing = match manager.service(SERVICE_ALL_ACCESS) {
+        Ok(service) => Some(service),
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
+        Err(e) => return Err(e).context("opening the existing service"),
+    };
 
     // Its program is replaced while it does not run.
     if let Some(service) = &existing {
@@ -141,11 +191,14 @@ pub fn install(from: Option<&Path>) -> Result<()> {
         // Left by an earlier service, by an install that did not finish, or by somebody else:
         // any user may make folders in ProgramData.
         keep_or_set_aside(&machine_dir())?;
-        // This PC's identity comes from the user's configuration below, not from what an
-        // earlier service or install left.
+        // Only the package uninstaller may leave a protected profile for a later installation.
         let data = data_dir();
-        if data.exists() {
-            std::fs::remove_dir_all(&data).with_context(|| format!("removing {} left from before", data.display()))?;
+        if data.try_exists()? {
+            if !packaged {
+                std::fs::remove_dir_all(&data).with_context(|| format!("removing {} left from before", data.display()))?;
+            } else if !installer::can_resume(&data)? {
+                std::fs::rename(&data, aside_name(&data, unix_now())).context("setting aside an unmarked service profile")?;
+            }
         }
     }
     secure_dir(&machine_dir(), MACHINE_DIR_SDDL)?;
@@ -159,18 +212,7 @@ pub fn install(from: Option<&Path>) -> Result<()> {
         std::fs::copy(&me, &program).with_context(|| format!("copying this program to {}", program.display()))?;
     }
 
-    // This PC's identity moves to the service. With none to move, the service's agent makes or
-    // receives one on its first start, as any agent does.
-    let config = config_path();
-    if !config.exists() {
-        match from {
-            Some(from) if from.exists() => {
-                std::fs::copy(from, &config).with_context(|| format!("copying {} to the service", from.display()))?;
-                println!("This PC's ID and password now belong to the service (from {}).", from.display());
-            }
-            _ => println!("There was no configuration to take over; the service starts with a new one."),
-        }
-    }
+    prepare_profile(&config_path(), from, packaged)?;
 
     let command = format!("\"{}\" service run", program.display());
     let service = match existing {
@@ -178,7 +220,7 @@ pub fn install(from: Option<&Path>) -> Result<()> {
             service.reconfigure(&command)?;
             service
         }
-        None => manager.create(&command)?,
+        None => manager.create(&command, packaged)?,
     };
     service.describe()?;
     service.start_and_wait().context("starting the service")?;
@@ -186,9 +228,31 @@ pub fn install(from: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Only brand-new profiles use the shared host defaults. Updates, reinstalls and migrations
+/// preserve the user's choice to stop receiving connections.
+fn prepare_profile(config: &Path, from: Option<&Path>, packaged: bool) -> Result<()> {
+    if config.try_exists()? {
+        return Ok(());
+    }
+    match from {
+        Some(from) if from.try_exists()? => {
+            std::fs::copy(from, config).with_context(|| format!("copying {} to the service", from.display()))?;
+            println!("This PC's ID and password now belong to the service (from {}).", from.display());
+        }
+        _ if packaged => lampodesk_core::config::Config::default().save(config)?,
+        _ => println!("There was no configuration to take over; the service starts with a new one."),
+    }
+    Ok(())
+}
+
 /// Removes the service. Its configuration is handed back to `to`, the configuration of the user
 /// whose agent shares this PC from now on, so that the PC keeps its ID.
 pub fn uninstall(to: Option<&Path>) -> Result<()> {
+    unregister_service()?;
+    hand_back_and_remove(to)
+}
+
+fn unregister_service() -> Result<()> {
     if !lampodesk_control::elevated() {
         bail!("removing the service takes administrator rights; run this from a prompt opened as administrator");
     }
@@ -202,6 +266,10 @@ pub fn uninstall(to: Option<&Path>) -> Result<()> {
         Err(e) => return Err(e).context("opening the service"),
     }
 
+    Ok(())
+}
+
+fn hand_back_and_remove(to: Option<&Path>) -> Result<()> {
     let config = config_path();
     if let (Some(to), true) = (to, config.exists()) {
         if let Some(dir) = to.parent() {
@@ -403,7 +471,7 @@ impl Scm {
         unsafe { OpenServiceW(self.0, &HSTRING::from(NAME), access) }.map(Service)
     }
 
-    fn create(&self, command: &str) -> Result<Service> {
+    fn create(&self, command: &str, packaged: bool) -> Result<Service> {
         unsafe {
             CreateServiceW(
                 self.0,
@@ -411,7 +479,7 @@ impl Scm {
                 &HSTRING::from(DISPLAY_NAME),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                initial_start_type(packaged),
                 SERVICE_ERROR_NORMAL,
                 &HSTRING::from(command),
                 PCWSTR::null(),
@@ -446,7 +514,7 @@ impl Service {
             ChangeServiceConfigW(
                 self.0,
                 ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
-                SERVICE_AUTO_START,
+                windows::Win32::System::Services::SERVICE_START_TYPE(SERVICE_NO_CHANGE),
                 windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
                 &HSTRING::from(command),
                 PCWSTR::null(),
@@ -492,6 +560,9 @@ impl Service {
 
     /// Stops it if it runs and waits until it has.
     fn stop(&self) -> Result<()> {
+        if self.status()?.dwCurrentState == SERVICE_STOP_PENDING {
+            return self.wait_for(SERVICE_STOPPED, Duration::from_secs(40));
+        }
         let mut status = SERVICE_STATUS::default();
         match unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } {
             Ok(()) => {}
@@ -524,6 +595,18 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = unsafe { CloseServiceHandle(self.0) };
     }
+}
+
+/// Setup starts the service immediately so the controller can configure it. Starting on
+/// future boots is a separate decision, made in the controller. A direct install is opt-in.
+fn initial_start_type(packaged: bool) -> windows::Win32::System::Services::SERVICE_START_TYPE {
+    if packaged { windows::Win32::System::Services::SERVICE_DEMAND_START } else { SERVICE_AUTO_START }
+}
+
+#[test]
+fn initial_service_startup_respects_the_install_path() {
+    assert_eq!(initial_start_type(true), windows::Win32::System::Services::SERVICE_DEMAND_START);
+    assert_eq!(initial_start_type(false), SERVICE_AUTO_START);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -770,6 +853,30 @@ mod tests {
 
     fn allow(sid: &str, mask: u32) -> Ace {
         Ace { kind: ACCESS_ALLOWED, sid: sid.into(), mask }
+    }
+
+    #[test]
+    fn fresh_installs_accept_connections_and_existing_profiles_keep_sharing_off() {
+        use lampodesk_core::config::Config;
+        let dir = std::env::temp_dir().join(format!("lampodesk-profile-{}-{}", std::process::id(), unix_now()));
+        std::fs::create_dir(&dir).unwrap();
+        let service = dir.join("service.toml");
+        let user = dir.join("user.toml");
+        prepare_profile(&service, Some(&user), true).unwrap();
+        assert!(service.is_file());
+        let mut config = Config::load(&service).unwrap();
+        assert!(config.host.sharing);
+
+        config.host.sharing = false;
+        config.save(&service).unwrap();
+        Config::default().save(&user).unwrap();
+        prepare_profile(&service, Some(&user), true).unwrap();
+        assert!(!Config::load(&service).unwrap().host.sharing);
+
+        let migrated = dir.join("migrated.toml");
+        prepare_profile(&migrated, Some(&service), true).unwrap();
+        assert!(!Config::load(&migrated).unwrap().host.sharing);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

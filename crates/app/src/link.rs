@@ -11,6 +11,9 @@ use std::time::Duration;
 use lampodesk_control::{Client, ControlError, HelloReply, LogReply, Settings, SettingsPatch, Status};
 use tokio::sync::mpsc;
 
+#[cfg(target_os = "macos")]
+mod relaunch;
+
 /// What the window asks the agent to do.
 #[derive(Debug)]
 pub enum Command {
@@ -67,8 +70,8 @@ pub struct Snapshot {
     pub log: Option<LogReply>,
     /// Result of the latest command, until the window takes it.
     pub outcome: Option<Outcome>,
-    /// The Windows service is installed, and its agent is the one this window talks to.
-    pub service_installed: bool,
+    /// Machine-wide installation state. A fixed endpoint can still use a different agent.
+    pub service: lampodesk_control::ServiceInfo,
 }
 
 /// Where the agent is looked for.
@@ -83,13 +86,22 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// Where to connect now, and whether that is the service's agent.
-    fn now(&self) -> (PathBuf, bool) {
-        match self {
-            Endpoint::Fixed(path) => (path.clone(), false),
-            Endpoint::Auto { .. } if lampodesk_control::service_installed() => (lampodesk_control::service_endpoint(), true),
-            Endpoint::Auto { user } => (user.clone(), false),
+    /// Where to connect now, and whether Windows has the service installed.
+    fn now(&self) -> (PathBuf, lampodesk_control::ServiceInfo) {
+        let service = lampodesk_control::service_info();
+        (self.resolve(service.installed), service)
+    }
+
+    fn resolve(&self, installed: bool) -> PathBuf {
+        if self.follows_service() && (installed || crate::launch::SERVICE_ONLY) {
+            lampodesk_control::service_endpoint()
+        } else {
+            self.user_path().to_owned()
         }
+    }
+
+    pub fn follows_service(&self) -> bool {
+        matches!(self, Self::Auto { .. })
     }
 
     /// The place of an agent of this user's.
@@ -102,6 +114,7 @@ impl Endpoint {
 
 #[derive(Clone)]
 pub struct Link {
+    pub follows_service: bool,
     snapshot: Arc<Mutex<Snapshot>>,
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -109,7 +122,11 @@ pub struct Link {
 impl Link {
     /// Starts the background thread. `repaint` is called whenever the snapshot changed.
     pub fn start(endpoint: Endpoint, repaint: impl Fn() + Send + Sync + 'static) -> Self {
-        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let follows_service = endpoint.follows_service();
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            service: lampodesk_control::service_info(),
+            ..Snapshot::default()
+        }));
         let (commands, inbox) = mpsc::unbounded_channel();
         let shared = snapshot.clone();
         std::thread::Builder::new()
@@ -125,7 +142,7 @@ impl Link {
                 runtime.block_on(run(endpoint, shared, inbox, Arc::new(repaint)));
             })
             .expect("spawning the agent link thread");
-        Self { snapshot, commands }
+        Self { snapshot, commands, follows_service }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -149,6 +166,30 @@ impl Link {
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_default_window_switches_to_the_installed_service() {
+        let user = PathBuf::from("agent.sock");
+        let automatic = Endpoint::Auto { user: user.clone() };
+        let without_service = if crate::launch::SERVICE_ONLY {
+            lampodesk_control::service_endpoint()
+        } else {
+            user.clone()
+        };
+        assert_eq!(automatic.resolve(false), without_service);
+        assert_eq!(automatic.resolve(true), lampodesk_control::service_endpoint());
+        assert_eq!(automatic.resolve(false), without_service);
+
+        let preview = Endpoint::Fixed(PathBuf::from("preview.sock"));
+        assert!(!preview.follows_service());
+        assert_eq!(preview.resolve(false), preview.resolve(true));
+        assert_eq!(preview.resolve(true), preview.user_path());
+    }
+}
+
 fn update(shared: &Mutex<Snapshot>, repaint: &Repaint, change: impl FnOnce(&mut Snapshot)) {
     change(&mut shared.lock().unwrap());
     repaint();
@@ -171,21 +212,21 @@ async fn run(
                 update(&shared, &repaint, |s| {
                     s.agent = Some(client.agent.clone());
                     s.problem = None;
-                    s.service_installed = service;
+                    s.service = service;
                 });
-                serve(&client, &shared, &mut inbox, &repaint, REFRESH, &endpoint, service).await;
+                serve(&client, &shared, &mut inbox, &repaint, REFRESH, &endpoint, service.installed).await;
                 update(&shared, &repaint, |s| {
                     *s = Snapshot {
                         problem: Some("the agent went away".into()),
                         outcome: s.outcome.take(),
-                        service_installed: service,
+                        service,
                         ..Snapshot::default()
                     };
                 });
             }
             Err(e) => update(&shared, &repaint, |s| {
                 s.problem = Some(format!("{e:#}"));
-                s.service_installed = service;
+                s.service = service;
             }),
         }
         // Commands given while there is no agent cannot be carried out; say so instead of
@@ -302,7 +343,26 @@ async fn serve(
     }
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    #[cfg(target_os = "macos")]
+    let mut server_requested = false;
     loop {
+        // Keep this on the same connection as the permission notification. A stale
+        // snapshot must never cause a shutdown of an agent that took its place.
+        #[cfg(target_os = "macos")]
+        if !inbox.is_closed() && inbox.is_empty() {
+            let requested = std::mem::take(&mut server_requested);
+            let candidate = shared.lock().unwrap().status.as_ref().and_then(|s| relaunch::reason(s, requested));
+            if let Some(reason) = candidate {
+                let Ok(current) = client.status().await else { return };
+                if relaunch::reason(&current, requested) == Some(reason) && inbox.is_empty() && !inbox.is_closed() {
+                    if let Err(e) = relaunch::restart(client, &mut events, reason).await {
+                        log::warn!("agent restart failed: {e:#}");
+                        update(shared, repaint, |s| s.outcome = Some(Outcome::Failed(format!("{e:#}"))));
+                    }
+                    return;
+                }
+            }
+        }
         tokio::select! {
             event = events.recv() => {
                 // Events say that something changed; the status says what is true now.
@@ -315,22 +375,29 @@ async fn serve(
                 }
             }
             _ = tick.tick() => {
-                // The service was installed or removed meanwhile: the agent to talk to is
-                // another one now.
-                if endpoint.now().1 != service {
+                // A fixed profile keeps its agent across machine-wide service changes.
+                let current = lampodesk_control::service_info();
+                if endpoint.follows_service() && current.installed != service {
                     return;
                 }
+                shared.lock().unwrap().service = current;
                 if refresh(client, shared, repaint, Log::Keep).await.is_err() {
                     return;
                 }
             }
             command = inbox.recv() => {
                 let Some(command) = command else { return };
+                #[cfg(target_os = "macos")]
+                let connects = relaunch::connects(&command);
                 let outcome = match carry_out(client, command).await {
                     Ok(done) => Outcome::Done(done),
                     Err(e) if e.code == ControlError::DISCONNECTED => return,
                     Err(e) => Outcome::Failed(e.message),
                 };
+                #[cfg(target_os = "macos")]
+                if connects && matches!(outcome, Outcome::Done(_)) {
+                    server_requested = true;
+                }
                 update(shared, repaint, |s| s.outcome = Some(outcome));
                 if refresh(client, shared, repaint, Log::Fetch).await.is_err() {
                     return;

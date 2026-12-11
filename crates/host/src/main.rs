@@ -83,6 +83,8 @@ fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Command::Run { display: 0 }) {
         Command::Run { display } => {
+            anyhow::ensure!(!cfg!(all(windows, not(debug_assertions))),
+                "open lampodesk and install the Windows service to share this PC");
             lampodesk_guard::watch("lampodesk-host", 3072);
             lampodesk_core::logging::ended(run(config_path, display))
         }

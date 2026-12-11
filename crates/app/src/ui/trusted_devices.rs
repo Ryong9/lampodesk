@@ -11,9 +11,10 @@ const ROW_BUTTONS: f32 = 110.0;
 /// A dialog over the window, drawn like the request to let a viewer in: room between the
 /// text and the edge, and as wide as `width`.
 fn dialog<R>(ctx: &egui::Context, id: &'static str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let colors = appearance::for_dark(ctx.theme() == egui::Theme::Dark);
     let frame = Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0, colors.line))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(24));
     egui::Modal::new(egui::Id::unique(id))
@@ -37,8 +38,8 @@ fn dialog_title(ui: &mut Ui, text: &str) {
 fn dialog_buttons(ui: &mut Ui, go: &str, go_enabled: bool, cancel: &str) -> (bool, bool) {
     ui.add_space(12.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let went = ui.add_enabled(go_enabled, primary(go).min_size(Vec2::new(96.0, 40.0))).clicked();
-        let back = ui.add(quiet(cancel).min_size(Vec2::new(80.0, 40.0))).clicked();
+        let went = ui.add_enabled(go_enabled, primary(ui, go).min_size(Vec2::new(96.0, 40.0))).clicked();
+        let back = ui.add(quiet(ui, cancel).min_size(Vec2::new(80.0, 40.0))).clicked();
         (went, back)
     })
     .inner
@@ -53,10 +54,11 @@ fn list_scroll(ui: &mut Ui, id: &'static str, height: f32) -> ScrollArea {
 
 /// A small picture of a PC at the start of a row: a screen and its foot.
 fn pc_icon(ui: &mut Ui) {
+    let colors = palette(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
     let screen = egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 2.0), Vec2::new(22.0, 15.0));
-    ui.painter().rect_stroke(screen, 3.0, Stroke::new(1.8, MUTED), egui::StrokeKind::Inside);
-    ui.painter().hline((rect.center().x - 6.0)..=(rect.center().x + 6.0), screen.bottom() + 4.0, Stroke::new(1.8, MUTED));
+    ui.painter().rect_stroke(screen, 3.0, Stroke::new(1.8, colors.muted), egui::StrokeKind::Inside);
+    ui.painter().hline((rect.center().x - 6.0)..=(rect.center().x + 6.0), screen.bottom() + 4.0, Stroke::new(1.8, colors.muted));
 }
 
 /// What an icon at the end of a row does.
@@ -70,9 +72,10 @@ enum RowIcon {
 /// shown as an empty box. `tip` says what it does, to the pointer resting on it and to a screen
 /// reader. Its tint appears under the pointer and with the keyboard on it.
 fn row_icon(ui: &mut Ui, icon: RowIcon, tip: &str) -> egui::Response {
+    let colors = palette(ui);
     let (ink, tint) = match icon {
-        RowIcon::Rename => (ACCENT, ACCENT_TINT),
-        RowIcon::Remove => (BAD, BAD_TINT),
+        RowIcon::Rename => (colors.accent, colors.accent_tint),
+        RowIcon::Remove => (colors.bad, colors.bad_tint),
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
@@ -107,18 +110,19 @@ fn row_icon(ui: &mut Ui, icon: RowIcon, tip: &str) -> egui::Response {
 }
 
 /// A button of a row in a list: lower than the ones that end a form.
-fn row_button(text: &str) -> Button<'_> {
-    quiet(text).min_size(Vec2::new(0.0, 32.0))
+fn row_button<'a>(ui: &Ui, text: &'a str) -> Button<'a> {
+    quiet(ui, text).min_size(Vec2::new(0.0, 32.0))
 }
 
 impl Controller {
     pub(super) fn trusted_pcs(&mut self, ui: &mut Ui) {
+        let colors = palette(ui);
         use lampodesk_trust::pc::Change;
         let mut change = None;
         let lang = self.lang;
         match &self.pcs {
             Err(e) => {
-                ui.colored_label(BAD, e);
+                ui.colored_label(colors.bad, e);
             }
             Ok(list) if !list.entries.is_empty() => {
                 muted(ui, lang.pick("신뢰하는 PC", "Trusted PCs"));
@@ -132,8 +136,8 @@ impl Controller {
                             ui.push_id(&pc.device.key, |ui| {
                                 // The one whose ID is in the field below is outlined in the accent.
                                 let frame = Frame::new()
-                                    .fill(if selected { ACCENT_TINT } else { SURFACE })
-                                    .stroke(if selected { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, LINE) })
+                                    .fill(if selected { colors.accent_tint } else { colors.surface })
+                                    .stroke(if selected { Stroke::new(2.0, colors.accent) } else { Stroke::new(1.0, colors.line) })
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::symmetric(12, 8))
                                     // Clear of the list's scroll bar.
@@ -149,7 +153,7 @@ impl Controller {
                                             ui.add(egui::Label::new(RichText::new(pc.name()).strong()).truncate().selectable(false));
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(model::format_device_id(&pc.id)).monospace().size(12.5).color(MUTED),
+                                                    RichText::new(model::format_device_id(&pc.id)).monospace().size(12.5).color(colors.muted),
                                                 )
                                                 .selectable(false),
                                             );
@@ -171,7 +175,7 @@ impl Controller {
                                             let menu = rename.rect.union(remove.rect);
                                             if selected {
                                                 let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                                paint_check(ui.painter(), mark, Stroke::new(2.0, ACCENT));
+                                                paint_check(ui.painter(), mark, Stroke::new(2.0, colors.accent));
                                             }
                                             menu
                                         })
@@ -228,6 +232,7 @@ impl Controller {
     }
 
     pub(super) fn trusted_devices(&mut self, ui: &mut Ui, snapshot: &Snapshot, saved: &Settings) {
+        let colors = palette(ui);
         use lampodesk_control::TrustChange;
         let Some((own_code, entries)) = &snapshot.devices else {
             card(ui, |ui| {
@@ -325,7 +330,7 @@ impl Controller {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(12.0);
-                        if ui.add(row_button(self.t("기기 추가", "Add devices"))).clicked() {
+                        if ui.add(row_button(ui, self.t("기기 추가", "Add devices"))).clicked() {
                             self.device_picker = Some((false, HashSet::new()));
                         }
                     });
@@ -349,7 +354,7 @@ impl Controller {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(12.0);
-                    if ui.add(row_button(self.t("복사", "Copy"))).clicked() {
+                    if ui.add(row_button(ui, self.t("복사", "Copy"))).clicked() {
                         ui.ctx().copy_text(own_code.clone());
                         copied = true;
                     }
@@ -398,14 +403,14 @@ impl Controller {
                 rule(ui);
                 if enable {
                     let remaining = candidates.len() - selected.len();
-                    Frame::new().fill(WARN_TINT).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                    Frame::new().fill(colors.warn_tint).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(match self.lang {
                                 Lang::Ko => format!("선택하지 않은 {remaining}대는 접속할 때마다 허용 창이 뜹니다. 응답이 없으면 거절됩니다."),
                                 Lang::En => format!("The {remaining} not picked are asked about each time they connect, and refused when nobody answers."),
                             })
-                            .color(WARN),
+                            .color(colors.warn),
                         );
                     });
                     if !trusted.is_empty() {

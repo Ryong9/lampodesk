@@ -145,6 +145,7 @@ fn agent_args(command: &[&str]) -> Vec<std::ffi::OsString> {
 /// controller closes. Like [`restart_agent`], `Ok(false)` means the user said no to Windows'
 /// prompt for administrator rights and nothing was started; call it off the window's thread.
 pub fn start_agent(rights: Rights) -> Result<bool> {
+    anyhow::ensure!(user_mode(), "Windows hosting requires the lampodesk service");
     match rights {
         Rights::Normal => spawn_agent(&agent_args(&run_args(false))).map(|()| true),
         // Taking over is the same as starting when no agent runs, and settles the one that may
@@ -187,14 +188,39 @@ pub fn set_wants_administrator(on: bool) -> Result<()> {
 }
 
 fn spawn_agent(args: &[std::ffi::OsString]) -> Result<()> {
+    let mut command = agent_command(args);
+    command.spawn().with_context(|| format!("starting {}", Path::new(command.get_program()).display()))?;
+    Ok(())
+}
+
+fn agent_command(args: &[std::ffi::OsString]) -> Command {
     let program = sibling("lampodesk-agent");
-    in_background(&mut Command::new(&program))
+    let mut command = Command::new(program);
+    in_background(&mut command)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_data_folder() -> Result<()> {
+    let profile = viewer_profile();
+    let dir = profile.parent().context("missing data folder")?;
+    anyhow::ensure!(dir.is_dir(), "the data folder does not exist yet");
+    Command::new("/usr/bin/open").arg(dir).spawn().context("opening the data folder in Finder")?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_after_screen_recording() -> Result<()> {
+    // The previous agent already acknowledged shutdown. Never replace a different
+    // agent that may have started on the same socket in the meantime.
+    agent_command(&agent_args(&run_args(false)))
+        .env(lampodesk_control::SCREEN_RECORDING_RELAUNCH_ENV, "1")
         .spawn()
-        .with_context(|| format!("starting {}", program.display()))?;
+        .context("starting the agent after screen recording was allowed")?;
     Ok(())
 }
 
@@ -216,6 +242,9 @@ fn run_args(replace: bool) -> Vec<&'static str> {
 /// instead of the service. macOS has nothing else.
 pub const USER_MODE: &str = "--user-mode";
 
+/// Windows production builds always use the machine service for incoming connections.
+pub const SERVICE_ONLY: bool = cfg!(all(windows, not(debug_assertions)));
+
 static USER_MODE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Sets, once, whether this controller starts and keeps this user's agent.
@@ -226,7 +255,7 @@ pub fn set_user_mode(on: bool) {
 /// Whether this controller starts and keeps this user's agent: always on macOS, on Windows only
 /// when started with [`USER_MODE`]. Otherwise it only installs, removes and talks to the service.
 pub fn user_mode() -> bool {
-    !cfg!(windows) || USER_MODE_ON.get().copied().unwrap_or(false)
+    !cfg!(windows) || (!SERVICE_ONLY && USER_MODE_ON.get().copied().unwrap_or(false))
 }
 
 /// How an agent that takes over from the running one is started.
@@ -243,6 +272,7 @@ pub enum Rights {
 /// call it off the window's thread. `Ok(false)` means the user said no there; nothing was
 /// started and the running agent goes on as it was.
 pub fn restart_agent(rights: Rights) -> Result<bool> {
+    anyhow::ensure!(user_mode(), "Windows hosting requires the lampodesk service");
     let args = agent_args(&run_args(true));
     match rights {
         Rights::Normal => spawn_agent(&args).map(|()| true),
@@ -328,38 +358,38 @@ pub fn change_trust(change: &lampodesk_control::TrustChange) -> Result<()> {
     }
 }
 
-/// Installing or removing the Windows service.
+/// Installing and managing the Windows service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceChange {
     Install,
-    Uninstall,
+    Start,
+    Stop,
+    Restart,
+    AutoStart(bool),
 }
 
-/// Has the agent beside this program install or remove the Windows service, as administrator,
+pub fn open_default_controller() -> Result<()> {
+    Command::new(std::env::current_exe()?).spawn().context("opening the main window")?;
+    Ok(())
+}
+
+/// Has the agent beside this program manage the Windows service as administrator,
 /// and waits until it is done. Windows asks the user first; `Ok(false)` means they said no and
 /// nothing changed. Call it off the window's thread.
-///
-/// This PC's ID and password move to the service from the configuration of the agent this
-/// window starts, and back to it on removal.
 pub fn change_service(change: ServiceChange) -> Result<bool> {
-    let place = AGENT_PLACE.get().cloned().unwrap_or_default();
-    let mut args: Vec<std::ffi::OsString> = vec!["service".into()];
-    match change {
-        ServiceChange::Install => {
-            args.push("install".into());
-            if let Some(config) = place.config {
-                args.push("--from-config".into());
-                args.push(config.into_os_string());
-            }
-        }
-        ServiceChange::Uninstall => {
-            args.push("uninstall".into());
-            if let Some(config) = place.config {
-                args.push("--to-config".into());
-                args.push(config.into_os_string());
-            }
-        }
+    if AGENT_PLACE.get().is_some_and(|place| place.config.is_some() || place.endpoint.is_some()) {
+        anyhow::bail!("manage the Windows service in the main window");
     }
+    let action: &[&str] = match change {
+        ServiceChange::Install => &["install"],
+        ServiceChange::Start => &["manage", "start"],
+        ServiceChange::Stop => &["manage", "stop"],
+        ServiceChange::Restart => &["manage", "restart"],
+        ServiceChange::AutoStart(true) => &["manage", "automatic"],
+        ServiceChange::AutoStart(false) => &["manage", "manual"],
+    };
+    let mut args: Vec<std::ffi::OsString> = vec!["service".into()];
+    args.extend(action.iter().map(std::ffi::OsString::from));
     let attempt = attempt_name();
     args.push("--attempt".into());
     args.push(attempt.clone().into());
