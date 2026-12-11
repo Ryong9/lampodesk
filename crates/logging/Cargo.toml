@@ -7,6 +7,7 @@ license.workspace = true
 # Logging, and the record a program keeps of what went wrong. It depends on next to nothing so
 # that every program can use it, the controller included.
 [dependencies]
+lampodesk-buildinfo.workspace = true
 dirs.workspace = true
 env_logger.workspace = true
 log.workspace = true

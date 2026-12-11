@@ -12,7 +12,11 @@ path = "src/lib.rs"
 name = "lampodesk-host"
 path = "src/main.rs"
 
+[build-dependencies]
+lampodesk-icon = { workspace = true, features = ["build"] }
+
 [dependencies]
+lampodesk-buildinfo.workspace = true
 lampodesk-trust.workspace = true
 lampodesk-guard.workspace = true
 lampodesk-proto.workspace = true

@@ -29,7 +29,7 @@ use crate::config::{Config, User};
 const STATS_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
-#[command(name = "lampodesk-relay", about = "lampodesk relay (TURN) server", version)]
+#[command(name = "lampodesk-relay", about = "lampodesk relay (TURN) server", version = lampodesk_buildinfo::VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -62,6 +62,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    lampodesk_buildinfo::mark_executable();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         // The protocol's server writes a line, some of them as errors, for every datagram it can
         // make nothing of and for every packet that arrives at a relay without leave to, and

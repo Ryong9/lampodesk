@@ -9,6 +9,7 @@ name = "lampodesk-agent"
 path = "src/main.rs"
 
 [dependencies]
+lampodesk-buildinfo.workspace = true
 lampodesk-trust.workspace = true
 lampodesk-guard.workspace = true
 lampodesk-control.workspace = true

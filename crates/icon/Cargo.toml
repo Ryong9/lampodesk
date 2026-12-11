@@ -7,10 +7,11 @@ description = "lampodesk's icons, drawn as pixels: the app's, the tray's and the
 
 [dependencies]
 png = "0.18"
+lampodesk-buildinfo = { workspace = true, optional = true }
 
 [features]
-# For build scripts: gives a Windows executable this icon. See `build`.
-build = ["dep:winresource"]
+# For build scripts: gives an executable this icon and its version. See `build`.
+build = ["dep:winresource", "dep:lampodesk-buildinfo"]
 # For programs with windows: what makes them look at home on macOS. See `macos`.
 macos-look = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 

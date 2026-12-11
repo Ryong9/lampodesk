@@ -523,37 +523,106 @@ pub mod macos {
 
 #[cfg(feature = "build")]
 pub mod build {
-    /// Gives the Windows executable being built the app's icon, which Explorer, shortcuts and a
-    /// pinned taskbar button show before any window is open. Elsewhere, and when cross-building
-    /// for Windows from another system, nothing is done: the resource compiler is Windows'.
+    //! For build scripts: what the system shows of the executable file itself, before any
+    //! window is open. On Windows the icon and the version in the file's properties; on macOS
+    //! the version in the information the file carries about itself.
+
+    /// Marks the executable being built with the app's icon and this build's version.
     ///
-    /// A missing resource compiler leaves the executable without an icon and says so; the
-    /// program is the same either way.
-    pub fn windows_executable() {
-        windows_executable_as(&crate::Look::APP)
+    /// The icon is Windows' only: Explorer, shortcuts and a pinned taskbar button show it. It
+    /// needs Windows' resource compiler, so nothing of it is done when building elsewhere, for
+    /// Windows included. A missing resource compiler leaves the executable without icon and
+    /// version and says so; the program is the same either way.
+    pub fn executable() {
+        mark(Some(&crate::Look::APP))
     }
 
     /// The same, with another of the icons: the viewer's executable has the viewer's.
-    pub fn windows_executable_as(look: &crate::Look) {
+    pub fn executable_as(look: &crate::Look) {
+        mark(Some(look))
+    }
+
+    /// The version alone, for programs without a window: the host and the servers.
+    pub fn executable_without_icon() {
+        mark(None)
+    }
+
+    fn mark(look: Option<&crate::Look>) {
         println!("cargo:rerun-if-changed=build.rs");
-        let for_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+        let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+        if target == "macos" {
+            if let Err(e) = macos_info() {
+                println!("cargo:warning=the executable will not carry its version: {e}");
+            }
+        }
         #[cfg(windows)]
-        if for_windows {
-            if let Err(e) = embed(look) {
-                println!("cargo:warning=the executable will have no icon: {e}");
+        if target == "windows" {
+            if let Err(e) = windows_resource(look) {
+                println!("cargo:warning=the executable will have no icon and no version in its properties: {e}");
             }
         }
         #[cfg(not(windows))]
-        let _ = (for_windows, look);
+        let _ = look;
+    }
+
+    /// What the program is called where its file is described: the controller is the app itself.
+    fn program() -> String {
+        match std::env::var("CARGO_PKG_NAME").as_deref() {
+            Ok("lampodesk-app") | Err(_) => "lampodesk".to_string(),
+            Ok(name) => name.to_string(),
+        }
+    }
+
+    /// macOS reads what a program says of itself from an Info.plist: beside it in an app
+    /// bundle, or, for a bare executable as these are, from a section of the file. Finder's
+    /// information window and Spotlight show the version from there. No identifier is given:
+    /// the permissions macOS keeps for a program go by what it is signed as, and this is not to
+    /// change that.
+    fn macos_info() -> Result<(), Box<dyn std::error::Error>> {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+        let path = out.join("Info.plist");
+        let plist = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\">\n<dict>\n",
+                "\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n",
+                "\t<key>CFBundleName</key>\n\t<string>{name}</string>\n",
+                "\t<key>CFBundleShortVersionString</key>\n\t<string>{release}</string>\n",
+                "\t<key>CFBundleVersion</key>\n\t<string>{version}</string>\n",
+                "</dict>\n</plist>\n",
+            ),
+            name = program(),
+            release = lampodesk_buildinfo::release(),
+            version = lampodesk_buildinfo::VERSION,
+        );
+        std::fs::write(&path, plist)?;
+        let path = path.to_str().ok_or("OUT_DIR is not UTF-8")?;
+        if path.contains(',') {
+            return Err("OUT_DIR has a comma in it".into());
+        }
+        println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{path}");
+        Ok(())
     }
 
     #[cfg(windows)]
-    fn embed(look: &crate::Look) -> Result<(), Box<dyn std::error::Error>> {
+    fn windows_resource(look: Option<&crate::Look>) -> Result<(), Box<dyn std::error::Error>> {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
-        let path = out.join("lampodesk.ico");
-        std::fs::write(&path, crate::ico(look)?)?;
+        // The numbers of the file and product version come from the package's own, as the
+        // resource compiler wants four numbers. The words beside them say the build exactly.
         let mut resource = winresource::WindowsResource::new();
-        resource.set_icon(path.to_str().ok_or("OUT_DIR is not UTF-8")?);
+        if let Some(look) = look {
+            let path = out.join("lampodesk.ico");
+            std::fs::write(&path, crate::ico(look)?)?;
+            resource.set_icon(path.to_str().ok_or("OUT_DIR is not UTF-8")?);
+        }
+        let program = program();
+        resource.set("ProductName", "lampodesk");
+        resource.set("FileDescription", &program);
+        resource.set("InternalName", &program);
+        resource.set("OriginalFilename", &format!("{program}.exe"));
+        resource.set("ProductVersion", lampodesk_buildinfo::VERSION);
+        resource.set("FileVersion", lampodesk_buildinfo::VERSION);
         resource.compile()?;
         Ok(())
     }

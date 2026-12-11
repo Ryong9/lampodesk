@@ -16,7 +16,7 @@ use lampodesk_host::input;
 use lampodesk_host::{Host, HostOptions};
 
 #[derive(Parser)]
-#[command(name = "lampodesk-host", version, about = "lampodesk remote desktop host")]
+#[command(name = "lampodesk-host", version = lampodesk_buildinfo::VERSION, about = "lampodesk remote desktop host")]
 struct Cli {
     /// Configuration file. Defaults to the per-user config directory.
     #[arg(long, global = true)]
@@ -71,6 +71,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    lampodesk_buildinfo::mark_executable();
     // The host's file dialog, in a process of its own: before anything else, logging included.
     if std::env::args_os().nth(1).is_some_and(|first| first == lampodesk_host::pick::HELPER) {
         std::process::exit(lampodesk_host::pick::helper_main());

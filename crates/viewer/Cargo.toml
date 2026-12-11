@@ -14,6 +14,7 @@ default = ["software-decoder"]
 software-decoder = ["dep:openh264"]
 
 [dependencies]
+lampodesk-buildinfo.workspace = true
 lampodesk-trust.workspace = true
 lampodesk-guard.workspace = true
 lampodesk-control.workspace = true

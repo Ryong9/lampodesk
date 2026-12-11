@@ -2471,11 +2471,12 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-agent"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "lampodesk-buildinfo",
  "lampodesk-control",
  "lampodesk-core",
  "lampodesk-guard",
@@ -2492,11 +2493,12 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-app"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
  "eframe",
+ "lampodesk-buildinfo",
  "lampodesk-control",
  "lampodesk-guard",
  "lampodesk-icon",
@@ -2513,8 +2515,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lampodesk-buildinfo"
+version = "1.0.1"
+
+[[package]]
 name = "lampodesk-control"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2530,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-core"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2565,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-enroll"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2577,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-guard"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "libc",
  "log",
@@ -2585,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-host"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2596,8 +2602,10 @@ dependencies = [
  "dispatch2",
  "futures-util",
  "keycode",
+ "lampodesk-buildinfo",
  "lampodesk-core",
  "lampodesk-guard",
+ "lampodesk-icon",
  "lampodesk-proto",
  "lampodesk-trust",
  "lampodesk-vt",
@@ -2620,8 +2628,9 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-icon"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
+ "lampodesk-buildinfo",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2631,16 +2640,17 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-logging"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "dirs 6.0.0",
  "env_logger",
+ "lampodesk-buildinfo",
  "log",
 ]
 
 [[package]]
 name = "lampodesk-proto"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "bytes",
  "prost",
@@ -2650,14 +2660,16 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-relay"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "clap",
  "env_logger",
+ "lampodesk-buildinfo",
  "lampodesk-enroll",
  "lampodesk-guard",
+ "lampodesk-icon",
  "log",
  "rand 0.9.5",
  "serde",
@@ -2670,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-service-ipc"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "rand 0.9.5",
@@ -2680,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-signal"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2689,9 +2701,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lampodesk-buildinfo",
  "lampodesk-core",
  "lampodesk-enroll",
  "lampodesk-guard",
+ "lampodesk-icon",
  "lampodesk-proto",
  "libc",
  "log",
@@ -2707,7 +2721,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-trust"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2721,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-viewer"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2733,6 +2747,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "keycode",
+ "lampodesk-buildinfo",
  "lampodesk-control",
  "lampodesk-core",
  "lampodesk-guard",
@@ -2761,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-vt"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "lampodesk-proto",

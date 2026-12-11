@@ -14,13 +14,14 @@ members = [
     "crates/icon",
     "crates/enroll",
     "crates/trust",
+    "crates/buildinfo",
     "crates/relay",
     "crates/service-ipc",
     "crates/logging",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -33,6 +34,7 @@ lampodesk-host = { path = "crates/host" }
 lampodesk-guard = { path = "crates/guard" }
 lampodesk-icon = { path = "crates/icon" }
 lampodesk-trust = { path = "crates/trust" }
+lampodesk-buildinfo = { path = "crates/buildinfo" }
 lampodesk-enroll = { path = "crates/enroll" }
 lampodesk-logging = { path = "crates/logging" }
 

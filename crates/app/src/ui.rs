@@ -1052,16 +1052,27 @@ impl Controller {
         }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            // At the very bottom and small: which build this is. Every program of a release
+            // has the one version, so the agent's is said only when it is another, which is an
+            // installation that got mixed: files replaced under an agent still running, or a
+            // service left at an older build.
+            let agent = snapshot.agent.as_ref().map(|agent| agent.agent_version.as_str());
+            // In line with the words in the box above, and close under it: it belongs to it.
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let inset = Frame::new().inner_margin(Margin { left: 10, ..Margin::ZERO });
+            if let Some(other) = model::other_version(agent, lampodesk_buildinfo::VERSION) {
+                let text = match self.lang {
+                    Lang::Ko => format!("에이전트 {other} (버전 다름)"),
+                    Lang::En => format!("Agent {other} (another version)"),
+                };
+                inset.show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(12.0).color(BAD)).wrap()));
+            }
+            inset.show(ui, |ui| ui.label(RichText::new(lampodesk_buildinfo::VERSION).size(12.5).color(MUTED)));
             Frame::new().fill(GROUND).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 match &snapshot.agent {
-                    Some(agent) => {
+                    Some(_) => {
                         ui.label(RichText::new(self.t("에이전트 연결됨", "Agent connected")).color(GOOD).strong());
-                        let mode = match agent.mode {
-                            Mode::User => self.t("사용자 모드", "user mode"),
-                            Mode::Service => self.t("서비스 모드", "service mode"),
-                        };
-                        muted(ui, &format!("{} · {mode}", agent.agent_version));
                     }
                     None => {
                         ui.label(RichText::new(self.t("에이전트 없음", "No agent")).color(BAD).strong());

@@ -183,7 +183,7 @@ fn ending(kind: &str, what: &str, at: Option<&str>, message: &str, way: &[String
     let mut text = format!(
         "{} {kind} {program} {} ({} {}): {what}",
         stamp(now_secs()),
-        env!("CARGO_PKG_VERSION"),
+        lampodesk_buildinfo::VERSION,
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -518,7 +518,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
         assert!(lines[0].contains(" DIED  ") && lines[0].ends_with("panicked in thread 'video' at host::video:210"), "{}", lines[0]);
-        assert!(lines[0].contains(env!("CARGO_PKG_VERSION")) && lines[0].contains(std::env::consts::OS));
+        assert!(lines[0].contains(lampodesk_buildinfo::VERSION) && lines[0].contains(std::env::consts::OS));
         assert_eq!(lines[1], "    message: index out of bounds | the len is 3");
         assert_eq!(lines[2], "    calls: lampodesk_host::video::run:210 < lampodesk_agent::main:95");
         // An error the program ended with has no place and no way.

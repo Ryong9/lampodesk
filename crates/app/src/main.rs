@@ -42,6 +42,12 @@ fn roomy_title_bar(cc: &eframe::CreationContext<'_>) {
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Said and done before a window is thought of, as the other programs say theirs.
+    if args.first().is_some_and(|a| a == "--version" || a == "-V") {
+        println!("lampodesk {}", lampodesk_buildinfo::VERSION);
+        return Ok(());
+    }
+    lampodesk_buildinfo::mark_executable();
     if args.first().is_some_and(|a| a == "--review-host") {
         std::process::exit(trust_dialog::review(&args[1..]));
     }
