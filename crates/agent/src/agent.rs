@@ -173,7 +173,7 @@ impl Agent {
             host_supported: self.backend.supported(),
             sessions: inner.sessions.clone(),
             consent_requests: inner.consents.clone(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_version: lampodesk_buildinfo::VERSION.to_string(),
             mode: self.mode,
             elevated: self.elevated,
         }
@@ -534,7 +534,7 @@ impl Agent {
 #[async_trait::async_trait]
 impl Handler for Agent {
     fn hello(&self) -> HelloReply {
-        HelloReply { protocol: PROTOCOL, agent_version: env!("CARGO_PKG_VERSION").to_string(), mode: self.mode }
+        HelloReply { protocol: PROTOCOL, agent_version: lampodesk_buildinfo::VERSION.to_string(), mode: self.mode }
     }
 
     /// Who may ask for what. The controller of this PC's user changes everything, whatever the

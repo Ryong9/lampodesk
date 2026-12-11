@@ -19,7 +19,7 @@ use lampodesk_control::{AgentState, Client, Handler, LogKind, SettingsPatch, Sta
 use lampodesk_core::config::{format_device_id, Config};
 
 #[derive(Parser)]
-#[command(name = "lampodesk-agent", version, about = "lampodesk background agent")]
+#[command(name = "lampodesk-agent", version = lampodesk_buildinfo::VERSION, about = "lampodesk background agent")]
 struct Cli {
     /// Configuration file. Defaults to the per-user config directory.
     #[arg(long, global = true)]
@@ -146,6 +146,7 @@ struct RunArgs {
 }
 
 fn main() -> Result<()> {
+    lampodesk_buildinfo::mark_executable();
     // The host's file dialog, in a process of its own: before anything else, logging included.
     #[cfg(any(windows, target_os = "macos"))]
     if std::env::args_os().nth(1).is_some_and(|first| first == lampodesk_host::pick::HELPER) {

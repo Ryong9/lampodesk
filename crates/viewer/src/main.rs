@@ -26,7 +26,7 @@ use clap::{Parser, Subcommand};
 use pipeline::{AccessUnit, Shared};
 
 #[derive(Parser)]
-#[command(name = "lampodesk-viewer", version, about = "lampodesk remote desktop viewer")]
+#[command(name = "lampodesk-viewer", version = lampodesk_buildinfo::VERSION, about = "lampodesk remote desktop viewer")]
 struct Cli {
     /// Configuration file. Defaults to the per-user config directory.
     #[arg(long, global = true)]
@@ -101,6 +101,7 @@ fn parse_snapshot(value: &str) -> Result<(PathBuf, u64), String> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    lampodesk_buildinfo::mark_executable();
     // Before a window makes this program an application in the system's eyes: a bare
     // executable's own icon is what the Dock draws on its minimized window.
     #[cfg(target_os = "macos")]

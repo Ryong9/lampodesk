@@ -1,0 +1,10 @@
+[package]
+name = "lampodesk-buildinfo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "which release a lampodesk program was built from: the version tag and the commit"
+build = "build.rs"
+
+# Nothing but the standard library: every program and every build script can afford it.
+[dependencies]

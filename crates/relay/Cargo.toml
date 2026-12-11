@@ -9,7 +9,11 @@ description = "A relay (TURN) server for two machines that cannot reach each oth
 name = "lampodesk-relay"
 path = "src/main.rs"
 
+[build-dependencies]
+lampodesk-icon = { workspace = true, features = ["build"] }
+
 [dependencies]
+lampodesk-buildinfo.workspace = true
 lampodesk-enroll.workspace = true
 lampodesk-guard.workspace = true
 anyhow.workspace = true

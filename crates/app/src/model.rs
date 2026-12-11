@@ -469,10 +469,25 @@ pub fn looks_like_connection_code(text: &str) -> bool {
     text.len() > 40 && text.starts_with("LD1.")
 }
 
+/// The agent's version when it is not this controller's own: `None` with no agent, and when
+/// the two are the same build, which is how an installation is meant to be.
+pub fn other_version<'a>(agent: Option<&'a str>, own: &str) -> Option<&'a str> {
+    agent.filter(|version| !version.is_empty() && *version != own)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
     use lampodesk_control::Mode;
+
+    #[test]
+    fn the_agents_version_is_said_only_when_it_is_another() {
+        assert_eq!(other_version(Some("1.0.1"), "1.0.1"), None);
+        assert_eq!(other_version(Some("1.0.0"), "1.0.1"), Some("1.0.0"));
+        assert_eq!(other_version(Some("1.0.1+20261211"), "1.0.1"), Some("1.0.1+20261211"));
+        assert_eq!(other_version(None, "1.0.1"), None);
+        assert_eq!(other_version(Some(""), "1.0.1"), None);
+    }
 
     use super::*;
 

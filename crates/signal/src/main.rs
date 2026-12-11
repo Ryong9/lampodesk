@@ -109,7 +109,7 @@ const WRITER_GRACE: Duration = Duration::from_secs(5);
 const KEY_SWEEP: Duration = Duration::from_secs(15);
 
 #[derive(Parser)]
-#[command(name = "lampodesk-signal", about = "lampodesk rendezvous server", version)]
+#[command(name = "lampodesk-signal", about = "lampodesk rendezvous server", version = lampodesk_buildinfo::VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -588,6 +588,7 @@ fn valid_device_id(id: &str) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    lampodesk_buildinfo::mark_executable();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         // At its most talkative the WebSocket library prints each request with its headers,
         // and those carry the apps' keys. Whatever level was asked for, that part of the
