@@ -14,6 +14,7 @@ mod launch;
 mod link;
 mod model;
 mod notify;
+mod once;
 mod tray;
 mod trust_dialog;
 mod ui;
@@ -107,6 +108,11 @@ fn main() -> eframe::Result {
             "--agent-config" => place.config = args.next().map(Into::into),
             _ => {}
         }
+    }
+    // One controller for this user. A controller pointed at an agent of its own (a test's, or
+    // one named with `--endpoint`) is another thing and opens beside it.
+    if place.endpoint.is_none() && place.config.is_none() && once::hand_over() {
+        return Ok(());
     }
     let mut endpoint = place.endpoint.clone().map(link::Endpoint::Fixed).unwrap_or(fallback);
     if place.config.is_some() {
