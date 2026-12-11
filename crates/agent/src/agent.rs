@@ -570,10 +570,17 @@ impl Handler for Agent {
             Request::ChangeTrust { change } => {
                 use lampodesk_control::TrustChange;
                 use lampodesk_trust::{update, HostDevices};
-                let policy = match change {
+                // Who may connect without being asked changed: kept in the record like every
+                // other change to who gets in. A device is named by its code, never by the name
+                // it gave itself.
+                let codes = |keys: &[String]| {
+                    keys.iter().map(|k| lampodesk_trust::device_code(k).unwrap_or_else(|_| "?".into())).collect::<Vec<_>>().join(", ")
+                };
+                const ASKING: &str = "settings were changed: asking before a viewer is let in";
+                let (policy, note) = match change {
                     TrustChange::Select { keys, enable_consent } => {
                         if keys.is_empty() {
-                            enable_consent.then_some(true)
+                            (enable_consent.then_some(true), None)
                         } else {
                             // Validate all candidates before changing policy. If the config cannot
                             // be saved, the store closure fails and no device is promoted.
@@ -584,12 +591,16 @@ impl Handler for Agent {
                                 }
                                 Ok(())
                             }).map_err(internal)?;
-                            None
+                            if enable_consent {
+                                logging::note(ASKING);
+                            }
+                            (None, Some(format!("devices were trusted: {}", codes(&keys))))
                         }
                     }
                     TrustChange::Edit { key, name } => {
                         update(&self.config_path, |l: &mut HostDevices| l.edit(&key, name.as_deref())).map_err(internal)?;
-                        None
+                        let what = if name.is_some() { "a trusted device was renamed" } else { "trust was taken from a device" };
+                        (None, Some(format!("{what}: {}", codes(std::slice::from_ref(&key)))))
                     }
                     TrustChange::TrustAndAllow { session, key } => {
                         let inner = self.inner.lock().unwrap();
@@ -597,12 +608,19 @@ impl Handler for Agent {
                             || !self.backend.answer_consent(&session, true, Some(&key)) {
                             return Err(invalid("this verified device is no longer waiting"));
                         }
-                        None
+                        (None, Some(format!("a waiting device was let in and trusted: {}", codes(std::slice::from_ref(&key)))))
                     }
-                    TrustChange::SetConsent { required } => Some(required),
+                    TrustChange::SetConsent { required } => (Some(required), None),
                 };
                 if let Some(required) = policy {
+                    let before = self.settings().require_consent;
                     self.set_settings(SettingsPatch { require_consent: Some(required), ..Default::default() })?;
+                    if before != required {
+                        logging::note(ASKING);
+                    }
+                }
+                if let Some(note) = note {
+                    logging::note(&note);
                 }
                 let _ = self.events.send(Event::TrustChanged);
                 Ok(json!({}))
