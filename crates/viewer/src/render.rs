@@ -262,6 +262,11 @@ impl Renderer {
         })
     }
 
+    #[cfg(windows)]
+    pub fn surface_size(&self) -> winit::dpi::PhysicalSize<u32> {
+        winit::dpi::PhysicalSize::new(self.config.width, self.config.height)
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 || (width == self.config.width && height == self.config.height) {
             return;
@@ -356,6 +361,7 @@ impl Renderer {
     }
 
     /// Draws the current picture (or black, before the first frame) and presents it.
+    #[cfg(not(windows))]
     pub fn render(&mut self, overlay: Option<Overlay>) {
         self.render_latest(|| None::<Frame>, overlay);
     }
@@ -382,8 +388,20 @@ impl Renderer {
                 }
             }
         }
-        let surface_texture = match self.surface.get_current_texture() {
+        let acquired = self.surface.get_current_texture();
+        #[cfg(windows)]
+        let acquired = match acquired {
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                // A still desktop may never wake us again. Try once with the refreshed
+                // swap chain, retaining the last uploaded picture and pending egui deltas.
+                self.surface.configure(&self.device, &self.config);
+                self.surface.get_current_texture()
+            }
+            other => other,
+        };
+        let surface_texture = match acquired {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+            #[cfg(not(windows))]
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 None

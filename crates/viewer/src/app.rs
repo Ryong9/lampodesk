@@ -104,6 +104,8 @@ struct App {
     shared: Arc<Shared>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    #[cfg(windows)]
+    resize_pending: bool,
     status: String,
     /// How the connection is, as the window's icon shows it.
     link: Link,
@@ -181,6 +183,12 @@ pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
 /// Runs the window until it is closed. Returns the reason the session ended, if the session (not
 /// the user) ended it.
 pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>) -> anyhow::Result<Option<String>> {
+    let mut app = new_app(&event_loop, options, shared);
+    event_loop.run_app(&mut app)?;
+    Ok(app.exit_reason)
+}
+
+fn new_app(event_loop: &EventLoop<UiEvent>, options: Options, shared: Arc<Shared>) -> App {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let told = proxy.clone();
@@ -191,7 +199,7 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         let _ = proxy.send_event(UiEvent::SystemKey(key));
     });
     let prefs = options.prefs_path.as_deref().map(prefs::load).unwrap_or_default();
-    let mut app = App {
+    App {
         status: options.title.clone(),
         link: Link::Connecting,
         notice: String::new(),
@@ -199,6 +207,8 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         shared,
         window: None,
         renderer: None,
+        #[cfg(windows)]
+        resize_pending: false,
         pointer: None,
         held_keys: input::HeldKeys::default(),
         front_check_at: None,
@@ -223,9 +233,7 @@ pub fn run(event_loop: EventLoop<UiEvent>, options: Options, shared: Arc<Shared>
         remote_cursor: None,
         remote_shape: None,
         remote_cursor_size: (0, 0),
-    };
-    event_loop.run_app(&mut app)?;
-    Ok(app.exit_reason)
+    }
 }
 
 /// A wake-up handle for the decode thread. It wakes the window once for any number of pictures
@@ -551,6 +559,20 @@ impl App {
     }
 
     fn present_latest(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if self.resize_pending {
+            // Read the final client area after WM_DPICHANGED/WM_SIZE. Intermediate sizes
+            // can already be stale by the time winit delivers their events.
+            let Some(window) = &self.window else { return };
+            let size = window.inner_size();
+            if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
+                return;
+            }
+            self.resize_pending = false;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.resize(size.width, size.height);
+            }
+        }
         let overlay = self.paint_overlay(event_loop);
         let Some(renderer) = self.renderer.as_mut() else { return };
         let first = renderer.picture_size().is_none();
@@ -795,6 +817,12 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::Frame => {
                 // Before looking, so that a picture decoded from here on wakes the window again.
                 self.shared.wake_taken();
+                // A redraw is already queued for the new client area. Leave the latest
+                // decoded frame in its single slot until that redraw takes it.
+                #[cfg(windows)]
+                if self.resize_pending {
+                    return;
+                }
                 self.present_latest(event_loop)
             }
             UiEvent::Cursor(shape) => self.set_cursor(event_loop, shape),
@@ -857,9 +885,10 @@ impl ApplicationHandler<UiEvent> for App {
         let for_remote_only = matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_));
         if let (Some(overlay), Some(window), false) = (self.overlay.as_mut(), &self.window, for_remote_only) {
             let repaint = overlay.on_window_event(window, &event, self.fullscreen);
-            // Both events already draw below. Queuing another redraw here keeps rendering
-            // indefinitely, including when the host is waiting for consent.
-            if repaint && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_)) {
+            // Moving an unchanged window on Windows doesn't change the picture or UI.
+            // Size and DPI transitions schedule their own redraw below.
+            let geometry = cfg!(windows) && matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. });
+            if repaint && !geometry && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_)) {
                 window.request_redraw();
             }
         }
@@ -877,6 +906,31 @@ impl ApplicationHandler<UiEvent> for App {
                 self.update_system_keys();
                 event_loop.exit();
             }
+            #[cfg(windows)]
+            WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
+                if let Some(window) = &self.window {
+                    // Keep the video in physical pixels. Growing/shrinking the window
+                    // around the pointer can otherwise move it back across the DPI boundary.
+                    // egui already received the scale change above for text and controls.
+                    if !self.fullscreen && !window.is_maximized() && window.is_minimized() != Some(true) {
+                        // Buffered DPI events can arrive after Windows has already applied
+                        // the suggested size. The swap chain still has the pre-move size.
+                        if let Some(renderer) = &self.renderer {
+                            let _ = inner_size_writer.request_inner_size(renderer.surface_size());
+                        }
+                    }
+                    self.resize_pending = true;
+                    window.request_redraw();
+                }
+            }
+            #[cfg(windows)]
+            WindowEvent::Resized(_) => {
+                self.resize_pending = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            #[cfg(not(windows))]
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
@@ -997,6 +1051,9 @@ impl ApplicationHandler<UiEvent> for App {
         }
     }
 }
+
+#[cfg(all(windows, test))]
+mod monitor_test;
 
 /// Writes a decoded frame as an RGB PNG, using the same BT.709 studio-range conversion as the
 /// shader.
