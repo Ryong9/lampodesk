@@ -289,6 +289,8 @@ pub enum Request {
     /// Takes a connection code handed over by a signaling server's administrator. Answers with
     /// the settings as they are afterwards.
     Enroll { code: String },
+    /// Upgrade a dedicated service pipe to a single outgoing viewer signaling session.
+    OpenViewer,
     /// Ends the agent: it ends every session, answers, and exits. Whether this machine shares
     /// its screen is kept for the next start. An agent from before this request answers
     /// `unknown_request`. This is also how an agent started with other rights (`run --replace`)
@@ -477,6 +479,7 @@ mod tests {
             Request::SetPassword { password: Some("correct horse".into()) },
             Request::RecentLog,
             Request::Enroll { code: "LD1.abc".into() },
+            Request::OpenViewer,
             Request::Shutdown,
         ];
         for (i, request) in requests.iter().enumerate() {

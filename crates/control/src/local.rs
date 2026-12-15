@@ -749,6 +749,40 @@ pub async fn connect(endpoint: &Path) -> Result<Client> {
     imp::connect(endpoint).await
 }
 
+/// Open only the verified, SYSTEM-owned pipe. Keep any bytes following the reply.
+#[cfg(windows)]
+pub async fn open_viewer() -> Result<(serde_json::Value, tokio::io::BufReader<tokio::net::windows::named_pipe::NamedPipeClient>)> {
+    let stream = imp::open(&service_endpoint()).await?;
+    viewer_handshake(stream).await
+}
+
+#[cfg(any(windows, test))]
+async fn viewer_handshake<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: S,
+) -> Result<(serde_json::Value, tokio::io::BufReader<S>)> {
+    use crate::{Request, ServerLine, PROTOCOL};
+    use tokio::io::AsyncWriteExt;
+    let mut pipe = tokio::io::BufReader::new(stream);
+    for (id, req) in [(1, Request::Hello { protocol: PROTOCOL }), (2, Request::OpenViewer)] {
+        let mut line = crate::encode_request(id, &req);
+        line.push('\n');
+        pipe.write_all(line.as_bytes()).await?;
+        let reply = crate::server::read_line(&mut pipe).await?
+            .ok_or_else(|| anyhow::anyhow!("the service closed the viewer connection"))?;
+        let ServerLine::Response { id: received, result } = crate::decode_server_line(&reply) else {
+            anyhow::bail!("invalid service response");
+        };
+        anyhow::ensure!(received == id, "unexpected service reply");
+        let value = result?;
+        if id == 2 {
+            return Ok((value, pipe));
+        }
+        let hello: crate::HelloReply = serde_json::from_value(value)?;
+        anyhow::ensure!(hello.mode == crate::Mode::Service && hello.protocol == PROTOCOL, "expected the Windows service");
+    }
+    unreachable!()
+}
+
 /// The process ID of this user's agent listening on `endpoint`. Windows only: it is how an
 /// agent takes over from one too old to be asked to stop.
 pub async fn agent_process_id(endpoint: &Path) -> Result<u32> {
@@ -801,6 +835,43 @@ mod tests {
 
     fn echo() -> Arc<dyn Handler> {
         Arc::new(Echo { events: broadcast::channel(16).0 })
+    }
+
+    #[tokio::test]
+    async fn dedicated_viewer_pipe_preserves_the_first_message_and_closes() {
+        struct Broker;
+        #[async_trait::async_trait]
+        impl Handler for Broker {
+            fn hello(&self) -> HelloReply {
+                HelloReply {protocol: PROTOCOL, agent_version: "test".into(), mode: Mode::Service}
+            }
+            fn events(&self) -> broadcast::Receiver<Event> { unreachable!() }
+            async fn handle(&self, _: Request) -> Result<Value,ControlError> { unreachable!() }
+            async fn open_viewer(&self) -> Result<crate::ViewerChannel,ControlError> {
+                let (to_agent,mut input) = tokio::sync::mpsc::channel::<String>(2);
+                let (output,from_agent) = tokio::sync::mpsc::channel(2);
+                output.send("first".into()).await.unwrap();
+                tokio::spawn(async move {
+                    while let Some(line)=input.recv().await {
+                        if output.send(line.trim().to_string()).await.is_err(){break;}
+                    }
+                });
+                Ok(crate::ViewerChannel {setup:json!({"route":1}),to_agent,from_agent})
+            }
+        }
+        let (client,server)=tokio::io::duplex(4096);
+        let task=tokio::spawn(crate::serve_connection(server,Arc::new(Broker),crate::Peer::default()));
+        let (setup,mut pipe)=viewer_handshake(client).await.unwrap();
+        assert_eq!(setup["route"],1);
+        let mut line=String::new();
+        pipe.read_line(&mut line).await.unwrap();
+        assert_eq!(line,"first\n");
+        pipe.write_all(b"test\n").await.unwrap();
+        line.clear();
+        pipe.read_line(&mut line).await.unwrap();
+        assert_eq!(line,"test\n");
+        drop(pipe);
+        tokio::time::timeout(Duration::from_secs(2),task).await.unwrap().unwrap();
     }
 
     fn endpoint(tag: &str) -> PathBuf {

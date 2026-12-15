@@ -16,6 +16,8 @@ mod shortcuts;
 mod system_keys;
 mod words;
 mod trust;
+#[cfg(windows)]
+mod service_signal;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -121,9 +123,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Connect { id, view_only, trust_pc, test_pointer, test_send_file, test_pick } => {
+            let use_service = cli.config.is_none() && lampodesk_control::service_installed();
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
             lampodesk_core::logging::ended(connect(
                 config_path,
+                use_service,
                 id,
                 view_only,
                 trust_pc,
@@ -184,6 +188,7 @@ fn read_password() -> Result<String> {
 
 fn connect(
     config_path: PathBuf,
+    use_service: bool,
     id: String,
     view_only: bool,
     trust_pc: bool,
@@ -225,7 +230,7 @@ fn connect(
         let _guard = QuitIfPanicking(ui.clone(), "network session");
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let quit = ui.clone();
-        let params = session::Params { config, device_id, password, view_only, trust_pc };
+        let params = session::Params { config, device_id, password, view_only, trust_pc, use_service };
         let result = runtime.block_on(session::run(params, session_shared, ui, units_tx, input_rx));
         // Whatever the reason, the session is over: close the window.
         let _ = quit.send_event(app::UiEvent::Quit(String::new()));

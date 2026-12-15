@@ -26,6 +26,13 @@ pub struct Peer {
     pub session: Option<u32>,
 }
 
+/// Private, single-connection signaling channel. Never publish it to subscribers.
+pub struct ViewerChannel {
+    pub setup: Value,
+    pub to_agent: mpsc::Sender<String>,
+    pub from_agent: mpsc::Receiver<String>,
+}
+
 /// What the agent does with requests. `hello` and `subscribe` are handled by the connection.
 #[async_trait::async_trait]
 pub trait Handler: Send + Sync + 'static {
@@ -36,6 +43,9 @@ pub trait Handler: Send + Sync + 'static {
         Ok(())
     }
     async fn handle(&self, request: Request) -> Result<Value, ControlError>;
+    async fn open_viewer(&self) -> Result<ViewerChannel, ControlError> {
+        Err(ControlError::new(ControlError::UNSUPPORTED, "viewer signaling requires the Windows service"))
+    }
     fn events(&self) -> broadcast::Receiver<Event>;
 }
 
@@ -106,6 +116,39 @@ where
                 break;
             }
             Ok(_) if !greeted => Err(ControlError::new(ControlError::BAD_REQUEST, "the first request must be hello")),
+            Ok(Request::OpenViewer) if forwarder.is_some() => {
+                Err(ControlError::new(ControlError::BAD_REQUEST, "use a dedicated viewer connection"))
+            }
+            Ok(Request::OpenViewer) => {
+                let opened = match handler.admit(&Request::OpenViewer, peer) {
+                    Ok(()) => handler.open_viewer().await,
+                    Err(e) => Err(e),
+                };
+                let mut bridge = match opened {
+                    Ok(bridge) => bridge,
+                    Err(e) => {
+                        let _ = out.send(encode_response(id, &Err(e))).await;
+                        break;
+                    }
+                };
+                let response = encode_response(id, &Ok(bridge.setup));
+                if response.len() >= MAX_LINE_BYTES || out.send(response).await.is_err() {
+                    break;
+                }
+                // A line read must not be cancelled and resumed halfway through a message.
+                let upload = async {
+                    while let Ok(Some(line)) = read_line(&mut reader).await {
+                        if bridge.to_agent.send(line).await.is_err() { break; }
+                    }
+                };
+                let download = async {
+                    while let Some(line) = bridge.from_agent.recv().await {
+                        if line.len() >= MAX_LINE_BYTES || out.send(line).await.is_err() { break; }
+                    }
+                };
+                tokio::select! { _ = upload => {}, _ = download => {}, _ = out.closed() => {} }
+                break;
+            }
             Ok(Request::Subscribe) => {
                 if forwarder.is_none() {
                     let mut events = handler.events();

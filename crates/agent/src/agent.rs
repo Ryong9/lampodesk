@@ -689,10 +689,37 @@ impl Handler for Agent {
                 }
             }
             // The connection answers these itself.
-            Request::Hello { .. } | Request::Subscribe => {
+            Request::Hello { .. } | Request::Subscribe | Request::OpenViewer => {
                 Err(ControlError::new(ControlError::BAD_REQUEST, "not valid here"))
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn open_viewer(&self) -> Result<lampodesk_control::ViewerChannel, ControlError> {
+        use lampodesk_core::signal::{self, viewer};
+        if self.mode != Mode::Service {
+            return Err(invalid("viewer signaling requires the Windows service"));
+        }
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let slot = SLOTS.try_acquire().map_err(|_| invalid("too many outgoing viewers"))?;
+        let config = self.inner.lock().unwrap().config.clone();
+        if config.signal_access().is_none() {
+            return Err(invalid("enter a connection code for this signaling server"));
+        }
+        let setup = reply(viewer::ViewerRoute::from_config(&config))?;
+        let server = signal::connect(&config).await.map_err(|e| {
+            let message = e.downcast_ref::<signal::Refused>().map(|r| r.0.as_str())
+                .unwrap_or("could not connect to the signaling server through the Windows service");
+            ControlError::new(ControlError::INTERNAL, message)
+        })?;
+        let (to_agent, input) = mpsc::channel(32);
+        let (output, from_agent) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let _slot = slot;
+            viewer::relay(server, input, output).await;
+        });
+        Ok(lampodesk_control::ViewerChannel { setup, to_agent, from_agent })
     }
 
     fn events(&self) -> broadcast::Receiver<Event> {
@@ -736,6 +763,7 @@ fn service_admits(request: &Request, peer: Peer, console: Option<u32>) -> Result
                  on or off or disconnect a viewer",
             ))
         }
+        Request::OpenViewer if !at_console => Err(invalid("only the current console session can use this device's enrollment")),
         Request::SetPassword { .. } | Request::Enroll { .. } if !at_console && !peer.elevated => {
             Err(who_may_connect())
         }
@@ -962,6 +990,12 @@ mod tests {
         let service = Peer { elevated: true, session: Some(0) };
         let unknown = Peer { elevated: false, session: None };
         let admits = |request: &Request, peer: Peer| service_admits(request, peer, Some(CONSOLE));
+
+        admits(&Request::OpenViewer, at_screen).unwrap();
+        for peer in [elsewhere, admin_elsewhere, service, unknown] {
+            assert!(admits(&Request::OpenViewer, peer).is_err());
+        }
+        assert!(service_admits(&Request::OpenViewer, unknown, None).is_err());
 
         let consent = Request::AnswerConsent { session: "s".into(), allow: true };
         admits(&consent, at_screen).unwrap();

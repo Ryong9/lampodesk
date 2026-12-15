@@ -1,5 +1,8 @@
 //! Client side of the signaling WebSocket.
 
+#[cfg(windows)]
+pub mod viewer;
+
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 

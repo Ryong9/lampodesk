@@ -54,6 +54,7 @@ const CLOCK_SAMPLES: usize = 20;
 
 pub struct Params {
     pub config: Config,
+    pub use_service: bool,
     pub device_id: String,
     pub password: String,
     /// Do not push this machine's clipboard to the host.
@@ -240,9 +241,20 @@ enum AuthState {
     Authenticated,
 }
 
+async fn open_signal(params: &mut Params) -> Result<SignalConn> {
+    if params.use_service {
+        #[cfg(windows)]
+        return crate::service_signal::connect(&mut params.config).await;
+        #[cfg(not(windows))]
+        bail!("service signaling requires Windows");
+    }
+    ViewerProgress::Contacting(server_authority(&params.config.signal_url).to_owned()).report();
+    signal::connect(&params.config).await
+}
+
 /// Runs the session to completion and returns why it ended.
 pub async fn run(
-    params: Params,
+    mut params: Params,
     shared: Arc<Shared>,
     ui: EventLoopProxy<UiEvent>,
     units: StdSender<AccessUnit>,
@@ -254,8 +266,7 @@ pub async fn run(
     let pretty_id = lampodesk_core::config::format_device_id(&params.device_id);
 
     status(format!("{pretty_id}: contacting server…"), Link::Connecting);
-    ViewerProgress::Contacting(server_authority(&params.config.signal_url).to_owned()).report();
-    let SignalConn { tx: signal, rx: mut from_host } = signal::connect(&params.config)
+    let SignalConn { tx: signal, rx: mut from_host } = open_signal(&mut params)
         .await.inspect_err(|_| ViewerProgress::ServerFailed.report())?;
     ViewerProgress::ServerConnected.report();
     let _ = signal.send(SignalMsg::Connect { device_id: params.device_id.clone() });
