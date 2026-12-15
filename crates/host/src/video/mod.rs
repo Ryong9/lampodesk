@@ -15,6 +15,8 @@ mod mac;
 mod refine;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub(crate) mod stats;
 
 /// One encoded access unit (Annex B), ready to be packetised.
 pub struct EncodedFrame {
@@ -22,6 +24,8 @@ pub struct EncodedFrame {
     pub keyframe: bool,
     /// Wall-clock time the frame was captured, microseconds since the Unix epoch.
     pub capture_us: u64,
+    #[cfg(windows)]
+    pub(crate) enqueued: Option<std::time::Instant>,
 }
 
 /// The host's pointer image, for the viewer to draw locally.
@@ -55,6 +59,8 @@ pub struct DisplayRect {
 
 /// Shared between the capture thread and the session that consumes its output.
 pub struct VideoControl {
+    #[cfg(windows)]
+    pub(crate) diagnostics: std::sync::OnceLock<stats::Stats>,
     stop: AtomicBool,
     paused: AtomicBool,
     keyframe: AtomicBool,
@@ -66,6 +72,8 @@ pub struct VideoControl {
 impl VideoControl {
     pub fn new(target_bitrate: Arc<AtomicU64>) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(windows)]
+            diagnostics: Default::default(),
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),

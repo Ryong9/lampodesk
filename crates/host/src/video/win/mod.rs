@@ -230,12 +230,16 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
 
         // Encoded output first: a finished frame should not wait behind the next capture.
         while let Some(out) = stage.encoder.poll_output().map_err(|e| stage.encoder_error(e))? {
+            if let Some(stats) = control.diagnostics.get() {
+                stats.encoded(out.timestamp_us, out.keyframe, out.data.len());
+            }
             stage.encoded = true;
             refine.encoded(out.data.len());
             sink(VideoEvent::Frame(EncodedFrame {
                 data: out.data,
                 keyframe: out.keyframe,
                 capture_us: out.timestamp_us,
+                enqueued: None,
             }));
         }
 
@@ -281,6 +285,11 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
 
         match stage.capturer.acquire(&stage.device, ACQUIRE_TIMEOUT_MS) {
             Ok(acquired) => {
+                if acquired.image_changed {
+                    if let Some(stats) = control.diagnostics.get() {
+                        stats.captured();
+                    }
+                }
                 if let Some(cursor) = acquired.cursor {
                     sink(VideoEvent::Cursor(cursor));
                 }
@@ -347,6 +356,9 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             refine.keyframe(Instant::now());
         }
         let texture = stage.converter.convert()?;
+        if let Some(stats) = control.diagnostics.get() {
+            stats.submitting(capture_us);
+        }
         stage.encoder.encode(&texture, capture_us, force_keyframe).map_err(|e| stage.encoder_error(e))?;
         dirty = false;
         force_keyframe = false;
