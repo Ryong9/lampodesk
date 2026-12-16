@@ -95,6 +95,9 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub signal_url: String,
+    /// None for unsupported agents or profiles. Empty means DNS only unless overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_lan_ip: Option<String>,
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
@@ -135,6 +138,9 @@ pub fn display_shows(fps: u32, display_hz: Option<u32>) -> bool {
 pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_url: Option<String>,
+    /// (enrolled URL, private IPv4). An empty address clears the preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_lan_ip: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_input: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +159,7 @@ impl SettingsPatch {
     /// rate. An agent running with administrator rights takes those from such a client only.
     pub fn decides_access(&self) -> bool {
         self.signal_url.is_some()
+            || self.signal_lan_ip.is_some()
             || self.allow_input.is_some()
             || self.allow_clipboard.is_some()
             || self.allow_file_transfer.is_some()
@@ -439,6 +446,7 @@ mod tests {
         assert!(!SettingsPatch::default().decides_access());
         for patch in [
             SettingsPatch { signal_url: Some("wss://example.test".into()), ..Default::default() },
+            SettingsPatch { signal_lan_ip: Some(("wss://example.test".into(), "10.0.0.4".into())), ..Default::default() },
             SettingsPatch { allow_input: Some(true), ..Default::default() },
             SettingsPatch { allow_clipboard: Some(true), ..Default::default() },
             SettingsPatch { allow_file_transfer: Some(true), ..Default::default() },
@@ -639,6 +647,7 @@ mod tests {
     fn settings_never_carry_secrets() {
         let text = serde_json::to_string(&Settings {
             signal_url: "wss://signal.example.com".into(),
+            signal_lan_ip: None,
             allow_input: true,
             allow_clipboard: true,
             allow_file_transfer: false,

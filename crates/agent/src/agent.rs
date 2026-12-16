@@ -81,6 +81,7 @@ fn invalid(message: impl Into<String>) -> ControlError {
 fn access_settings(patch: &SettingsPatch) -> Vec<&'static str> {
     [
         (patch.signal_url.is_some(), "the signaling server"),
+        (patch.signal_lan_ip.is_some(), "the signaling server LAN address"),
         (patch.allow_input.is_some(), "keyboard and mouse control"),
         (patch.allow_clipboard.is_some(), "clipboard sharing"),
         (patch.allow_file_transfer.is_some(), "file transfer"),
@@ -447,6 +448,8 @@ impl Agent {
         let inner = self.inner.lock().unwrap();
         Settings {
             signal_url: inner.config.signal_url.clone(),
+            signal_lan_ip: (inner.config.enrolled() && inner.config.signal_url.starts_with("wss://"))
+                .then(|| inner.config.signal_lan_ip.map(|ip| ip.to_string()).unwrap_or_default()),
             allow_input: inner.config.host.allow_input,
             allow_clipboard: inner.config.host.allow_clipboard,
             allow_file_transfer: inner.config.host.allow_file_transfer,
@@ -493,6 +496,18 @@ impl Agent {
                 // A key from a connection code stays tied to the address it came with: at another
                 // address it is kept and not sent, and back at that address it is used again.
                 config.signal_url = url;
+            }
+            if let Some((url, value)) = patch.signal_lan_ip {
+                if !config.enrolled() || url != config.signal_url || !url.starts_with("wss://") {
+                    return Err(invalid("reload the enrolled server before editing its LAN address"));
+                }
+                config.signal_lan_ip = if value.is_empty() {
+                    None
+                } else {
+                    let ip = value.parse::<std::net::Ipv4Addr>().ok().filter(|ip| ip.is_private())
+                        .ok_or_else(|| invalid("enter a private IPv4 address or leave it empty"))?;
+                    Some(ip)
+                };
             }
             if let Some(allow) = patch.allow_input {
                 config.host.allow_input = allow;
@@ -1398,6 +1413,29 @@ mod tests {
             let text = agent.handle(request).await.unwrap().to_string();
             assert!(!text.contains(&generated) && !text.contains("password") && !text.contains("token"), "{text}");
         }
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn lan_settings_are_scoped_validated_and_saved() {
+        use lampodesk_core::enroll::{new_secret, ConnectionCode};
+        let path = seeded("lan-setting", false);
+        let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        let url = "wss://company.example";
+        agent.enroll(ConnectionCode { signal_url: url.into(), key: new_secret(), relay: None }.encode()).unwrap();
+        let set = |server: &str, ip: &str| agent.set_settings(SettingsPatch {
+            signal_lan_ip: Some((server.into(), ip.into())), ..Default::default()
+        });
+        set(url, "10.0.0.4").unwrap();
+        for bad in ["127.0.0.1", "203.0.113.5", "10.0.0.4:443", "localhost"] {
+            assert!(set(url, bad).is_err());
+        }
+        assert!(set("wss://other.example", "10.0.0.5").is_err());
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.signal_lan_ip.unwrap().to_string(), "10.0.0.4");
+        assert!(saved.enrolled());
+        set(url, "").unwrap();
+        assert!(Config::load(&path).unwrap().signal_lan_ip.is_none());
         cleanup(&path);
     }
 

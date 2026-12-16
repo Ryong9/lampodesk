@@ -81,6 +81,21 @@ fn lan_route(uri: &Uri, setting: &str) -> Option<SocketAddrV4> {
     }
 }
 
+/// Share one destination between the viewer, the host and the macOS recovery probe.
+pub fn configured_lan_route(config: &crate::config::Config) -> Option<SocketAddrV4> {
+    route_for(config, std::env::var("LAMPODESK_SIGNAL_LAN_ROUTE").ok().as_deref())
+}
+
+fn route_for(config: &crate::config::Config, fallback: Option<&str>) -> Option<SocketAddrV4> {
+    let uri = config.signal_url.parse::<Uri>().ok()?;
+    if config.enrolled() && uri.scheme_str() == Some("wss") && uri.authority().is_some() {
+        if let Some(ip) = config.signal_lan_ip.filter(Ipv4Addr::is_private) {
+            return Some(SocketAddrV4::new(ip, uri.port_u16().unwrap_or(443)));
+        }
+    }
+    lan_route(&uri, fallback?)
+}
+
 pub async fn connect(config: &crate::config::Config) -> Result<SignalConn> {
     use lampodesk_enroll::proof;
     let url = config.signal_url.as_str();
@@ -109,7 +124,7 @@ pub async fn connect(config: &crate::config::Config) -> Result<SignalConn> {
         request.headers_mut().insert(KEY_HEADER, header(&key_header_value(&access.key))?);
         request.headers_mut().insert(DEVICE_HEADER, header(&access.device)?);
     }
-    let route = std::env::var("LAMPODESK_SIGNAL_LAN_ROUTE").ok().and_then(|setting| lan_route(request.uri(), &setting));
+    let route = configured_lan_route(config);
     let connect_to_server = async {
         if let Some(route) = route {
             // Only the TCP destination changes. The original request supplies the TLS name
@@ -219,6 +234,42 @@ pub async fn connect(config: &crate::config::Config) -> Result<SignalConn> {
 #[cfg(test)]
 mod lan_route_tests {
     use super::*;
+
+    #[test]
+    fn saved_route_survives_reload_and_is_bound_to_one_enrollment() {
+        use crate::config::Config;
+        use lampodesk_enroll::{new_secret, ConnectionCode};
+        let mut config = Config::default();
+        let code = |url: &str| ConnectionCode {
+            signal_url: url.into(), key: new_secret(), relay: None,
+        }.encode();
+        let url = "wss://signal.example:9443/ws";
+        config.enroll(&code(url)).unwrap();
+        config.signal_lan_ip = Some(Ipv4Addr::new(192, 168, 1, 5));
+        let mut saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let route = |c: &Config| route_for(c, None);
+        let fallback = Some("signal.example:9443=10.0.0.7");
+        assert_eq!(route_for(&saved, fallback), route(&saved));
+        assert_eq!(route(&saved).unwrap().to_string(), "192.168.1.5:9443");
+        let mut cleared = saved.clone();
+        cleared.signal_lan_ip = None;
+        assert_eq!(route_for(&cleared, fallback).unwrap().to_string(), "10.0.0.7:9443");
+        assert!(route(&cleared).is_none());
+        cleared.signal_url = "ws://127.0.0.1".into();
+        cleared.signal_key_url = cleared.signal_url.clone();
+        cleared.signal_lan_ip = saved.signal_lan_ip;
+        assert!(route(&cleared).is_none());
+        saved.signal_url = "wss://another.example".into();
+        assert!(route(&saved).is_none());
+        saved.enroll(&code(url)).unwrap();
+        assert_eq!(route(&saved), route(&config));
+        for ip in ["127.0.0.1", "203.0.113.5", "169.254.1.2"] {
+            saved.signal_lan_ip = Some(ip.parse().unwrap());
+            assert!(route(&saved).is_none());
+        }
+        saved.enroll(&code("wss://another.example")).unwrap();
+        assert!(saved.signal_lan_ip.is_none());
+    }
 
     #[test]
     fn private_route_is_scoped_to_exact_tls_authority_and_keeps_port() {
