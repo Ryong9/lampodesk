@@ -23,6 +23,8 @@ use crate::history::History;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod screen_recording;
+#[cfg(target_os = "macos")]
+pub(crate) mod lan_recovery;
 
 pub struct Agent {
     me: Weak<Agent>,
@@ -32,6 +34,8 @@ pub struct Agent {
     inner: Mutex<Inner>,
     /// Told when a controller has asked the agent to end.
     shutdown: tokio::sync::Notify,
+    #[cfg(target_os = "macos")]
+    check_lan: tokio::sync::Notify,
     /// This agent runs with administrator rights. See [`Agent::admit`] for what that changes.
     elevated: bool,
     /// Whether this is the agent of the Windows service, which runs as SYSTEM.
@@ -50,6 +54,8 @@ struct Inner {
     consents: Vec<ConsentInfo>,
     /// Counts starts and stops of the backend. An event from an earlier start is stale.
     generation: u64,
+    #[cfg(target_os = "macos")]
+    lan: lan_recovery::Recovery,
     history: History,
 }
 
@@ -126,6 +132,8 @@ impl Agent {
             backend,
             events: broadcast::channel(64).0,
             shutdown: tokio::sync::Notify::new(),
+            #[cfg(target_os = "macos")]
+            check_lan: tokio::sync::Notify::new(),
             inner: Mutex::new(Inner {
                 config,
                 state: AgentState::Off,
@@ -134,6 +142,8 @@ impl Agent {
                 registered: false,
                 consents: Vec::new(),
                 generation: 0,
+                #[cfg(target_os = "macos")]
+                lan: Default::default(),
                 history,
             }),
             elevated,
@@ -213,6 +223,8 @@ impl Agent {
         let generation = {
             let mut inner = self.inner.lock().unwrap();
             inner.generation += 1;
+            #[cfg(target_os = "macos")]
+            inner.lan.reset();
             inner.sessions.clear();
             inner.registered = false;
             inner.consents.clear();
@@ -307,6 +319,10 @@ impl Agent {
         let mut inner = self.inner.lock().unwrap();
         if generation != inner.generation {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if inner.lan.observe(&event, std::time::Instant::now()) {
+            self.check_lan.notify_one();
         }
         match event {
             BackendEvent::IdAssigned(_) => unreachable!("taken above"),
@@ -900,6 +916,43 @@ mod tests {
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn lan_recovery_waits_for_an_idle_host_and_rechecks_the_generation() {
+        use std::time::Instant;
+        let path = seeded("lan", true);
+        let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        let generation = agent.inner.lock().unwrap().generation;
+        let event = |event| agent.on_backend_event(generation, event);
+        let ready = || lan_recovery::eligible(&agent.inner.lock().unwrap(), Instant::now());
+        event(BackendEvent::Registered);
+        agent.inner.lock().unwrap().lan.age_registration();
+        event(BackendEvent::SessionStarted { session: "s".into(), address: "test".into(), device: None });
+        for _ in 0..4 {
+            event(BackendEvent::Reconnecting);
+        }
+        assert!(!ready());
+        event(BackendEvent::SessionEnded { session: "s".into(), reason: "done".into() });
+        assert!(ready());
+        event(BackendEvent::ConsentRequested {
+            session: "next".into(), address: "test".into(), timeout_secs: 30,
+            previously_connected: false, device: None,
+        });
+        assert!(!ready());
+        event(BackendEvent::ConsentClosed { session: "next".into(), outcome: ConsentEnd::Declined });
+        assert!(ready());
+        event(BackendEvent::AuthFailed { address: "test".into(), recent_failures: 1 });
+        assert!(!ready());
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        assert!(!ready());
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        for _ in 0..8 {
+            event(BackendEvent::Reconnecting);
+        }
+        assert!(!lan_recovery::eligible(&agent.inner.lock().unwrap(), Instant::now() + Duration::from_secs(600)));
+        cleanup(&path);
     }
 
     #[tokio::test]
