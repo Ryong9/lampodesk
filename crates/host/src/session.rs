@@ -503,6 +503,8 @@ enum AuthState {
 }
 
 struct Video {
+    #[cfg(target_os = "macos")]
+    _report: lampodesk_core::video_log::Reporter,
     #[cfg(windows)]
     _reporter: std::sync::mpsc::Sender<()>,
     control: Arc<VideoControl>,
@@ -1068,7 +1070,6 @@ pub(crate) async fn run(
                             log::info!("[{session}] {} pictures a second were asked for; the display gives {fps}", config.host.fps);
                         }
                         let (started_video, queue) = begin_video(
-                            #[cfg(windows)]
                             &session,
                             #[cfg(windows)]
                             &diagnostics,
@@ -1136,7 +1137,7 @@ pub(crate) async fn run(
                             video.last_frame = Some(now);
                             let (capture_us, encoded_at_us, size) = (frame.capture_us, lampodesk_core::clock::now_us(), frame.data.len());
                             let sample = Sample { data: Bytes::from(frame.data), duration, ..Sample::new(now) };
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             let write_start = Instant::now();
                             #[cfg(windows)]
                             if let Some(stats) = diag { stats.writing(write_start,frame.keyframe.then_some(capture_us)); }
@@ -1145,6 +1146,8 @@ pub(crate) async fn run(
                             if let Some(stats) = diag {
                                 stats.written(write_start, capture_us, frame.keyframe, result.is_ok());
                             }
+                            #[cfg(target_os = "macos")]
+                            video.control.timing.lock().unwrap().written(capture_us, encoded_at_us, write_start.elapsed(), result.is_ok());
                             if let Err(e) = result {
                                 log::debug!("[{session}] frame not sent: {e}");
                             }
@@ -1290,7 +1293,6 @@ async fn handle_message(
 /// which is short and bounded so that a slow network shows up as dropped frames, not as latency
 /// or memory. The end of the capture is reported on the session's event queue.
 fn begin_video(
-    #[cfg(windows)]
     session: &str,
     #[cfg(windows)]
     diagnostics: &std::sync::OnceLock<video::stats::Stats>,
@@ -1312,6 +1314,13 @@ fn begin_video(
         stats.encoder_start(encoder_bitrate.load(Ordering::Relaxed));
         stats.report(session, ssrc, target_bitrate.clone(), diagnostic_path)
     };
+    #[cfg(target_os = "macos")]
+    let report = {
+        let observed = control.clone();
+        lampodesk_core::video_log::Reporter::start(session, "host", move || {
+            observed.timing.lock().unwrap().snapshot()
+        })
+    };
     let (frames_tx, frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
 
     let thread_control = control.clone();
@@ -1325,6 +1334,8 @@ fn begin_video(
                 .store((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64, Ordering::Relaxed);
             let event = match event {
                 VideoEvent::Frame(mut frame) => {
+                    #[cfg(target_os = "macos")]
+                    sink_control.timing.lock().unwrap().encoded(frame.capture_us, lampodesk_core::clock::now_us());
                     frame.data = lampodesk_core::h264::insert_timing_sei(&frame.data, frame.capture_us);
                     #[cfg(windows)]
                     { frame.enqueued = Some(Instant::now()); }
@@ -1348,6 +1359,8 @@ fn begin_video(
     (Video {
         #[cfg(windows)]
         _reporter: reporter,
+        #[cfg(target_os = "macos")]
+        _report: report,
         control, track, ssrc, payload_type, last_frame: None, stats: SendStats::default()
     }, frames_rx)
 }
@@ -1366,6 +1379,8 @@ fn deliver(queue: &mpsc::Sender<VideoEvent>, control: &VideoControl, event: Vide
             if let Some(stats) = control.diagnostics.get() {
                 stats.dropped();
             }
+            #[cfg(target_os = "macos")]
+            { control.timing.lock().unwrap().queue_drops += 1; }
             control.request_keyframe();
         }
         Err(mpsc::error::TrySendError::Full(event)) => {
@@ -1748,6 +1763,8 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, FRAME_QUEUE, "the queue holds what fits and nothing more");
+        #[cfg(target_os = "macos")]
+        assert_eq!(control.timing.lock().unwrap().queue_drops, (200 - FRAME_QUEUE) as u64);
         assert!(control.take_keyframe_request(), "a dropped frame must be followed by a keyframe");
         assert!(!control.stopped());
     }
