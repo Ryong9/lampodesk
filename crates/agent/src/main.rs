@@ -156,6 +156,23 @@ struct RunArgs {
     user_mode: bool,
 }
 
+/// Only this process should stay out of the Dock. The enclosing app's Info.plist
+/// also belongs to the controller, which needs a normal window and Dock icon.
+#[cfg(target_os = "macos")]
+fn run_in_background() -> Result<()> {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let main = objc2::MainThreadMarker::new().context("starting the agent on the main thread")?;
+    objc2::rc::autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(main);
+        let policy = NSApplicationActivationPolicy::Prohibited;
+        if app.activationPolicy() != policy && !app.setActivationPolicy(policy) {
+            anyhow::bail!("macOS refused to run the agent in the background");
+        }
+        Ok(())
+    })
+}
+
 fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == agent::screen_recording::PROBE) {
@@ -170,6 +187,11 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Run(RunArgs::default()));
+    // Set the policy on the main thread before host services can initialise AppKit.
+    #[cfg(target_os = "macos")]
+    if matches!(command, Command::Run(_)) {
+        run_in_background()?;
+    }
     #[cfg(windows)]
     if let Command::Service { action } = command {
         return service_command(action);

@@ -13,6 +13,23 @@ sys.dont_write_bytecode = True
 from build import OUTPUT, PROGRAMS, check_versions
 
 
+def check_dock_policy(controller, env):
+    # Scope the check to this controller and its child. The user may have another
+    # copy open, and inspecting the Dock itself would require Accessibility access.
+    agent = subprocess.check_output(
+        ["/usr/bin/pgrep", "-P", str(controller.pid), "-x", "lampodesk-agent"],
+        text=True, env=env, timeout=5,
+    ).strip()
+    subprocess.run(["/usr/bin/swift", "-", str(controller.pid), str(int(agent))],
+                   input="""
+import AppKit
+let controller = NSRunningApplication(processIdentifier: Int32(CommandLine.arguments[1])!)
+let agent = NSRunningApplication(processIdentifier: Int32(CommandLine.arguments[2])!)
+guard controller?.activationPolicy == .regular else { fatalError("Controller missing from Dock") }
+guard agent?.activationPolicy == .prohibited else { fatalError("Agent is not background-only") }
+""", text=True, env=env, check=True, timeout=60)
+
+
 def smoke(app, home):
     macos = app / "Contents" / "MacOS"
     info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
@@ -45,6 +62,7 @@ def smoke(app, home):
             time.sleep(0.15)
         else:
             raise SystemExit("The controller did not start its bundled agent")
+        check_dock_policy(controller, env)
         subprocess.run([macos / "lampodesk-viewer", "--config", config, "device-code"],
                        env=env, stdout=subprocess.DEVNULL, check=True, timeout=10)
         preferences = home / "Library/Preferences/com.lampodesk.app.plist"
@@ -72,4 +90,4 @@ if __name__ == "__main__":
                                 stderr=subprocess.PIPE)
         if verify.returncode == 0:
             raise SystemExit("Tampered resources passed signature verification")
-    print("Isolated controller, agent, viewer and tamper checks passed.")
+    print("Isolated controller, background agent, Dock policy, viewer and tamper checks passed.")
