@@ -1,4 +1,4 @@
-//! Windows sender experiment. Keep the rtc queue, scheduling, feedback and drop policy.
+//! Windows sender pacing. Both RTP queues draw from the same dynamic token bucket.
 use super::stats::Stats;
 use rtc::interceptor::{
     Interceptor, PacerBuilder, PacerInterceptor, StreamInfo, TaggedPacket, PACER_MIN_BURST_BITS,
@@ -18,6 +18,7 @@ pub(crate) struct WindowsPacer {
     inner: PacerInterceptor,
     // One timestamp per accepted RTP packet. RTCP bypasses the media queue.
     arrivals: VecDeque<Instant>,
+    retry_arrivals: VecDeque<Instant>,
     diagnostics: Arc<OnceLock<Stats>>,
 }
 
@@ -27,8 +28,10 @@ impl WindowsPacer {
             inner: PacerBuilder::new()
                 .with_target_bitrate(initial_bps)
                 .with_burst_bits(burst_bits(initial_bps))
-                .build(),
+                .build()
+                .with_retry_priority(),
             arrivals: VecDeque::new(),
+            retry_arrivals: VecDeque::new(),
             diagnostics,
         }
     }
@@ -70,9 +73,19 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WindowsPacer {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let before = self.inner.queued();
+        let suppressed = self.inner.suppressed_retries();
         self.inner.handle_write(msg)?;
         if self.inner.queued() > before {
-            self.arrivals.push_back(Instant::now());
+            let arrivals = if self.inner.queued_retries() > self.retry_arrivals.len() {
+                &mut self.retry_arrivals
+            } else {
+                &mut self.arrivals
+            };
+            arrivals.push_back(Instant::now());
+        } else if self.inner.suppressed_retries() > suppressed {
+            if let Some(stats) = self.diagnostics.get() {
+                stats.retry_suppressed();
+            }
         }
         Ok(())
     }
@@ -86,16 +99,23 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WindowsPacer {
         self.inner.handle_timeout(now)?;
         let remaining = self.inner.queued();
         if remaining < before {
-            if let (Some(stats), Some(&oldest)) = (self.diagnostics.get(), self.arrivals.front()) {
+            // Releases need not follow arrival order across classes. The first
+            // packet drained from each FIFO has that class's longest wait.
+            let retries = self.retry_arrivals.len() - self.inner.queued_retries();
+            let normal = before - remaining - retries;
+            let wait = |at| released_at.saturating_duration_since(at);
+            let normal_wait = self.arrivals.drain(..normal).next().map(wait);
+            let retry_wait = self.retry_arrivals.drain(..retries).next().map(wait);
+            if let Some(stats) = self.diagnostics.get() {
                 stats.paced(
                     released_at,
-                    released_at.saturating_duration_since(oldest),
+                    normal_wait,
+                    retry_wait,
                     self.inner.pacer().burst_bits() as u64,
                     before,
                     remaining,
                 );
             }
-            self.arrivals.drain(..before - remaining);
         }
         Ok(())
     }
@@ -166,6 +186,111 @@ mod tests {
             count += 1;
         }
         count
+    }
+
+    fn released(p: &mut WindowsPacer, at: Instant) -> Vec<u16> {
+        p.handle_timeout(at).unwrap();
+        let mut sequences = Vec::new();
+        while let Some(packet) = p.poll_write() {
+            let Packet::Rtp(rtp) = packet.message.packet else { panic!("expected RTP") };
+            sequences.push(rtp.header.sequence_number);
+        }
+        sequences
+    }
+
+    #[test]
+    fn a_repair_uses_the_next_available_budget_under_keyframe_load() {
+        let t = Instant::now();
+        let mut p = WindowsPacer::new(Default::default(), 6_000_000.0);
+        for seq in 0..192 {
+            p.handle_write(media(t, seq, false)).unwrap();
+        }
+        assert_eq!(released(&mut p, t), [0, 1, 2, 3, 4, 5]);
+        let feedback_at = t + Duration::from_millis(20);
+        p.handle_write(media(feedback_at, 0, true)).unwrap();
+        let batch = released(&mut p, feedback_at);
+        assert_eq!(batch, [0, 6, 7, 8, 9, 10]);
+        assert_eq!(p.inner.queued_retries(), 0);
+        assert_eq!(p.inner.queued(), 181);
+        assert!(p.retry_arrivals.is_empty());
+        assert_eq!(p.arrivals.len(), 181);
+    }
+
+    #[test]
+    fn retransmissions_share_the_budget_and_yield_to_waiting_media() {
+        let t = Instant::now();
+        let mut p = WindowsPacer::new(Default::default(), 500_000.0);
+        for seq in 10..=11 {
+            p.handle_write(media(t, seq, false)).unwrap();
+        }
+        for seq in 1..=7 {
+            p.handle_write(media(t, seq, true)).unwrap();
+        }
+        // A single packet fits at this rate. Fairness must span separate ticks.
+        for (i, seq) in [1, 2, 3, 10, 4, 5, 6, 11, 7].into_iter().enumerate() {
+            let at = t + Duration::from_millis(i as u64 * 20);
+            assert_eq!(released(&mut p, at), [seq]);
+            assert_eq!(tick(&mut p, at), 0);
+        }
+        assert!(p.arrivals.is_empty() && p.retry_arrivals.is_empty());
+    }
+
+    #[test]
+    fn coalesce_duplicates_but_allow_the_viewers_spaced_retry() {
+        let mut p = WindowsPacer::new(Default::default(), 6_000_000.0);
+        let t = Instant::now();
+        for (ms, expected) in [(0, 1), (1, 1), (101, 1)] {
+            p.handle_write(media(t + Duration::from_millis(ms), 8, true)).unwrap();
+            assert_eq!(p.inner.queued(), expected);
+        }
+        assert_eq!(tick(&mut p, t + Duration::from_millis(101)), 1);
+        for (ms, expected) in [(105, 0), (161, 1), (221, 0), (320, 1)] {
+            let at = t + Duration::from_millis(ms);
+            p.handle_write(media(at, 8, true)).unwrap();
+            assert_eq!(tick(&mut p, at), expected);
+        }
+        assert_eq!(p.inner.suppressed_retries(), 4);
+        assert_eq!(p.inner.dropped(), 0);
+    }
+
+    #[test]
+    fn priority_keeps_a_single_queue_limit_and_reserves_media_capacity() {
+        let mut p = WindowsPacer::new(Default::default(), 6_000_000.0);
+        let t = Instant::now();
+        for seq in 0..5000 {
+            p.handle_write(media(t, seq, true)).unwrap();
+        }
+        assert_eq!(p.inner.queued_retries(), 1024);
+        for seq in 5000..10000 {
+            p.handle_write(media(t, seq, false)).unwrap();
+        }
+        assert_eq!(p.inner.queued(), rtc::interceptor::PACER_DEFAULT_QUEUE_LIMIT);
+        assert_eq!(p.arrivals.len() + p.retry_arrivals.len(), p.inner.queued());
+        assert_eq!(p.inner.dropped() as usize + p.inner.queued(), 10000);
+    }
+
+    #[test]
+    fn deadline_follows_the_selected_packet_and_default_pacer_stays_fifo() {
+        let t = Instant::now();
+        let mut plain = PacerBuilder::new().build();
+        plain.handle_write(media(t, 1, false)).unwrap();
+        plain.handle_write(media(t, 2, true)).unwrap();
+        plain.handle_timeout(t).unwrap();
+        assert!(!plain.poll_write().unwrap().message.has(&Attribute::Retransmission));
+
+        let mut p = WindowsPacer::new(Default::default(), 500_000.0);
+        p.handle_write(media(t, 0, false)).unwrap();
+        assert_eq!(tick(&mut p, t), 1);
+        p.handle_write(media(t, 1, false)).unwrap();
+        let ordinary = p.poll_timeout().unwrap();
+        let mut short = media(t, 2, true);
+        if let Packet::Rtp(packet) = &mut short.message.packet {
+            packet.payload = vec![0u8; 25].into();
+        }
+        p.handle_write(short).unwrap();
+        assert!(p.poll_timeout().unwrap() < ordinary);
+        assert_eq!(released(&mut p, t), [2]);
+        assert!(p.poll_timeout().unwrap() > ordinary);
     }
 
     #[test]
@@ -311,6 +436,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "measures actual Windows runtime timer scheduling"]
     async fn windows_pacing_clock() {
@@ -386,7 +512,7 @@ mod tests {
                     frames += 1;
                 }
                 max_queue = max_queue.max(p.inner.queued());
-                if let Some(oldest) = p.arrivals.front() {
+                if let Some(oldest) = p.arrivals.front().into_iter().chain(p.retry_arrivals.front()).min() {
                     max_wait = max_wait.max(oldest.elapsed());
                 }
                 output += tick(&mut p, now);

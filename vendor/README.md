@@ -11,6 +11,9 @@
 
 ## 로컬 변경
 
+- Windows 호스트는 `pacing/sender.rs`의 `with_retry_priority()`를 켠다. 원본 RTP를 다시 보내는 현재 H.264 경로에서만 사용한다. 두 FIFO는 하나의 전송 예산과 합계 4,096패킷 한도를 공유한다. 두 큐가 모두 차 있으면 재전송 세 개 뒤 일반 영상 한 개를 보낸다. 재전송 큐는 최대 1,024개다.
+- 같은 SSRC·RTP 시각·순번의 재전송은 대기 중에 합친다. 최근 방출 1,024건을 기준으로 40ms 이내 반복과 150ms 내 세 번째 전송을 억제한다. 뷰어의 60ms 재요청은 첫 방출과의 간격이 충분하면 통과한다. 별도 RTX 순번을 쓰게 되면 원본 순번에 맞춰 중복 판정을 갱신해야 한다.
+- `VIDEO_NET event=retry_pacing`은 각 2초 구간에 방출된 일반 영상과 재전송의 최대 큐 대기 시간 및 중복 억제 건수를 기록한다. `cargo test --release --locked -p lampodesk-host windows_nack_timing_loopback -- --ignored --nocapture`는 223,171바이트 합성 키프레임의 첫 RTP 패킷을 요청해 호스트 NACK 처리 시작부터 UDP 쓰기 성공까지 측정한다.
 - `rtc-interceptor/src/video_probe.rs`에 메타데이터 관찰 지점을 정의한다. `nack/responder.rs`와 `pacing/sender.rs`는 수신 보고, 재전송 및 패킷 방출·드롭을 전달한다.
 - `webrtc/src/media_stream/track_local/static_sample.rs`와 `peer_connection/driver.rs`는 RTP 분할 수, 드라이버 오류, UDP 쓰기 결과를 전달한다. 수신 측 도착 여부는 뷰어 로그로 확인한다.
 - Windows 호스트가 `crates/host/src/video/stats/network.rs`에서 관찰자를 등록한다. 영상과 입력 내용은 보관하지 않는다.

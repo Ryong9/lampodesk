@@ -83,6 +83,10 @@ fn observe(ssrc: u32, event: Event) {
 
 #[derive(Default)]
 pub(super) struct Network {
+    #[cfg(test)]
+    first_nack: Option<Instant>,
+    #[cfg(test)]
+    first_retry_delay: Option<Duration>,
     bursts: [RollingBytes; 3],
     previous_release: Option<Instant>,
     burst_bits: Option<u64>,
@@ -103,6 +107,9 @@ struct Counts {
     udp_peak: [usize; 3],
     queue_peak: usize,
     max_wait: Duration,
+    normal_wait: Option<Duration>,
+    retry_wait: Option<Duration>,
+    retry_suppressed: u64,
     batches: u64,
     min_step: Option<Duration>,
     max_step: Duration,
@@ -152,10 +159,20 @@ impl RollingBytes {
 }
 
 impl Stats {
+    #[cfg(test)]
+    pub(crate) fn nack_to_udp(&self) -> Option<Duration> {
+        self.0.lock().unwrap().net.first_retry_delay
+    }
+
+    pub(crate) fn retry_suppressed(&self) {
+        self.0.lock().unwrap().net.window.retry_suppressed += 1;
+    }
+
     pub(crate) fn paced(
         &self,
         at: Instant,
-        wait: Duration,
+        normal_wait: Option<Duration>,
+        retry_wait: Option<Duration>,
         bits: u64,
         before: usize,
         remaining: usize,
@@ -165,7 +182,9 @@ impl Stats {
         net.burst_bits = Some(bits);
         let w = &mut net.window;
         w.queue_peak = w.queue_peak.max(before);
-        w.max_wait = w.max_wait.max(wait);
+        w.normal_wait = w.normal_wait.max(normal_wait);
+        w.retry_wait = w.retry_wait.max(retry_wait);
+        w.max_wait = w.normal_wait.max(w.retry_wait).unwrap_or_default();
         w.batches += 1;
         // Only compare consecutive releases if packets were queued between them.
         if let Some(last) = net.previous_release.filter(|_| net.depth > 0) {
@@ -246,6 +265,8 @@ impl State {
                 }
             }
             Event::Nack(count) => {
+                #[cfg(test)]
+                n.first_nack.get_or_insert_with(Instant::now);
                 w.nacks += 1;
                 w.nack_packets += count as u64;
             }
@@ -318,6 +339,10 @@ impl State {
                     }
                 }
                 if retry {
+                    #[cfg(test)]
+                    if let Some(at) = n.first_nack {
+                        n.first_retry_delay.get_or_insert_with(|| at.elapsed());
+                    }
                     w.retry_udp += 1;
                     return;
                 }
@@ -355,6 +380,8 @@ impl Network {
             .as_ref()
             .map(|t| t.load(std::sync::atomic::Ordering::Relaxed));
         let fmt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "na".into());
+        events.push(format!("utc_ms={now} event=retry_pacing window_ms={window_ms} media_wait_max_us={} retry_wait_max_us={} retry_suppressed={}",
+            fmt(w.normal_wait.map(|d| d.as_micros() as u64)),fmt(w.retry_wait.map(|d| d.as_micros() as u64)),w.retry_suppressed));
         events.push(format!("utc_ms={now} event=pacing window_ms={window_ms} burst_bits={} queue_peak={} depth_after_release={} max_wait_us={} batches={} busy_step_min_us={} busy_step_max_us={} udp_1ms_bytes={} udp_5ms_bytes={} udp_10ms_bytes={} timing_overflow={}",
             fmt(self.burst_bits), w.queue_peak, self.depth, w.max_wait.as_micros(), w.batches,
             fmt(w.min_step.map(|d| d.as_micros() as u64)),fmt(w.min_step.map(|_|w.max_step.as_micros() as u64)),

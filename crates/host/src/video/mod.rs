@@ -19,9 +19,11 @@ mod refine;
 mod win;
 #[cfg(all(test, windows))]
 pub(crate) use win::capture_timer_for_test;
-#[cfg(windows)]
+// Exercise the portable send path alongside the viewer on non-Windows test builds.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod stats;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) mod pacer;
 
 /// One encoded access unit (Annex B), ready to be packetised.

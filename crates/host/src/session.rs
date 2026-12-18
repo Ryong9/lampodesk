@@ -1629,7 +1629,6 @@ mod tests {
         let _ = viewer.close().await;
     }
 
-    #[cfg(windows)]
     #[test]
     fn initial_gcc_and_pacer_share_the_clamped_host_rate() {
         use rtc::interceptor::{BandwidthEstimator, Gcc};
@@ -1655,26 +1654,69 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "opens UDP sockets on a real network interface"]
     async fn windows_sender_probe_loopback() {
+        sender_probe(None).await;
+    }
+
+    /// Request one known packet during a large sample. The observer measures host-side
+    /// NACK receipt to the retransmit's successful UDP write, independent of viewer clocks.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "measures retransmission behind a keyframe using two local WebRTC peers"]
+    async fn windows_nack_timing_loopback() {
+        for mbps in [5, 6, 10, 30] {
+            sender_probe(Some(mbps)).await;
+        }
+    }
+
+    async fn sender_probe(fixed_mbps: Option<u64>) {
+        #[cfg(windows)]
         let _timer = video::capture_timer_for_test();
         let (host_tx, mut host_events) = mpsc::unbounded_channel::<Event>();
         let (viewer_tx, mut viewer_events) = mpsc::unbounded_channel::<Event>();
         let stats = video::stats::Stats::default();
         let diagnostics = Arc::new(std::sync::OnceLock::from(stats.clone()));
+        let rates = fixed_mbps.map_or_else(Bitrates::default, |mbps| {
+            let bps = mbps * 1_000_000;
+            Bitrates { min: bps, start: bps, max: bps }
+        });
+        let config = lampodesk_core::config::HostConfig {
+            min_bitrate_kbps: (rates.min / 1000) as u32,
+            start_bitrate_kbps: (rates.start / 1000) as u32,
+            max_bitrate_kbps: (rates.max / 1000) as u32,
+            ..Default::default()
+        };
         let Peer { pc: host, target_bitrate } = peer::build_peer_with_pacer(
-            &[], false, Arc::new(Handler { events: host_tx.clone() }), Bitrates::default(),
+            &[], false, Arc::new(Handler { events: host_tx.clone() }), rates,
             |gcc| {
                 let pacer = video::pacer::WindowsPacer::new(diagnostics, gcc);
-                stats.initial_rates(&Default::default(), Bitrates::default().start, gcc, pacer.target_bps(), pacer.burst_bits());
+                stats.initial_rates(&config, rates.start, gcc, pacer.target_bps(), pacer.burst_bits());
                 Some(pacer)
             },
         ).await.unwrap();
+        // A receiver is created asynchronously when the first RTP packet arrives.
+        // Querying get_receivers immediately after write_sample races that operation.
+        use webrtc::media_stream::track_remote::TrackRemote;
+        struct ProbeViewer {
+            handler: Handler,
+            tracks: mpsc::Sender<Arc<dyn TrackRemote>>,
+        }
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for ProbeViewer {
+            async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+                self.handler.on_ice_candidate(event).await;
+            }
+            async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+                let _ = self.tracks.try_send(track);
+            }
+        }
+        let (tracks, mut incoming) = mpsc::channel(1);
+        let observer = ProbeViewer { handler: Handler { events: viewer_tx }, tracks };
         let Peer { pc: viewer, .. } =
-            peer::build_peer(&[], false, Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
-        let ssrc = 1234567;
+            peer::build_peer(&[], false, Arc::new(observer), Bitrates::default()).await.unwrap();
+        let ssrc = 1234567 + fixed_mbps.unwrap_or_default() as u32;
         let codec = peer::video_codec();
         let track = Arc::new(TrackLocalStaticSample::new(
             Instant::now(),
@@ -1733,6 +1775,34 @@ mod tests {
         let result=track.sample_writer(ssrc,pt).write_sample(&sample).await;
         stats.written(now,123,true,result.is_ok());
         result.unwrap();
+        if let Some(rate) = fixed_mbps {
+            use rtc::rtcp::transport_feedbacks::transport_layer_nack::{nack_pairs_from_sequence_numbers, TransportLayerNack};
+            use webrtc::media_stream::track_remote::TrackRemoteEvent;
+            let remote = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
+                .await.expect("video receiver timed out").expect("video receiver");
+            let seq = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let TrackRemoteEvent::OnRtpPacket(packet) = remote.poll().await.expect("open track") {
+                        assert_eq!(packet.header.ssrc, ssrc);
+                        break packet.header.sequence_number;
+                    }
+                }
+            }).await.expect("first packet");
+            // One explicit NACK, without discarding data or modifying the network.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let nack = TransportLayerNack {
+                sender_ssrc: 42, media_ssrc: ssrc,
+                nacks: nack_pairs_from_sequence_numbers(&[seq]),
+            };
+            remote.write_rtcp(vec![Box::new(nack)]).await.unwrap();
+            let elapsed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(delay) = stats.nack_to_udp() { break delay; }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }).await.expect("retransmission must reach the UDP socket");
+            println!("nack_probe rate_mbps={rate} sample_bytes=223171 nack_to_udp_us={}", elapsed.as_micros());
+        }
         tokio::time::sleep(Duration::from_millis(1400)).await;
         stats.check_probe();
         let _ = host.close().await;

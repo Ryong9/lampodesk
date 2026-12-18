@@ -8,13 +8,62 @@ use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Rate used when none is configured: 1 Mb/s.
 pub const DEFAULT_BITRATE: f64 = 1_000_000.0;
 
 /// Packets held before new ones are refused.
 pub const DEFAULT_QUEUE_LIMIT: usize = 4096;
+
+/// Optional for streams resending the original RTP packet (no separate RTX SSRC).
+/// Both classes share the existing packet limit and a single token bucket.
+#[derive(Default)]
+struct RetryQueue {
+    packets: VecDeque<TaggedPacket>,
+    consecutive: u8,
+    recent: VecDeque<((u32, u32, u16), Instant)>,
+    suppressed: u64,
+}
+
+impl RetryQueue {
+    const MAX_CONSECUTIVE: u8 = 3;
+    const HISTORY: usize = 1024;
+    const WINDOW: Duration = Duration::from_millis(150);
+    const MIN_INTERVAL: Duration = Duration::from_millis(40);
+
+    fn id(packet: &TaggedPacket) -> (u32, u32, u16) {
+        let Packet::Rtp(p) = &packet.message.packet else { unreachable!("RTCP bypasses the pacer") };
+        (p.header.ssrc, p.header.timestamp, p.header.sequence_number)
+    }
+
+    fn duplicate(&mut self, packet: &TaggedPacket) -> bool {
+        let id = Self::id(packet);
+        if self.packets.iter().any(|queued| Self::id(queued) == id) {
+            return true;
+        }
+        // Allow the viewer's retry after 60 ms. Count actual releases so a
+        // repeated request cannot consume the allowance of a queued packet.
+        let mut count = 0;
+        for &(key, sent) in self.recent.iter().rev() {
+            let age = packet.now.saturating_duration_since(sent);
+            if age >= Self::WINDOW { break; }
+            if key == id {
+                count += 1;
+                if age < Self::MIN_INTERVAL || count >= 2 { return true; }
+            }
+        }
+        false
+    }
+
+    fn pop(&mut self, now: Instant) -> TaggedPacket {
+        let packet = self.packets.pop_front().expect("retry at head");
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.recent.len() == Self::HISTORY { self.recent.pop_front(); }
+        self.recent.push_back((Self::id(&packet), now));
+        packet
+    }
+}
 
 /// Builder for [`PacerInterceptor`].
 ///
@@ -105,6 +154,7 @@ impl PacerBuilder {
 pub struct PacerInterceptor {
     pacer: LeakyBucket,
     queue: VecDeque<TaggedPacket>,
+    retries: Option<RetryQueue>,
     queue_limit: usize,
     /// Packets refused because the queue was full.
     dropped: u64,
@@ -125,6 +175,7 @@ impl PacerInterceptor {
             released: VecDeque::new(),
             pacer,
             queue: VecDeque::new(),
+            retries: None,
             queue_limit: queue_limit.max(1),
             dropped: 0,
         }
@@ -142,7 +193,35 @@ impl PacerInterceptor {
 
     /// How many packets are waiting to be released.
     pub fn queued(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + self.queued_retries()
+    }
+
+    /// Prioritize retransmissions of original RTP packets, preserving FIFO within each class.
+    pub fn with_retry_priority(mut self) -> Self {
+        self.retries.get_or_insert_with(RetryQueue::default);
+        self
+    }
+
+    /// Number of priority packets within the shared queue capacity.
+    pub fn queued_retries(&self) -> usize {
+        self.retries.as_ref().map_or(0, |r| r.packets.len())
+    }
+
+    /// Retransmissions coalesced or suppressed since construction.
+    pub fn suppressed_retries(&self) -> u64 {
+        self.retries.as_ref().map_or(0, |r| r.suppressed)
+    }
+
+    // Deadline calculation and actual release must select exactly the same
+    // head. A smaller packet must not bypass the ordinary packet's reserved turn.
+    fn head(&self) -> Option<(&TaggedPacket, bool)> {
+        if let Some(retries) = &self.retries
+            && (self.queue.is_empty() || retries.consecutive < RetryQueue::MAX_CONSECUTIVE)
+            && let Some(packet) = retries.packets.front()
+        {
+            return Some((packet, true));
+        }
+        self.queue.front().map(|p| (p, false))
     }
 
     /// How many packets have been refused because the queue was full.
@@ -160,7 +239,7 @@ impl PacerInterceptor {
 
     /// The instant the head of the queue can next be released.
     fn next_release(&self) -> Option<Instant> {
-        let head = self.queue.front()?;
+        let (head, _) = self.head()?;
         self.pacer.releasable_at(Self::bits_of(head))
     }
 }
@@ -216,7 +295,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
         // deadline that is never in the past, even before the first `handle_timeout`.
         self.pacer.refill(msg.now);
 
-        if self.queue.len() >= self.queue_limit {
+        let priority = self.retries.is_some() && msg.message.has(&Attribute::Retransmission);
+        if priority && let Some(retries) = self.retries.as_mut() && retries.duplicate(&msg) {
+            retries.suppressed += 1;
+            return Ok(());
+        }
+        // A retransmission storm must leave room for new media. The responder
+        // can look back at most 1024 packets on this sender.
+        if self.queued() >= self.queue_limit
+            || (priority && self.queued_retries() >= RetryQueue::HISTORY.min(self.queue_limit.saturating_sub(1).max(1)))
+        {
             // Refuse the arrival rather than evicting something already queued: the queued
             // packets are older, and dropping one of those would put a hole in the middle of a
             // stream that the receiver would have to recover from.
@@ -229,7 +317,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
         }
 
         // Held: it leaves later, from `poll_write`, when the budget allows.
-        self.queue.push_back(msg);
+        if priority {
+            self.retries.as_mut().unwrap().packets.push_back(msg);
+        } else {
+            self.queue.push_back(msg);
+        }
         Ok(())
     }
 
@@ -244,13 +336,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.pacer.refill(now);
 
-        while let Some(head) = self.queue.front() {
+        while let Some((head, priority)) = self.head() {
             let bits = Self::bits_of(head);
             if !self.pacer.can_release(bits) {
                 break;
             }
 
-            let mut packet = self.queue.pop_front().expect("front just checked");
+            let mut packet = if priority {
+                self.retries.as_mut().unwrap().pop(now)
+            } else {
+                if let Some(retries) = &mut self.retries { retries.consecutive = 0; }
+                self.queue.pop_front().expect("front just checked")
+            };
             self.pacer.consume(bits);
             // Rule 3: the packet departs now. Anything below recording departure — the send
             // history congestion control reads — must see the release instant, not the enqueue
@@ -259,7 +356,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
             if let Packet::Rtp(p) = &packet.message.packet {
                 let retry = packet.message.get(&Attribute::Retransmission).is_some();
                 crate::video_probe::emit(p.header.ssrc, crate::video_probe::Event::Release(
-                    p.header.timestamp, p.header.sequence_number, retry, self.queue.len(),
+                    p.header.timestamp, p.header.sequence_number, retry, self.queued(),
                     self.pacer.target_bitrate() as u64, now));
             }
             // Queued for `poll_write`, which puts it back on the belt so it traverses every
