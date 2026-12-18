@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-agent"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-app"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2518,11 +2518,11 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-buildinfo"
-version = "1.0.2"
+version = "1.0.3"
 
 [[package]]
 name = "lampodesk-control"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-enroll"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-guard"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "libc",
  "log",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-host"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-icon"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "lampodesk-buildinfo",
  "objc2 0.6.5",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-logging"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "dirs 6.0.0",
  "env_logger",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-proto"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "bytes",
  "prost",
@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-relay"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-service-ipc"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "rand 0.9.5",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-signal"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-trust"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-viewer"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "lampodesk-vt"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "lampodesk-proto",
