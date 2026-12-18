@@ -42,7 +42,7 @@ fn windows_monitor_transition() {
         timestamp_us: 1,
     };
     let renderer = app.renderer.as_mut().expect("DX12 renderer");
-    assert!(renderer.render_latest(|| Some(frame), None).is_some());
+    assert!(matches!(renderer.render_latest(|| Some(frame), None), Ok(Some(_))));
     for monitor in monitors.iter().chain(monitors.iter().rev()) {
         let p = monitor.position();
         let started = Instant::now();

@@ -6,6 +6,7 @@ mod decode;
 mod icon;
 mod input;
 mod input_source;
+mod nack;
 mod overlay;
 mod pipeline;
 mod prefs;
@@ -18,6 +19,7 @@ mod words;
 mod trust;
 #[cfg(windows)]
 mod service_signal;
+mod video_stats;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -349,7 +351,7 @@ fn play(
         let mut next = Instant::now();
         // The file is a single GOP starting with a keyframe, so looping it is a valid stream.
         for unit in units.iter().cycle() {
-            if tx.send(AccessUnit { data: unit.clone(), received: Instant::now() }).is_err() {
+            if tx.send(AccessUnit { data: unit.clone(), received: Instant::now(), timing: None }).is_err() {
                 break;
             }
             // After a stall, carry on from now: sending everything that was missed at once
@@ -358,6 +360,16 @@ fn play(
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     })?;
+
+    if test_minimize_after.is_some() {
+        let watched = std::sync::Arc::downgrade(&shared);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let Some(shared) = watched.upgrade() else { break };
+            let sample = shared.video_stats.lock().unwrap().snapshot();
+            eprintln!("{sample}");
+        });
+    }
 
     let title = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // A file plays as a session that is showing the other machine.
@@ -375,8 +387,11 @@ fn play(
         // Playing a file back belongs to no configuration.
         prefs_path: None,
     };
-    if let Some(reason) = app::run(event_loop, options, shared)? {
+    if let Some(reason) = app::run(event_loop, options, shared.clone())? {
         anyhow::bail!(reason);
+    }
+    if test_minimize_after.is_some() {
+        eprintln!("{}", shared.video_stats.lock().unwrap().snapshot());
     }
     Ok(())
 }

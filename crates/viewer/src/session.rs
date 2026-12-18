@@ -146,6 +146,43 @@ fn shown(text: &str) -> String {
     clean.trim().to_string()
 }
 
+/// False once the decoder has gone away.
+fn dispatch_video(
+    assembler: &mut FrameAssembler,
+    ready: &mut Vec<crate::rtp::Picture>,
+    shared: &Shared,
+    units: &StdSender<AccessUnit>,
+) -> bool {
+    // The normal in-order packet path takes no telemetry lock until a picture completes.
+    let delta = &mut assembler.stats;
+    if delta.missing | delta.filled | delta.discarded | delta.late_or_duplicate | delta.suppressed != 0 {
+        shared.video_stats.lock().unwrap().packets(std::mem::take(delta));
+    }
+    for picture in ready.drain(..) {
+        let received = Instant::now();
+        let timing = crate::video_stats::Timing {
+            capture_us: lampodesk_core::h264::parse_timing_sei(&picture.data).unwrap_or(0),
+            first: picture.first,
+            last: picture.last,
+            complete: received,
+            key: picture.key,
+        };
+        let mut stats = shared.video_stats.lock().unwrap();
+        // A single drain may emit a keyframe and then encounter a newer gap.
+        stats.complete(timing, picture.loss_count == assembler.losses);
+        match units.try_send(AccessUnit { data: picture.data, received, timing: Some(timing) }) {
+            Ok(()) => stats.enqueued(),
+            Err(TrySendError::Full(_)) => {
+                stats.queue_drops += 1;
+                drop(stats);
+                shared.note_gap(received);
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    true
+}
+
 /// Reads RTP from the video track and hands complete access units to the decoder.
 fn pump_video(
     track: Arc<dyn TrackRemote>,
@@ -155,7 +192,8 @@ fn pump_video(
 ) {
     let pump = tokio::spawn(async move {
         let mut assembler = FrameAssembler::new();
-        let mut ready: Vec<Vec<u8>> = Vec::new();
+        let mut recovery = shared.track_recovery();
+        let mut ready = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -174,21 +212,10 @@ fn pump_video(
                 },
                 _ = tick.tick() => assembler.poll(Instant::now(), &mut ready),
             }
-            let received = Instant::now();
-            for data in ready.drain(..) {
-                match units.try_send(AccessUnit { data, received }) {
-                    Ok(()) => {}
-                    // The decoder is that far behind. Queueing more would only add delay and
-                    // memory; what it has not reached is dropped and it starts again from the
-                    // next keyframe.
-                    Err(TrySendError::Full(_)) => shared.note_gap(),
-                    Err(TrySendError::Disconnected(_)) => return,
-                }
+            if !dispatch_video(&mut assembler, &mut ready, &shared, &units) {
+                return;
             }
-            if assembler.take_keyframe_request() {
-                log::debug!("packet loss ({} so far); requesting a keyframe", assembler.losses);
-                shared.request_keyframe();
-            }
+            recovery.set_waiting(assembler.awaiting_keyframe());
         }
     });
     // A panic in that task would otherwise go unnoticed: the picture would stand still while the
@@ -287,12 +314,14 @@ pub async fn run(
 
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
     let room = peer::message_room();
+    let nack = crate::nack::Policy::from_env();
     let Peer { pc, .. } =
-        peer::build_peer(
+        peer::build_peer_with_interceptors(
             &params.config.ice_servers,
             params.config.ice_relay_only,
             Arc::new(Handler { events: events_tx.clone() }),
             Bitrates::default(),
+            |registry| nack.install(registry),
         )
         .await?;
     pc.add_transceiver_from_kind(
@@ -352,6 +381,7 @@ pub async fn run(
     let deadline = tokio::time::sleep(SETUP_TIMEOUT);
     tokio::pin!(deadline);
 
+    let mut _video_report = None;
     let outcome: Result<String> = async {
         loop {
             if matches!(auth, AuthState::AwaitLocalReview(_)) {
@@ -374,6 +404,13 @@ pub async fn run(
                     }
                     while input.try_recv().is_ok() {}
                     shared.set_host_os(&host.os);
+                    let observed = shared.clone();
+                    let requests = nack.clone();
+                    _video_report = Some(lampodesk_core::video_log::Reporter::start(&session, "viewer", move || {
+                        let mut snapshot = observed.video_stats.lock().unwrap().snapshot();
+                        requests.report(&mut snapshot);
+                        snapshot
+                    }));
                     for track in unproven_tracks.drain(..) {
                         pump_video(track, units.clone(), shared.clone(), events_tx.clone());
                     }
@@ -810,14 +847,10 @@ pub async fn run(
                         }
                     }
                     let Some(control) = &channels.control else { continue };
-                    if shared.take_keyframe_request() {
-                        if last_keyframe_request.elapsed() >= KEYFRAME_REQUEST_INTERVAL {
-                            last_keyframe_request = Instant::now();
-                            peer::send(control, Body::RequestKeyframe(proto::RequestKeyframe {})).await?;
-                        } else {
-                            // Too soon; keep the request pending for the next tick.
-                            shared.request_keyframe();
-                        }
+                    if keyframe_due(&shared, last_keyframe_request.elapsed()) {
+                        last_keyframe_request = Instant::now();
+                        peer::send(control, Body::RequestKeyframe(proto::RequestKeyframe {})).await?;
+                        shared.video_stats.lock().unwrap().request(last_keyframe_request);
                     }
                     let interval = if pings_sent < FAST_PINGS { FAST_PING_INTERVAL } else { PING_INTERVAL };
                     if last_ping.elapsed() >= interval {
@@ -837,6 +870,12 @@ pub async fn run(
     let _ = signal.send(SignalMsg::Bye { session });
     let _ = pc.close().await;
     outcome
+}
+
+/// Retry at the existing rate limit while recovery is pending. Recheck at send time
+/// so a picture assembled during the cooldown cancels the next request.
+fn keyframe_due(shared: &Shared, elapsed: Duration) -> bool {
+    elapsed >= KEYFRAME_REQUEST_INTERVAL && shared.keyframe_needed()
 }
 
 /// How long the host has to put up its dialog for a file asked of it.
@@ -957,6 +996,71 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_decoder_queue_records_drops_and_still_requests_recovery() {
+        let shared = Shared::new();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut assembler = FrameAssembler::new();
+        let mut ready = Vec::new();
+        for n in 0..2 {
+            assembler.push(n, u32::from(n), true, bytes::Bytes::from_static(&[0x41, 0x9a, 0x02, 0x05]), Instant::now(), &mut ready);
+        }
+        assert_eq!(ready.len(), 2);
+        assert!(dispatch_video(&mut assembler, &mut ready, &shared, &tx));
+        assert!(shared.keyframe_needed());
+        let text = shared.video_stats.lock().unwrap().snapshot();
+        assert!(text.contains("queue_depth=1 queue_peak=1"));
+        assert!(text.contains("queue_drops=1"));
+    }
+
+    #[cfg(feature = "software-decoder")]
+    #[test]
+    fn timing_survives_packet_assembly_decode_and_latest_frame_replacement() {
+        use lampodesk_core::h264::{insert_timing_sei, nal_units};
+        use openh264::{encoder::Encoder, formats::YUVBuffer};
+        let raw = Encoder::new().unwrap().encode(&YUVBuffer::new(64, 64)).unwrap().to_vec();
+        let shared = Shared::new();
+        let (tx, rx) = crate::pipeline::unit_queue();
+        let mut assembler = FrameAssembler::new();
+        let mut ready = Vec::new();
+        let mut sequence = 1;
+        for ts in [1000, 2000] {
+            let au = insert_timing_sei(&raw, ts);
+            let mut nals = nal_units(&au).peekable();
+            while let Some(nal) = nals.next() {
+                assembler.push(sequence, ts as u32, nals.peek().is_none(),
+                    bytes::Bytes::copy_from_slice(nal.data), Instant::now(), &mut ready);
+                sequence += 1;
+                assert!(dispatch_video(&mut assembler, &mut ready, &shared, &tx));
+            }
+        }
+        drop(tx);
+        crate::pipeline::run_decoder(rx, shared.clone(), true, || {}).unwrap();
+        let d = shared.take_frame().unwrap();
+        assert_eq!(d.frame.timestamp_us, 2000);
+        assert_eq!(d.timing.unwrap().capture_us, 2000);
+        let mut stats = shared.video_stats.lock().unwrap();
+        stats.present(d.frame.timestamp_us, d.timing, d.started, d.finished, Instant::now(), Instant::now());
+        let text = stats.snapshot();
+        for field in ["received=2 ", "decoded=2 ", "presented=1 ", "replaced=1 ", "unmatched=0",
+                      "queue_depth=0 queue_peak=2", "kind=present capture_us=2000 key=1"] {
+            assert!(text.contains(field), "{text}");
+        }
+    }
+
+    #[test]
+    fn keyframe_retries_stop_when_the_picture_is_repaired() {
+        let shared = Shared::new();
+        let mut recovery = shared.track_recovery();
+        assert!(!keyframe_due(&shared, KEYFRAME_REQUEST_INTERVAL));
+        recovery.set_waiting(true);
+        assert!(keyframe_due(&shared, KEYFRAME_REQUEST_INTERVAL));
+        assert!(!keyframe_due(&shared, HOUSEKEEPING_INTERVAL));
+        assert!(keyframe_due(&shared, KEYFRAME_REQUEST_INTERVAL), "retry without another loss");
+        recovery.set_waiting(false);
+        assert!(!keyframe_due(&shared, KEYFRAME_REQUEST_INTERVAL));
+    }
 
     #[test]
     fn progress_is_reported_in_steps_not_per_chunk() {

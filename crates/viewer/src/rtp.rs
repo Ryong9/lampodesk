@@ -14,7 +14,7 @@ use rtc::rtp::codec::h264::H264Packet;
 use rtc::rtp::packetizer::Depacketizer;
 
 /// How long a gap may stay open waiting for a retransmission.
-const REORDER_WAIT: Duration = Duration::from_millis(60);
+pub(crate) const REORDER_WAIT: Duration = Duration::from_millis(150);
 /// Packets held behind a gap before the gap is declared lost regardless of time.
 const MAX_HELD: usize = 512;
 /// The largest access unit that is put together. A keyframe of a 4K screen at the highest
@@ -22,12 +22,43 @@ const MAX_HELD: usize = 512;
 const MAX_UNIT_BYTES: usize = 8 * 1024 * 1024;
 
 struct Held {
+    arrived: Instant,
     timestamp: u32,
     marker: bool,
     payload: Bytes,
 }
 
+/// A completed picture, including packets which arrived out of sequence.
+pub struct Picture {
+    pub data: Vec<u8>,
+    pub first: Instant,
+    pub last: Instant,
+    pub key: bool,
+    pub loss_count: u64,
+}
+
+/// Deltas since the previous handoff to the diagnostics reporter. Sequence
+/// numbers alone cannot distinguish a successful retransmission from reordering.
+#[derive(Default)]
+pub struct RtpStats {
+    pub missing: u64,
+    pub filled: u64,
+    pub late_or_duplicate: u64,
+    pub skipped: u64,
+    pub timeouts: u64,
+    pub overflows: u64,
+    pub discarded: u64,
+    pub suppressed: u64,
+    pub wait: Duration,
+    pub first_gap: Option<Instant>,
+    pub first_loss: Option<Instant>,
+    pub lost_gap_since: Option<Instant>,
+}
+
 pub struct FrameAssembler {
+    highest: Option<u64>,
+    arrivals: Option<(Instant, Instant)>,
+    pub stats: RtpStats,
     depacketizer: H264Packet,
     /// Extended sequence number of the next packet to process.
     next: Option<u64>,
@@ -43,8 +74,6 @@ pub struct FrameAssembler {
     damaged_timestamp: Option<u32>,
     /// After a loss every frame is undecodable until the next keyframe.
     awaiting_keyframe: bool,
-    /// Set when a loss was detected; the caller should ask the host for a keyframe.
-    keyframe_wanted: bool,
     pub frames: u64,
     pub losses: u64,
 }
@@ -59,6 +88,9 @@ impl FrameAssembler {
     pub fn new() -> Self {
         Self {
             depacketizer: H264Packet::default(),
+            highest: None,
+            arrivals: None,
+            stats: RtpStats::default(),
             next: None,
             held: BTreeMap::new(),
             gap_since: None,
@@ -67,15 +99,14 @@ impl FrameAssembler {
             current_timestamp: None,
             damaged_timestamp: None,
             awaiting_keyframe: false,
-            keyframe_wanted: false,
             frames: 0,
             losses: 0,
         }
     }
 
-    /// True (once) after a loss; the caller should request a keyframe.
-    pub fn take_keyframe_request(&mut self) -> bool {
-        std::mem::take(&mut self.keyframe_wanted)
+    /// Stays set until a complete recovery picture is available, even if no more packets arrive.
+    pub fn awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
     }
 
     /// Feeds one RTP packet. Completed access units are appended to `out`.
@@ -86,70 +117,97 @@ impl FrameAssembler {
         marker: bool,
         payload: Bytes,
         now: Instant,
-        out: &mut Vec<Vec<u8>>,
+        out: &mut Vec<Picture>,
     ) {
         let next = *self.next.get_or_insert(sequence as u64 + (1 << 16));
         // Unwrap the 16-bit sequence number relative to where we are.
         let delta = sequence.wrapping_sub(next as u16) as i16;
         let extended = next as i64 + delta as i64;
         if extended < next as i64 {
-            return; // duplicate, or a retransmission that arrived after we gave up on it
+            self.stats.late_or_duplicate += 1;
+            return;
         }
-        self.held.entry(extended as u64).or_insert(Held { timestamp, marker, payload });
+        let seq = extended as u64;
+        match self.held.entry(seq) {
+            std::collections::btree_map::Entry::Occupied(_) => self.stats.late_or_duplicate += 1,
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(Held { arrived: now, timestamp, marker, payload });
+                if let Some(high) = self.highest {
+                    if seq < high {
+                        self.stats.filled += 1;
+                    } else if seq > high + 1 {
+                        self.stats.missing += seq - high - 1;
+                        self.stats.first_gap.get_or_insert(now);
+                    }
+                }
+                self.highest = Some(seq.max(self.highest.unwrap_or(seq)));
+            }
+        }
         self.drain(now, out);
     }
 
     /// Call periodically so a gap times out even when no further packets arrive.
-    pub fn poll(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
+    pub fn poll(&mut self, now: Instant, out: &mut Vec<Picture>) {
         self.drain(now, out);
     }
 
-    fn drain(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
+    fn drain(&mut self, now: Instant, out: &mut Vec<Picture>) {
         loop {
             let Some(next) = self.next else { return };
             if let Some(packet) = self.held.remove(&next) {
                 self.next = Some(next + 1);
-                self.gap_since = None;
-                self.process(packet, out);
+                if let Some(since) = self.gap_since.take() {
+                    self.stats.wait = self.stats.wait.max(now.duration_since(since));
+                }
+                self.process(packet, now, out);
                 continue;
             }
             let Some((&first_held, _)) = self.held.iter().next() else { return };
-            // There is a gap between `next` and the oldest held packet.
-            let since = *self.gap_since.get_or_insert(now);
+            // All held packets are beyond this gap. The earliest arrival already proved it
+            // existed, even if other gaps blocked us first. Cache until 'next' advances.
+            let since = *self.gap_since.get_or_insert_with(|| {
+                self.held.values().map(|packet| packet.arrived).min().unwrap()
+            });
             if now.duration_since(since) < REORDER_WAIT && self.held.len() < MAX_HELD {
                 return;
             }
-            self.lose(first_held);
+            if self.stats.first_loss.is_none() {
+                self.stats.lost_gap_since = Some(since);
+            }
+            self.stats.skipped += first_held - next;
+            self.stats.wait = self.stats.wait.max(now.duration_since(since));
+            if now.duration_since(since) >= REORDER_WAIT {
+                self.stats.timeouts += 1;
+            } else {
+                self.stats.overflows += 1;
+            }
+            self.next = Some(first_held);
+            self.gap_since = None;
+            self.discard_picture(now);
         }
     }
 
-    /// Gives up on everything before `resume_at`.
-    fn lose(&mut self, resume_at: u64) {
+    /// Drop the partial picture, including the byte count used to detect a missing marker.
+    /// Otherwise the next timestamp would report the same loss a second time.
+    fn discard_picture(&mut self, now: Instant) {
+        self.stats.first_loss.get_or_insert(now);
+        self.stats.discarded += 1;
+        self.arrivals = None;
         self.losses += 1;
-        self.next = Some(resume_at);
-        self.gap_since = None;
-        // Whatever frame was in progress is incomplete, and so is the frame the next packet
-        // belongs to unless that packet happens to start a new one — which we cannot know, so its
-        // timestamp is treated as damaged if it matches the frame in progress.
         self.damaged_timestamp = self.current_timestamp;
         self.current.clear();
+        self.pending = 0;
         self.depacketizer = H264Packet::default();
         self.awaiting_keyframe = true;
-        self.keyframe_wanted = true;
     }
 
-    fn process(&mut self, packet: Held, out: &mut Vec<Vec<u8>>) {
+    fn process(&mut self, packet: Held, now: Instant, out: &mut Vec<Picture>) {
         if self.current_timestamp != Some(packet.timestamp) {
             if self.pending > 0 {
                 // The previous frame never saw its marker packet: treat it as lost. Whatever
                 // the depacketizer still holds of it goes too, pieces of a fragment that never
                 // ended included.
-                self.current.clear();
-                self.depacketizer = H264Packet::default();
-                self.pending = 0;
-                self.awaiting_keyframe = true;
-                self.keyframe_wanted = true;
-                self.losses += 1;
+                self.discard_picture(now);
             }
             self.current_timestamp = Some(packet.timestamp);
         }
@@ -165,6 +223,9 @@ impl FrameAssembler {
         // What arrives is counted, not what the depacketizer hands back: it hands back nothing
         // for the pieces of a fragmented NAL until the last one, and a sender that never sends
         // the last one would have them pile up inside it.
+        let (first, last) = self.arrivals.get_or_insert((packet.arrived, packet.arrived));
+        *first = (*first).min(packet.arrived);
+        *last = (*last).max(packet.arrived);
         self.pending += packet.payload.len();
         let piece = if self.pending > MAX_UNIT_BYTES {
             Err("access unit too large".to_string())
@@ -179,18 +240,13 @@ impl FrameAssembler {
             Ok(nal) => self.current.extend_from_slice(&nal),
             Err(e) => {
                 log::debug!("undecodable RTP payload: {e}");
-                self.damaged_timestamp = Some(packet.timestamp);
-                self.current.clear();
-                self.depacketizer = H264Packet::default();
-                self.pending = 0;
-                self.awaiting_keyframe = true;
-                self.keyframe_wanted = true;
-                self.losses += 1;
+                self.discard_picture(now);
                 return;
             }
         }
 
         if packet.marker {
+            let (first, last) = self.arrivals.take().unwrap();
             let unit = std::mem::take(&mut self.current);
             self.depacketizer = H264Packet::default();
             self.pending = 0;
@@ -198,15 +254,22 @@ impl FrameAssembler {
                 return;
             }
             if self.awaiting_keyframe {
-                if !lampodesk_core::h264::has_sps(&unit) {
+                if !recovery_picture(&unit) {
+                    self.stats.suppressed += 1;
                     return;
                 }
                 self.awaiting_keyframe = false;
             }
             self.frames += 1;
-            out.push(unit);
+            let key = lampodesk_core::h264::is_keyframe(&unit);
+            out.push(Picture { data: unit, first, last, key, loss_count: self.losses });
         }
     }
+}
+
+/// The host repeats the parameter sets with each independently decodable picture.
+pub fn recovery_picture(unit: &[u8]) -> bool {
+    lampodesk_core::h264::has_sps(unit) && lampodesk_core::h264::is_keyframe(unit)
 }
 
 /// Whether an RTP payload that aggregates several NAL units (STAP-A) adds up: each unit is given
@@ -240,7 +303,7 @@ mod tests {
 
     struct Feed {
         assembler: FrameAssembler,
-        out: Vec<Vec<u8>>,
+        out: Vec<Picture>,
         now: Instant,
     }
 
@@ -259,7 +322,7 @@ mod tests {
         }
 
         fn kinds(&self) -> Vec<Vec<u8>> {
-            self.out.iter().map(|u| nal_units(u).map(|n| n.kind()).collect()).collect()
+            self.out.iter().map(|u| nal_units(&u.data).map(|n| n.kind()).collect()).collect()
         }
     }
 
@@ -349,7 +412,7 @@ mod tests {
         f.push(12, 4000, true, P);
         assert_eq!(f.kinds().len(), 2);
         assert_eq!(f.kinds()[1], vec![NAL_SLICE]);
-        assert!(!f.assembler.take_keyframe_request());
+        assert!(!f.assembler.awaiting_keyframe());
     }
 
     #[test]
@@ -363,7 +426,7 @@ mod tests {
             f.push(2 + i as u16, 90, i == fragments.len() - 1, fragment);
         }
         assert_eq!(f.out.len(), 1);
-        let idr = nal_units(&f.out[0]).find(|n| n.kind() == NAL_IDR).unwrap();
+        let idr = nal_units(&f.out[0].data).find(|n| n.kind() == NAL_IDR).unwrap();
         assert_eq!(idr.data, &big_idr[..]);
     }
 
@@ -392,6 +455,67 @@ mod tests {
     }
 
     #[test]
+    fn retransmission_after_a_full_nack_cycle_still_repairs_the_gap() {
+        let mut f = Feed::new();
+        f.push(1, 1, false, SPS);
+        f.push(2, 1, true, IDR);
+        f.push(4, 3, true, P);
+        // A 100 ms NACK cycle followed by a 20 ms round trip.
+        f.advance(Duration::from_millis(120));
+        f.push(3, 2, true, P);
+        assert_eq!(f.kinds(), [vec![NAL_SPS, NAL_IDR], vec![NAL_SLICE], vec![NAL_SLICE]]);
+        assert!(!f.assembler.awaiting_keyframe());
+    }
+
+    #[test]
+    fn gaps_share_time_already_spent_waiting_for_retransmissions() {
+        let mut f = Feed::new();
+        f.push(1, 1, false, SPS);
+        f.push(2, 1, true, IDR);
+        for n in 0..19 {
+            f.push(4 + 2 * n, u32::from(n) + 2, true, P);
+        }
+        f.advance(Duration::from_millis(50));
+        f.push(41, 100, false, SPS);
+        f.push(42, 100, true, IDR);
+        f.advance(REORDER_WAIT - Duration::from_millis(50));
+        assert_eq!(f.assembler.losses, 19);
+        assert_eq!(f.kinds(), [vec![NAL_SPS, NAL_IDR], vec![NAL_SPS, NAL_IDR]]);
+        assert!(!f.assembler.awaiting_keyframe(), "the queued keyframe already repaired the loss");
+    }
+
+    #[test]
+    fn a_later_gap_still_gets_its_own_retransmission_window() {
+        let mut f = Feed::new();
+        f.push(1, 1, false, SPS);
+        f.push(2, 1, true, IDR);
+        f.push(4, 3, true, P);
+        f.advance(REORDER_WAIT / 2);
+        f.push(6, 4, true, IDR);
+        f.advance(REORDER_WAIT / 2);
+        assert_eq!(f.assembler.losses, 1);
+        assert!(f.assembler.awaiting_keyframe());
+        f.push(5, 4, false, SPS);
+        assert_eq!(f.out.len(), 2);
+        assert!(!f.assembler.awaiting_keyframe());
+    }
+
+    #[test]
+    fn a_reordered_packet_does_not_reset_an_older_gaps_deadline() {
+        let mut f = Feed::new();
+        f.push(1, 1, false, SPS);
+        f.push(2, 1, true, IDR);
+        f.push(7, 5, false, SPS);
+        f.push(8, 5, true, IDR);
+        f.advance(REORDER_WAIT / 2);
+        f.push(4, 3, true, P);
+        f.push(6, 4, true, P);
+        f.advance(REORDER_WAIT / 2);
+        assert_eq!(f.assembler.losses, 2);
+        assert_eq!(f.out.len(), 2);
+    }
+
+    #[test]
     fn unrepaired_loss_skips_to_the_next_keyframe() {
         let mut f = Feed::new();
         f.push(1, 1, false, SPS);
@@ -399,15 +523,17 @@ mod tests {
         f.push(4, 3, true, P); // 3 never arrives
         f.advance(REORDER_WAIT + Duration::from_millis(1));
         assert_eq!(f.out.len(), 1, "frames after a loss are not decodable");
-        assert!(f.assembler.take_keyframe_request());
-        assert!(!f.assembler.take_keyframe_request(), "the request is reported once");
+        assert!(f.assembler.awaiting_keyframe());
         f.push(5, 4, true, P);
+        f.advance(Duration::from_secs(3));
+        assert!(f.assembler.awaiting_keyframe());
         assert_eq!(f.out.len(), 1);
         f.push(6, 5, false, SPS);
         f.push(7, 5, true, IDR);
         f.push(8, 6, true, P);
         assert_eq!(f.kinds()[1..], [vec![NAL_SPS, NAL_IDR], vec![NAL_SLICE]]);
         assert_eq!(f.assembler.losses, 1);
+        assert!(!f.assembler.awaiting_keyframe());
     }
 
     #[test]
@@ -423,6 +549,22 @@ mod tests {
         // The tail of the damaged frame must not have been emitted as a frame of its own.
         f.push(6, 3, false, SPS);
         f.push(7, 3, true, IDR);
+        assert_eq!(f.out.len(), 2);
+        assert_eq!(f.assembler.losses, 1, "the lost fragment already accounted for the missing marker");
+    }
+
+    #[test]
+    fn parameter_sets_without_a_picture_do_not_finish_recovery() {
+        let mut f = Feed::new();
+        f.push(1, 1, false, SPS);
+        f.push(2, 1, true, IDR);
+        f.push(4, 3, true, SPS);
+        f.advance(REORDER_WAIT);
+        assert!(f.assembler.awaiting_keyframe());
+        assert_eq!(f.out.len(), 1);
+        f.push(5, 4, false, SPS);
+        f.push(6, 4, true, IDR);
+        assert!(!f.assembler.awaiting_keyframe());
         assert_eq!(f.out.len(), 2);
     }
 
@@ -446,5 +588,47 @@ mod tests {
         f.push(1, 1, false, SPS);
         f.push(3, 2, true, P);
         assert_eq!(f.out.len(), 2);
+    }
+
+    #[test]
+    fn late_arrival_fills_one_hole_across_sequence_wrap() {
+        let mut f = Feed::new();
+        let start = f.now;
+        f.push(65534, 1, false, SPS);
+        f.push(0, 1, true, IDR);
+        f.push(0, 1, true, IDR); // duplicate in the held set
+        f.advance(Duration::from_millis(90));
+        f.push(65535, 1, false, SPS);
+        f.push(65535, 1, false, SPS); // duplicate after delivery
+        let stats = &f.assembler.stats;
+        assert_eq!((stats.missing, stats.filled, stats.skipped), (1, 1, 0));
+        assert_eq!(stats.late_or_duplicate, 2);
+        assert_eq!(stats.wait, Duration::from_millis(90));
+        assert_eq!(f.out[0].first, start);
+        assert_eq!(f.out[0].last, f.now);
+        assert!(f.out[0].key);
+    }
+
+    #[test]
+    fn timeout_and_full_reorder_buffer_have_distinct_causes() {
+        let mut f = Feed::new();
+        f.push(1, 1, true, P);
+        f.push(4, 3, true, P);
+        f.advance(REORDER_WAIT - Duration::from_millis(1));
+        assert_eq!(f.assembler.stats.discarded, 0);
+        f.advance(Duration::from_millis(1));
+        f.push(3, 2, true, P);
+        let d = &f.assembler.stats;
+        assert_eq!((d.missing, d.filled, d.skipped, d.late_or_duplicate), (2, 0, 2, 1));
+        assert_eq!((d.timeouts, d.overflows, d.suppressed), (1, 0, 1));
+        assert_eq!(d.first_loss.unwrap() - d.lost_gap_since.unwrap(), REORDER_WAIT);
+
+        let mut f = Feed::new();
+        f.push(1, 1, true, P);
+        for i in 0..MAX_HELD {
+            f.push(3 + i as u16, 3 + i as u32, true, P);
+        }
+        let d = &f.assembler.stats;
+        assert_eq!((d.timeouts, d.overflows, d.skipped), (0, 1, 1));
     }
 }

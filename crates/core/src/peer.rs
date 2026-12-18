@@ -169,6 +169,31 @@ pub async fn build_peer_with_pacer<P: rtc::interceptor::Interceptor + 'static>(
     bitrates: Bitrates,
     make_pacer: impl FnOnce(f64) -> Option<P>,
 ) -> Result<Peer> {
+    build_configured_peer(ice_servers, relay_only, handler, bitrates, make_pacer, std::convert::identity).await
+}
+
+/// Apply the viewer's feedback policy after the default slots have been registered.
+pub async fn build_peer_with_interceptors(
+    ice_servers: &[IceServer],
+    relay_only: bool,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+    configure: impl FnOnce(Registry) -> Registry,
+) -> Result<Peer> {
+    build_configured_peer(
+        ice_servers, relay_only, handler, bitrates,
+        |_| None::<rtc::interceptor::PacerInterceptor>, configure,
+    ).await
+}
+
+async fn build_configured_peer<P: rtc::interceptor::Interceptor + 'static>(
+    ice_servers: &[IceServer],
+    relay_only: bool,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+    make_pacer: impl FnOnce(f64) -> Option<P>,
+    configure: impl FnOnce(Registry) -> Registry,
+) -> Result<Peer> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec(), RtpCodecKind::Video).context("registering H.264")?;
 
@@ -218,7 +243,7 @@ pub async fn build_peer_with_pacer<P: rtc::interceptor::Interceptor + 'static>(
         .with_configuration(config)
         .with_setting_engine(settings)
         .with_media_engine(media_engine)
-        .with_interceptor_registry(registry)
+        .with_interceptor_registry(configure(registry))
         .with_handler(handler)
         .with_runtime(runtime())
         // A wildcard binds one socket per usable interface, which is what yields host candidates.

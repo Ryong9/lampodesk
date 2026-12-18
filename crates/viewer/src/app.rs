@@ -578,7 +578,30 @@ impl App {
         let first = renderer.picture_size().is_none();
         let shared = &self.shared;
         // Several wake-ups can be queued for one picture; the extra ones find nothing to show.
-        let Some(decoded) = renderer.render_latest(|| shared.take_frame(), overlay) else { return };
+        let start = Instant::now();
+        let mut picked = None;
+        let decoded = renderer.render_latest(|| {
+            let latest = shared.take_frame();
+            picked = Some(Instant::now());
+            latest
+        }, overlay);
+        let now = Instant::now();
+        let mut stats = shared.video_stats.lock().unwrap();
+        stats.render_attempt(decoded.as_ref().err().copied(), now - start);
+        let (Ok(Some(decoded)), Some(picked)) = (decoded, picked) else { return };
+        stats.present(decoded.frame.timestamp_us, decoded.timing, decoded.started, decoded.finished, picked, now);
+        let sample_gpu = !stats.gpu_pending;
+        stats.gpu_pending = true;
+        drop(stats);
+        // Never wait for GPU work or retain this session via an outstanding callback.
+        if sample_gpu {
+            let weak = Arc::downgrade(shared);
+            renderer.on_submitted_work_done(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.video_stats.lock().unwrap().gpu_callback(now.elapsed());
+                }
+            });
+        }
         self.presented += 1;
         if self.presented == 1 {
             lampodesk_control::viewer_progress::ViewerProgress::Picture { view_only: self.options.view_only }.report();
@@ -878,6 +901,12 @@ impl ApplicationHandler<UiEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Focused(_) | WindowEvent::Occluded(_) | WindowEvent::Resized(_)) {
+            let focused = match event { WindowEvent::Focused(v) => Some(v), _ => None };
+            let occluded = match event { WindowEvent::Occluded(v) => Some(v), _ => None };
+            let minimized = self.window.as_ref().and_then(|w| w.is_minimized());
+            self.shared.video_stats.lock().unwrap().visibility(focused, occluded, minimized);
+        }
         // The toolbar and panel see every event first, to track the pointer and their buttons.
         // Except the keyboard. The toolbar has nothing to type into, and what is typed is for the
         // remote machine: given the keys as well, the toolbar moved its focus on Tab and pressed
