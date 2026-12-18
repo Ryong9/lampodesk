@@ -77,6 +77,8 @@ struct Window {
 
 struct State {
     net: network::Network,
+    first_key: Option<u64>,
+    first_change: bool,
     since: Instant,
     capture: Stage,
     encode: Stage,
@@ -97,6 +99,8 @@ impl Default for State {
         Self {
             since: at,
             net: network::Network::default(),
+            first_key: None,
+            first_change: false,
             capture: Stage::new(at),
             encode: Stage::new(at),
             send: Stage::new(at),
@@ -159,6 +163,13 @@ impl State {
             .position(|(stamp, _)| *stamp == capture_us)
             .and_then(|i| self.inputs.remove(i));
         if key {
+            if self.first_key.is_none() {
+                self.first_key = Some(capture_us);
+                self.event(format!(
+                    "utc_ms={} event=first_key capture_us={capture_us} bytes={bytes}",
+                    now / 1000
+                ));
+            }
             let start = input
                 .map(|(_, t)| {
                     now.saturating_sub(at.saturating_duration_since(t).as_micros() as u64)
@@ -231,6 +242,36 @@ impl State {
 }
 
 impl Stats {
+    pub(crate) fn initial_rates(
+        &self,
+        config: &lampodesk_core::config::HostConfig,
+        effective: u64,
+        gcc: f64,
+        pacer: f64,
+        burst: f64,
+    ) {
+        self.0.lock().unwrap().event(format!(
+            "utc_ms={} event=init min_kbps={} max_kbps={} start_kbps={} effective_bps={effective} gcc_bps={gcc:.0} pacer_bps={pacer:.0} burst_bits={:.0}",
+            utc_us()/1000,config.min_bitrate_kbps,config.max_bitrate_kbps,config.start_bitrate_kbps,burst.floor()
+        ));
+    }
+    pub(crate) fn encoder_start(&self, target: u64) {
+        self.0.lock().unwrap().event(format!(
+            "utc_ms={} event=encoder_start encoder_target_bps={target}",
+            utc_us() / 1000
+        ));
+    }
+    pub(crate) fn gcc_changed(&self, old: f64, new: f64) {
+        let mut s = self.0.lock().unwrap();
+        if !s.first_change {
+            s.first_change = true;
+            s.event(format!(
+                "utc_ms={} event=first_gcc_change old_bps={old:.0} new_bps={new:.0}",
+                utc_us() / 1000
+            ));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn check_probe(&self) {
         let (_, events) = self.0.lock().unwrap().take("test", Instant::now());
@@ -238,6 +279,15 @@ impl Stats {
             println!("probe {e}");
         }
         assert!(events.iter().any(|e| e.contains("event=udp_key ")));
+        for name in ["init", "first_key", "first_key_udp"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.contains(&format!("event={name} ")))
+                    .count(),
+                1
+            );
+        }
     }
     pub fn captured(&self) {
         self.0.lock().unwrap().capture.mark(Instant::now());
@@ -297,7 +347,11 @@ impl Stats {
                 let ended = rx.recv_timeout(PERIOD) != Err(mpsc::RecvTimeoutError::Timeout);
                 let (summary, events) = stats.0.lock().unwrap().take(&session, Instant::now());
                 for event in events {
-                    let tag = if event.contains(" window_ms=") {
+                    let tag = if event.contains(" window_ms=")
+                        || event.contains(" event=init ")
+                        || event.contains(" event=first_gcc_change ")
+                        || event.contains(" event=encoder_start ")
+                    {
                         "VIDEO_NET"
                     } else {
                         "VIDEO_KEY"
@@ -319,6 +373,24 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_rate_change_and_key_are_not_repeated_in_later_windows() {
+        let stats = Stats::default();
+        stats.encoded(10, false, 100);
+        stats.encoded(20, true, 1000);
+        stats.gcc_changed(500_000.0, 800_000.0);
+        let (_, events) = stats.0.lock().unwrap().take("test", Instant::now());
+        assert!(events
+            .iter()
+            .any(|s| s.contains("event=first_key capture_us=20 bytes=1000")));
+        assert!(events
+            .iter()
+            .any(|s| s.contains("event=first_gcc_change old_bps=500000 new_bps=800000")));
+        stats.gcc_changed(800_000.0, 700_000.0);
+        stats.encoded(30, true, 1500);
+        let (_, events) = stats.0.lock().unwrap().take("test", Instant::now());
+        assert!(!events.iter().any(|s| s.contains("event=first_")));
+    }
     #[test]
     fn a_stall_crosses_silent_windows() {
         let mut s = State::default();

@@ -15,8 +15,12 @@ mod mac;
 mod refine;
 #[cfg(windows)]
 mod win;
+#[cfg(all(test, windows))]
+pub(crate) use win::capture_timer_for_test;
 #[cfg(windows)]
 pub(crate) mod stats;
+#[cfg(windows)]
+pub(crate) mod pacer;
 
 /// One encoded access unit (Annex B), ready to be packetised.
 pub struct EncodedFrame {

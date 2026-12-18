@@ -57,6 +57,11 @@ const PAUSE_SLEEP: Duration = Duration::from_millis(20);
 /// actually short.
 struct TimerResolution;
 
+#[cfg(test)]
+pub(crate) fn capture_timer_for_test() -> impl Drop {
+    TimerResolution::new()
+}
+
 impl TimerResolution {
     fn new() -> Self {
         unsafe { timeBeginPeriod(1) };

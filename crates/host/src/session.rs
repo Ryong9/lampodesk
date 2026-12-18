@@ -551,6 +551,14 @@ impl SendStats {
     }
 }
 
+fn host_bitrates(host: &lampodesk_core::config::HostConfig) -> Bitrates {
+    // Preserve the existing upper-bound priority for inverted limits.
+    let max = u64::from(host.max_bitrate_kbps).max(1) * 1000;
+    let min = (u64::from(host.min_bitrate_kbps) * 1000).min(max);
+    let start = (u64::from(host.start_bitrate_kbps) * 1000).clamp(min, max);
+    Bitrates { start, min, max }
+}
+
 pub(crate) async fn run(
     session: String,
     shared: Arc<Shared>,
@@ -560,13 +568,24 @@ pub(crate) async fn run(
     let config = &shared.config;
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
 
-    // A configuration with the smallest above the largest made the rate control panic, for
-    // every viewer that connected, while the host went on saying it was waiting.
-    let max = (config.host.max_bitrate_kbps as u64).max(1) * 1000;
-    let min = (config.host.min_bitrate_kbps as u64 * 1000).min(max);
-    let bitrates = Bitrates { start: (config.host.start_bitrate_kbps as u64 * 1000).clamp(min, max), min, max };
+    let bitrates = host_bitrates(&config.host);
+    let handler = Arc::new(Handler { events: events_tx.clone() });
+    #[cfg(windows)]
+    let diagnostics = Arc::new(std::sync::OnceLock::new());
+    #[cfg(windows)]
+    let mut initial = None;
+    #[cfg(windows)]
+    let Peer { pc, target_bitrate } = peer::build_peer_with_pacer(
+        &config.ice_servers, config.ice_relay_only, handler, bitrates,
+        |gcc| {
+            let pacer = video::pacer::WindowsPacer::new(diagnostics.clone(), gcc);
+            initial = Some((gcc, pacer.target_bps(), pacer.burst_bits()));
+            Some(pacer)
+        },
+    ).await?;
+    #[cfg(not(windows))]
     let Peer { pc, target_bitrate } =
-        peer::build_peer(&config.ice_servers, config.ice_relay_only, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
+        peer::build_peer(&config.ice_servers, config.ice_relay_only, handler, bitrates).await?;
     // Anything below that fails before the session proper must not leave the connection open.
     let close_on_error = peer::CloseOnDrop::new(pc.clone());
 
@@ -614,8 +633,6 @@ pub(crate) async fn run(
         .await
         .map_err(|e| anyhow!("creating the file channel: {e}"))?;
     let room = peer::message_room();
-    #[cfg(windows)]
-    let diagnostics = Arc::new(std::sync::OnceLock::new());
     for (label, channel) in [(channel::CONTROL, &control), (channel::POINTER, &pointer), (channel::FILE, &file)] {
         pump_channel(label, channel.clone(), events_tx.clone(), room.clone(),
             #[cfg(windows)]
@@ -972,7 +989,11 @@ pub(crate) async fn run(
                             return Ok("declined at this machine");
                         }
                         #[cfg(windows)]
-                        diagnostics.get_or_init(Default::default);
+                        if let Some((gcc, pacer, burst)) = initial.take() {
+                            diagnostics.get_or_init(Default::default).initial_rates(
+                                &config.host, bitrates.start, gcc, pacer, burst,
+                            );
+                        }
                         peer::send(&control, Body::AuthOk(proto::AuthOk {
                             host_name: host_proof.name.clone(),
                             os: host_proof.os.clone(),
@@ -1286,8 +1307,11 @@ fn begin_video(
     let encoder_bitrate = Arc::new(AtomicU64::new((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64));
     let control = VideoControl::new(encoder_bitrate.clone());
     #[cfg(windows)]
-    let reporter = control.diagnostics.get_or_init(|| diagnostics.get_or_init(Default::default).clone())
-        .report(session, ssrc, target_bitrate.clone(), diagnostic_path);
+    let reporter = {
+        let stats = control.diagnostics.get_or_init(|| diagnostics.get_or_init(Default::default).clone());
+        stats.encoder_start(encoder_bitrate.load(Ordering::Relaxed));
+        stats.report(session, ssrc, target_bitrate.clone(), diagnostic_path)
+    };
     let (frames_tx, frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
 
     let thread_control = control.clone();
@@ -1591,13 +1615,48 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn initial_gcc_and_pacer_share_the_clamped_host_rate() {
+        use rtc::interceptor::{BandwidthEstimator, Gcc};
+        for (min, start, max, expected, bytes) in [
+            (500, 6000, 30000, 6_000_000, 7500),
+            (500, 6000, 5000, 5_000_000, 6250),
+            (500, 10000, 30000, 10_000_000, 12500),
+            (500, 100, 30000, 500_000, 1500),
+            (2000, 1500, 1000, 1_000_000, 1500),
+            (500, 6000, 0, 1000, 1500),
+        ] {
+            let settings = lampodesk_core::config::HostConfig {
+                min_bitrate_kbps: min, start_bitrate_kbps: start, max_bitrate_kbps: max,
+                ..Default::default()
+            };
+            let rates = host_bitrates(&settings);
+            let gcc = Gcc::new(rates.start as f64, rates.min as f64, rates.max as f64);
+            let pacer = video::pacer::WindowsPacer::new(Default::default(), gcc.target_bitrate());
+            assert_eq!(rates.start, expected);
+            assert_eq!(gcc.target_bitrate(), expected as f64);
+            assert_eq!(pacer.target_bps(), gcc.target_bitrate());
+            assert_eq!(pacer.burst_bits(), (bytes * 8) as f64);
+        }
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "opens UDP sockets on a real network interface"]
     async fn windows_sender_probe_loopback() {
+        let _timer = video::capture_timer_for_test();
         let (host_tx, mut host_events) = mpsc::unbounded_channel::<Event>();
         let (viewer_tx, mut viewer_events) = mpsc::unbounded_channel::<Event>();
-        let Peer { pc: host, .. } =
-            peer::build_peer(&[], false, Arc::new(Handler { events: host_tx.clone() }), Bitrates::default()).await.unwrap();
+        let stats = video::stats::Stats::default();
+        let diagnostics = Arc::new(std::sync::OnceLock::from(stats.clone()));
+        let Peer { pc: host, target_bitrate } = peer::build_peer_with_pacer(
+            &[], false, Arc::new(Handler { events: host_tx.clone() }), Bitrates::default(),
+            |gcc| {
+                let pacer = video::pacer::WindowsPacer::new(diagnostics, gcc);
+                stats.initial_rates(&Default::default(), Bitrates::default().start, gcc, pacer.target_bps(), pacer.burst_bits());
+                Some(pacer)
+            },
+        ).await.unwrap();
         let Peer { pc: viewer, .. } =
             peer::build_peer(&[], false, Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
         let ssrc = 1234567;
@@ -1646,11 +1705,10 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(15), opened).await.expect("the control channel opened");
 
-        let stats=video::stats::Stats::default();
-        let _report=stats.report("local-probe",ssrc,Arc::new(AtomicU64::new(6_000_000)),Some("direct"));
+        let _report=stats.report("local-probe",ssrc,target_bitrate,Some("direct"));
         let pt=sender.get_parameters().await.unwrap().rtp_parameters.codecs[0].payload_type;
         let mut data=vec![0,0,0,1,0x65];
-        data.resize(100_000,0x55);
+        data.resize(223_171,0x55);
         stats.requested();
         stats.submitting(123);
         stats.encoded(123,true,data.len());

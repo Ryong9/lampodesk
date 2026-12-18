@@ -10,6 +10,21 @@ static STREAMS: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 mod tests {
     use super::*;
     #[test]
+    fn udp_windows_slide_across_reports_and_exclude_expired_datagrams() {
+        let mut s = State::default();
+        let start = s.since;
+        for (seq, us) in [(1, 0), (2, 500), (3, 1100), (4, 5200), (5, 10200)] {
+            let time = start + Duration::from_micros(us);
+            s.network_event(Event::Release(42, seq, seq == 3, 0, 6000000, time));
+            s.network_event(Event::Datagram(42, seq, 1200, time, true));
+            if seq == 1 {
+                s.take("test", time);
+            }
+        }
+        assert_eq!(s.net.window.udp_peak, [2400, 3600, 4800]);
+        assert_eq!(s.net.window.retry_udp, 1);
+    }
+    #[test]
     fn counts_original_and_retransmit_separately_across_windows() {
         use rtc::interceptor::video_probe::datagram;
         let stats = Stats::default();
@@ -68,6 +83,10 @@ fn observe(ssrc: u32, event: Event) {
 
 #[derive(Default)]
 pub(super) struct Network {
+    bursts: [RollingBytes; 3],
+    previous_release: Option<Instant>,
+    burst_bits: Option<u64>,
+    depth: usize,
     pub writing_key: Option<u64>,
     pub path: Option<&'static str>,
     pub target: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -81,6 +100,13 @@ pub(super) struct Network {
 
 #[derive(Default)]
 struct Counts {
+    udp_peak: [usize; 3],
+    queue_peak: usize,
+    max_wait: Duration,
+    batches: u64,
+    min_step: Option<Duration>,
+    max_step: Duration,
+    timing_overflow: u64,
     nacks: u64,
     nack_packets: u64,
     retries: u64,
@@ -98,6 +124,58 @@ struct Counts {
     rr: u64,
     loss: Option<u8>,
     rtt_us: Option<u64>,
+}
+
+/// Half-open trailing windows, carried across the two-second report boundary.
+#[derive(Default)]
+struct RollingBytes {
+    samples: VecDeque<(Instant, usize)>,
+    sum: usize,
+}
+
+impl RollingBytes {
+    fn add(&mut self, at: Instant, width: Duration, bytes: usize) -> Option<usize> {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(t, _)| at.saturating_duration_since(*t) >= width)
+        {
+            self.sum -= self.samples.pop_front().unwrap().1;
+        }
+        if self.samples.len() >= 8192 {
+            return None;
+        }
+        self.samples.push_back((at, bytes));
+        self.sum += bytes;
+        Some(self.sum)
+    }
+}
+
+impl Stats {
+    pub(crate) fn paced(
+        &self,
+        at: Instant,
+        wait: Duration,
+        bits: u64,
+        before: usize,
+        remaining: usize,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        let net = &mut state.net;
+        net.burst_bits = Some(bits);
+        let w = &mut net.window;
+        w.queue_peak = w.queue_peak.max(before);
+        w.max_wait = w.max_wait.max(wait);
+        w.batches += 1;
+        // Only compare consecutive releases if packets were queued between them.
+        if let Some(last) = net.previous_release.filter(|_| net.depth > 0) {
+            let step = at.saturating_duration_since(last);
+            w.max_step = w.max_step.max(step);
+            w.min_step = Some(w.min_step.unwrap_or(step).min(step));
+        }
+        net.depth = remaining;
+        net.previous_release = Some(at);
+    }
 }
 
 struct Key {
@@ -233,6 +311,12 @@ impl State {
                 }
                 w.bytes += bytes as u64;
                 w.udp_packets += 1;
+                for (i, width) in [1, 5, 10].into_iter().enumerate() {
+                    match n.bursts[i].add(start, Duration::from_millis(width), bytes) {
+                        Some(total) => w.udp_peak[i] = w.udp_peak[i].max(total),
+                        None => w.timing_overflow += 1,
+                    }
+                }
                 if retry {
                     w.retry_udp += 1;
                     return;
@@ -246,6 +330,11 @@ impl State {
                         let k = n.keys.remove(i).unwrap();
                         let now = utc_us();
                         let done = Instant::now();
+                        if self.first_key == Some(k.capture) {
+                            self.event(format!("utc_ms={} event=first_key_udp capture_us={} udp_span_us={} packetized_to_udp_us={} packets={}",
+                                now/1000,k.capture,done.duration_since(k.start.unwrap()).as_micros(),
+                                done.duration_since(k.queued).as_micros(),k.packets));
+                        }
                         self.event(format!("utc_ms={} event=udp_key capture_us={} first_udp_us={} last_udp_us={now} udp_span_us={} packets={} requests={}",now/1000,k.capture,k.first_udp.unwrap(),done.duration_since(k.start.unwrap()).as_micros(),k.packets,k.requests.len()));
                         for (id, t) in k.requests {
                             self.event(format!("utc_ms={} event=request_to_udp capture_us={} request={id} request_to_udp_us={}",now/1000,k.capture,done.duration_since(t).as_micros()));
@@ -266,6 +355,10 @@ impl Network {
             .as_ref()
             .map(|t| t.load(std::sync::atomic::Ordering::Relaxed));
         let fmt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "na".into());
+        events.push(format!("utc_ms={now} event=pacing window_ms={window_ms} burst_bits={} queue_peak={} depth_after_release={} max_wait_us={} batches={} busy_step_min_us={} busy_step_max_us={} udp_1ms_bytes={} udp_5ms_bytes={} udp_10ms_bytes={} timing_overflow={}",
+            fmt(self.burst_bits), w.queue_peak, self.depth, w.max_wait.as_micros(), w.batches,
+            fmt(w.min_step.map(|d| d.as_micros() as u64)),fmt(w.min_step.map(|_|w.max_step.as_micros() as u64)),
+            w.udp_peak[0], w.udp_peak[1], w.udp_peak[2], w.timing_overflow));
         let rate = if w.udp_packets == 0 && (w.packets > 0 || !self.released.is_empty()) {
             None
         } else {

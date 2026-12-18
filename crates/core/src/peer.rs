@@ -158,6 +158,17 @@ pub async fn build_peer(
     handler: Arc<dyn PeerConnectionEventHandler>,
     bitrates: Bitrates,
 ) -> Result<Peer> {
+    build_peer_with_pacer(ice_servers, relay_only, handler, bitrates, |_| None::<rtc::interceptor::PacerInterceptor>).await
+}
+
+/// A sender may supply its pacing policy while retaining the standard GCC/TWCC chain.
+pub async fn build_peer_with_pacer<P: rtc::interceptor::Interceptor + 'static>(
+    ice_servers: &[IceServer],
+    relay_only: bool,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+    make_pacer: impl FnOnce(f64) -> Option<P>,
+) -> Result<Peer> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec(), RtpCodecKind::Video).context("registering H.264")?;
 
@@ -166,9 +177,18 @@ pub async fn build_peer(
         inner: Gcc::new(bitrates.start as f64, bitrates.min as f64, bitrates.max as f64),
         target: target_bitrate.clone(),
     };
-    let registry =
+    // GCC only announces changes. Give the sender its actual initial rate before
+    // the registry is built, even when feedback never changes the target.
+    let registry = if let Some(pacer) = make_pacer(estimator.target_bitrate()) {
+        use rtc::interceptor::{CongestionControlBuilder, Slot};
+        use rtc::peer_connection::configuration::interceptor_registry::configure_twcc;
+        let registry = Registry::new()
+            .with(Slot::CongestionControl, CongestionControlBuilder::new(estimator).build())
+            .with(Slot::Pacer, pacer);
+        configure_twcc(registry, &mut media_engine)
+    } else {
         configure_congestion_control(Registry::new(), estimator, CongestionFeedback::Twcc, &mut media_engine)
-            .context("configuring congestion control")?;
+    }.context("configuring congestion control")?;
     let registry =
         register_default_interceptors(registry, &mut media_engine).context("registering interceptors")?;
 
