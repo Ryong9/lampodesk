@@ -1,25 +1,30 @@
 //! The decode thread and the state it shares with the window.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::decode::{self, Frame};
+use crate::video_stats::Timing;
 
 /// One access unit as it came off the network (or out of a file).
 pub struct AccessUnit {
     pub data: Vec<u8>,
+    pub timing: Option<Timing>,
     pub received: Instant,
 }
 
 /// A decoded picture waiting to be shown.
 pub struct Decoded {
     pub frame: Frame,
-    /// When the last packet of this picture arrived.
+    /// When the decoder input was assembled.
     pub received: Instant,
     pub decode_ms: f32,
+    pub timing: Option<Timing>,
+    pub started: Instant,
+    pub finished: Instant,
 }
 
 impl std::borrow::Borrow<Frame> for Decoded {
@@ -39,6 +44,7 @@ pub fn unit_queue() -> (SyncSender<AccessUnit>, Receiver<AccessUnit>) {
 
 /// State shared between the network, decode and UI threads.
 pub struct Shared {
+    pub video_stats: Mutex<crate::video_stats::Window>,
     /// Set from AuthOk; sessions without an authenticated Mac use physical key mapping.
     macos_host: AtomicBool,
     /// Set from AuthOk: the host has let this viewer in.
@@ -49,10 +55,10 @@ pub struct Shared {
     /// Host clock minus viewer clock, in microseconds, as estimated from ping/pong. `i64::MIN`
     /// until the first estimate.
     clock_offset_us: AtomicI64,
-    /// Set by the decoder when it cannot continue without a fresh keyframe.
-    keyframe_needed: AtomicBool,
-    /// Set when access units were dropped before they reached the decoder.
-    gap: AtomicBool,
+    /// A recovering decoder and a receiver waiting for missing data must not cancel
+    /// one another's requests. Each video track contributes at most one waiter.
+    decoder_gap: Mutex<Option<Instant>>,
+    waiting_tracks: AtomicUsize,
     /// Set while the window has been told of a new picture and has not looked yet.
     wake_pending: AtomicBool,
     decoder_name: Mutex<&'static str>,
@@ -61,12 +67,13 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            video_stats: Mutex::default(),
             macos_host: AtomicBool::new(false),
             authenticated: AtomicBool::new(false),
             latest: Mutex::new(None),
             clock_offset_us: AtomicI64::new(i64::MIN),
-            keyframe_needed: AtomicBool::new(false),
-            gap: AtomicBool::new(false),
+            decoder_gap: Mutex::new(None),
+            waiting_tracks: AtomicUsize::new(0),
             wake_pending: AtomicBool::new(false),
             decoder_name: Mutex::new("none"),
         })
@@ -101,24 +108,26 @@ impl Shared {
         }
     }
 
-    /// Notes that the stream cannot be decoded until the host sends a keyframe.
-    pub fn request_keyframe(&self) {
-        self.keyframe_needed.store(true, Ordering::Relaxed);
+    pub fn keyframe_needed(&self) -> bool {
+        self.waiting_tracks.load(Ordering::Relaxed) != 0 || self.decoder_gap.lock().unwrap().is_some()
     }
 
-    pub fn take_keyframe_request(&self) -> bool {
-        self.keyframe_needed.swap(false, Ordering::Relaxed)
+    /// A decode error can be reported while a newer frame is being dropped by the sender
+    /// to the decoder queue. Only a keyframe after the latest gap can repair both.
+    pub fn note_gap(&self, received: Instant) {
+        let mut gap = self.decoder_gap.lock().unwrap();
+        *gap = Some(gap.map_or(received, |previous| previous.max(received)));
     }
 
-    /// Notes that access units were dropped on their way to the decoder. What follows cannot be
-    /// decoded until the next keyframe, which is asked for.
-    pub fn note_gap(&self) {
-        self.gap.store(true, Ordering::Relaxed);
-        self.request_keyframe();
+    fn decoder_recovered(&self, received: Instant) {
+        let mut gap = self.decoder_gap.lock().unwrap();
+        if gap.is_some_and(|lost| received > lost) {
+            *gap = None;
+        }
     }
 
-    fn take_gap(&self) -> bool {
-        self.gap.swap(false, Ordering::Relaxed)
+    pub fn track_recovery(&self) -> TrackRecovery<'_> {
+        TrackRecovery { tracks: &self.waiting_tracks, waiting: false }
     }
 
     /// Whether the window has to be told of a new picture: false while it has been told and
@@ -138,6 +147,32 @@ impl Shared {
     }
 }
 
+/// Keep the request active across timer ticks, and release it when the track ends.
+pub struct TrackRecovery<'a> {
+    tracks: &'a AtomicUsize,
+    waiting: bool,
+}
+
+impl TrackRecovery<'_> {
+    pub fn set_waiting(&mut self, waiting: bool) {
+        if self.waiting == waiting {
+            return;
+        }
+        self.waiting = waiting;
+        if waiting {
+            self.tracks.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.tracks.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for TrackRecovery<'_> {
+    fn drop(&mut self) {
+        self.set_waiting(false);
+    }
+}
+
 /// Runs the decoder until the sender side of `units` is dropped. `wake` is called after each new
 /// picture has been stored in `shared`.
 pub fn run_decoder(
@@ -152,30 +187,49 @@ pub fn run_decoder(
 
     let mut out = Vec::with_capacity(2);
     let mut recovery = Recovery::default();
-    // Nothing can be decoded until a keyframe with parameter sets arrives.
-    let mut synced = false;
+    let mut started_decoding = false;
 
+    // A decoder can return a picture from a previous call. Do not associate a
+    // delayed frame with the current packet's timestamps. Keep metadata only.
+    let mut pending = std::collections::VecDeque::new();
     while let Ok(unit) = units.recv() {
-        if shared.take_gap() {
-            synced = false;
+        if unit.timing.is_some() {
+            shared.video_stats.lock().unwrap().dequeued();
         }
-        if !synced {
-            if !lampodesk_core::h264::has_sps(&unit.data) {
-                shared.keyframe_needed.store(true, Ordering::Relaxed);
-                continue;
-            }
-            synced = true;
+        let gap = *shared.decoder_gap.lock().unwrap();
+        if gap.is_some_and(|lost| unit.received <= lost) {
+            shared.video_stats.lock().unwrap().skipped(false);
+            continue;
+        }
+        if gap.is_some() && !crate::rtp::recovery_picture(&unit.data) {
+            shared.video_stats.lock().unwrap().skipped(false);
+            continue;
+        }
+        if !started_decoding && !lampodesk_core::h264::has_sps(&unit.data) {
+            shared.video_stats.lock().unwrap().skipped(false);
+            shared.note_gap(unit.received);
+            continue;
         }
 
-        let timestamp_us = lampodesk_core::h264::parse_timing_sei(&unit.data).unwrap_or(0);
+        let timestamp_us = unit.timing.map_or_else(
+            || lampodesk_core::h264::parse_timing_sei(&unit.data).unwrap_or(0),
+            |t| t.capture_us,
+        );
         let started = Instant::now();
         match pooled(|| decoder.decode(&unit.data, timestamp_us, &mut out)) {
-            Ok(()) => recovery.decoded(),
+            Ok(()) => {
+                recovery.decoded();
+                started_decoding = true;
+                if gap.is_some() {
+                    shared.decoder_recovered(unit.received);
+                }
+            }
             Err(e) => {
+                shared.video_stats.lock().unwrap().skipped(true);
+                pending.clear();
                 log::warn!("decode error: {e:#}");
                 // The decoder's reference pictures are now suspect; only a keyframe fixes that.
-                synced = false;
-                shared.keyframe_needed.store(true, Ordering::Relaxed);
+                shared.note_gap(unit.received);
                 if let Some(software) = recovery.failed(decoder.is_software()) {
                     let replacement = if software {
                         log::warn!("{} keeps failing; switching to the software decoder", decoder.name());
@@ -199,11 +253,40 @@ pub fn run_decoder(
                 continue;
             }
         }
-        let decode_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let finished = Instant::now();
+        let elapsed = finished - started;
+        let decode_ms = elapsed.as_secs_f32() * 1000.0;
+        if let Some(timing) = unit.timing {
+            if pending.len() == UNIT_QUEUE {
+                pending.pop_front();
+            }
+            pending.push_back((timing, started));
+        }
+        let mut newest = None;
+        {
+            let mut stats = shared.video_stats.lock().unwrap();
+            stats.queue_wait = stats.queue_wait.max(started - unit.received);
+            stats.decode_time = stats.decode_time.max(elapsed);
+            stats.replaced(out.len().saturating_sub(1));
+            for frame in &out {
+                newest = pending.iter().position(|(t, _)| t.capture_us == frame.timestamp_us)
+                    .and_then(|i| pending.remove(i));
+                stats.decoded(finished, unit.timing.is_none() || newest.is_some());
+            }
+        }
 
-        // Only the newest picture matters; anything older in `out` is already stale.
+        // Only the newest picture matters; anything older in 'out' is already stale.
         if let Some(frame) = out.drain(..).last() {
-            *shared.latest.lock().unwrap() = Some(Decoded { frame, received: unit.received, decode_ms });
+            let decoded = Decoded {
+                frame, received: unit.received, decode_ms,
+                timing: newest.map(|(t, _)| t),
+                started: newest.map_or(started, |(_, at)| at),
+                finished,
+            };
+            let replaced = shared.latest.lock().unwrap().replace(decoded).is_some();
+            if replaced {
+                shared.video_stats.lock().unwrap().replaced(1);
+            }
             wake();
         }
     }
@@ -259,6 +342,38 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_recovery_requests_end_with_their_source() {
+        let shared = Shared::new();
+        let mut first = shared.track_recovery();
+        let mut second = shared.track_recovery();
+        first.set_waiting(true);
+        first.set_waiting(true);
+        second.set_waiting(true);
+        first.set_waiting(false);
+        assert!(shared.keyframe_needed());
+        drop(second);
+        assert!(!shared.keyframe_needed());
+        let now = Instant::now();
+        shared.note_gap(now);
+        first.set_waiting(true);
+        first.set_waiting(false);
+        assert!(shared.keyframe_needed());
+    }
+
+    #[test]
+    fn an_older_queued_picture_cannot_clear_a_newer_gap() {
+        let shared = Shared::new();
+        let now = Instant::now();
+        let step = std::time::Duration::from_millis(1);
+        shared.note_gap(now + step);
+        shared.note_gap(now);
+        shared.decoder_recovered(now + step);
+        assert!(shared.keyframe_needed());
+        shared.decoder_recovered(now + 2 * step);
+        assert!(!shared.keyframe_needed());
+    }
 
     fn fail(recovery: &mut Recovery, times: u32, software_now: bool) -> Vec<Option<bool>> {
         (0..times).map(|_| recovery.failed(software_now)).collect()

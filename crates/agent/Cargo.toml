@@ -30,6 +30,13 @@ lampodesk-icon = { workspace = true, features = ["build"] }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 lampodesk-host.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tokio = { workspace = true, features = ["process"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSResponder", "NSRunningApplication",
+] }
+
 # What an agent running with administrator rights sets for itself, and the experimental service.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

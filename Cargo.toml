@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/rtc-interceptor", "vendor/webrtc"]
 members = [
     "crates/proto",
     "crates/core",
@@ -61,9 +62,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 # systems whose store is empty or unreadable.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 toml = "0.9"
-rtc = "0.21"
-webrtc = "0.21"
+rtc = "=0.21.1"
+webrtc = "=0.21.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# Keep the instrumented transport and the rtc re-export on the same interceptor.
+[patch.crates-io]
+rtc-interceptor = { path = "vendor/rtc-interceptor" }
+webrtc = { path = "vendor/webrtc" }
 
 [profile.release]
 opt-level = 3

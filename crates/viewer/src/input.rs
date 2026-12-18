@@ -17,6 +17,12 @@ const USB_PAGE_CONSUMER: u16 = 0x0c;
 /// turns that into the platform-neutral USB code the host understands.
 pub fn usb_code(key: PhysicalKey) -> Option<u32> {
     let native = match key {
+        // winit has no native macOS scancode for these consumer keys.
+        // Preserve the physical key identity when the event already supplies it.
+        #[cfg(target_os = "macos")]
+        PhysicalKey::Code(winit::keyboard::KeyCode::MediaTrackNext) => return Some(0x0c_00b5),
+        #[cfg(target_os = "macos")]
+        PhysicalKey::Code(winit::keyboard::KeyCode::MediaPlayPause) => return Some(0x0c_00cd),
         PhysicalKey::Code(_) => key.to_scancode()?,
         PhysicalKey::Unidentified(NativeKeyCode::Windows(sc)) => sc as u32,
         PhysicalKey::Unidentified(NativeKeyCode::MacOS(sc)) => sc as u32,

@@ -130,6 +130,8 @@ pub fn failure_text(text: &str, lang: Lang) -> String {
         return text.to_string();
     }
     const KNOWN: &[(&str, &str)] = &[
+        ("enter a private IPv4 address or leave it empty", "내부망 IPv4 주소를 입력하거나 칸을 비워 주세요."),
+        ("reload the enrolled server before editing its LAN address", "등록된 서버가 변경됐습니다. 설정을 다시 열고 내부 IP를 입력해 주세요."),
         ("only serves apps that have its connection code", "이 서버는 연결 코드를 등록한 앱만 받습니다. 서버 관리자에게 연결 코드를 받아 등록해 주세요."),
         ("does not accept this app's key", "서버가 이 앱의 키를 받지 않습니다. 키가 폐기되었거나 다른 서버의 연결 코드입니다. 서버 관리자에게 새 연결 코드를 받아 주세요."),
         ("key belongs to another device", "이 연결 코드는 다른 기기에 등록되어 있습니다. 기기마다 연결 코드가 따로 필요합니다. 서버 관리자에게 새 코드를 받아 주세요."),
@@ -162,6 +164,7 @@ pub fn failure_text(text: &str, lang: Lang) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub signal_url: String,
+    pub signal_lan_ip: String,
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_file_transfer: bool,
@@ -173,6 +176,7 @@ impl SettingsDraft {
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
             signal_url: settings.signal_url.clone(),
+            signal_lan_ip: settings.signal_lan_ip.clone().unwrap_or_default(),
             allow_input: settings.allow_input,
             allow_clipboard: settings.allow_clipboard,
             allow_file_transfer: settings.allow_file_transfer,
@@ -187,6 +191,10 @@ impl SettingsDraft {
         let url = self.signal_url.trim();
         let patch = SettingsPatch {
             signal_url: (url != saved.signal_url).then(|| url.to_string()),
+            signal_lan_ip: saved.signal_lan_ip.as_deref().and_then(|old| {
+                let ip = self.signal_lan_ip.trim();
+                (url == saved.signal_url && ip != old).then(|| (url.to_owned(), ip.to_owned()))
+            }),
             allow_input: (self.allow_input != saved.allow_input).then_some(self.allow_input),
             allow_clipboard: (self.allow_clipboard != saved.allow_clipboard).then_some(self.allow_clipboard),
             allow_file_transfer: (self.allow_file_transfer != saved.allow_file_transfer)
@@ -740,6 +748,7 @@ mod tests {
     fn saved() -> Settings {
         Settings {
             signal_url: "wss://signal.example.com".into(),
+            signal_lan_ip: None,
             allow_input: true,
             allow_clipboard: true,
             allow_file_transfer: false,
@@ -870,6 +879,18 @@ mod tests {
         failed.detail = Some("device id is owned by another host".into());
         assert_eq!(describe_state(&failed, Lang::Ko).1, "이 ID는 다른 PC가 쓰고 있습니다.");
         assert_eq!(describe_state(&failed, Lang::En).1, "device id is owned by another host");
+    }
+
+    #[test]
+    fn lan_address_is_only_saved_for_the_displayed_server() {
+        let saved = Settings { enrolled: true, signal_lan_ip: Some(String::new()), ..saved() };
+        let mut draft = SettingsDraft::from_settings(&saved);
+        assert!(draft.changes_from(&saved).is_none());
+        draft.signal_lan_ip = " 10.0.0.4 ".into();
+        assert_eq!(draft.changes_from(&saved).unwrap().signal_lan_ip,
+            Some((saved.signal_url.clone(), "10.0.0.4".into())));
+        draft.signal_url = "wss://other.example".into();
+        assert!(draft.changes_from(&saved).unwrap().signal_lan_ip.is_none());
     }
 
     #[test]

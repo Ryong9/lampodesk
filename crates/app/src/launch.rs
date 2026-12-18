@@ -55,8 +55,12 @@ pub enum ViewerEvent {
 /// The channel reports progress and ends after both output pipes have drained.
 pub fn start_viewer(device_id: &str, password: &str, view_only: bool, trust_pc: bool) -> Result<mpsc::Receiver<ViewerEvent>> {
     let program = sibling("lampodesk-viewer");
-    let mut child = in_background(&mut Command::new(&program))
-        .arg("--config").arg(viewer_profile())
+    let mut command = Command::new(&program);
+    // Only an explicit profile opts out of the installed service's enrollment.
+    if user_mode() || AGENT_PLACE.get().is_some_and(|p| p.config.is_some() || p.endpoint.is_some()) {
+        command.arg("--config").arg(viewer_profile());
+    }
+    let mut child = in_background(&mut command)
         .args(viewer_args(device_id, view_only))
         .args(trust_pc.then_some("--trust-pc"))
         // The viewer prefers this variable over its input; it must not pick up a stale one.

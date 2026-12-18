@@ -1611,6 +1611,16 @@ impl Controller {
                 ));
             }
             ui.add_space(8.0);
+            if saved.signal_lan_ip.is_some() && draft.signal_url.trim() == saved.signal_url {
+                ui.label(self.t("시그널링 서버 내부 IP 주소 (선택)", "Signaling server LAN IPv4 (optional)"));
+                ui.add(TextEdit::singleline(&mut draft.signal_lan_ip)
+                    .font(TextStyle::Monospace).hint_text("192.168.1.10").desired_width(f32::INFINITY));
+                muted(ui, self.t(
+                    "내부 IPv4 주소로 먼저 연결한 뒤, 연결에 실패하면 위 도메인을 사용합니다. 비워서 저장하면 내부 주소를 지웁니다.",
+                    "Try this address first, then the domain above. Save an empty field to remove the address.",
+                ));
+                ui.add_space(8.0);
+            }
             ui.label(self.t("연결 코드", "Connection code"));
             ui.add(TextEdit::singleline(&mut self.connection_code).password(true).char_limit(4096).desired_width(f32::INFINITY));
             muted(ui, self.t(
@@ -2567,6 +2577,7 @@ mod tests {
                 let mut snapshot = snapshot(None);
                 snapshot.settings = Some(Settings {
                     signal_url: "wss://signal.example.com".into(),
+                    signal_lan_ip: enrolled.then(String::new),
                     allow_input: true,
                     allow_clipboard: true,
                     allow_file_transfer: true,
@@ -2617,6 +2628,7 @@ mod tests {
             snapshot.status.as_mut().unwrap().consent_requests = requests;
             snapshot.settings = Some(Settings {
                 signal_url: "wss://signal.example.com".into(),
+                signal_lan_ip: None,
                 allow_input: true,
                 allow_clipboard: true,
                 allow_file_transfer: true,

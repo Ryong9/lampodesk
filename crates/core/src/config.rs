@@ -22,6 +22,9 @@ pub struct Config {
     /// address changed by hand afterwards does not take the key along.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub signal_key_url: String,
+    /// Optional TCP destination for the server identified by signal_key_url.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal_lan_ip: Option<std::net::Ipv4Addr>,
     /// What tells this device from every other to that server. Made when a connection code is
     /// entered, and never shown.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -128,6 +131,7 @@ impl Default for Config {
             signal_url: "ws://127.0.0.1:8443".into(),
             signal_key: String::new(),
             signal_key_url: String::new(),
+            signal_lan_ip: None,
             device_secret: String::new(),
             ice_servers: vec![IceServer {
                 urls: vec!["stun:stun.l.google.com:19302".into()],
@@ -181,6 +185,9 @@ impl Config {
         }
         if code.signal_url != self.signal_key_url || !lampodesk_enroll::valid_secret(&self.device_secret) {
             self.device_secret = lampodesk_enroll::new_secret();
+        }
+        if code.signal_url != self.signal_key_url {
+            self.signal_lan_ip = None;
         }
         self.signal_url = code.signal_url.clone();
         self.signal_key_url = code.signal_url;

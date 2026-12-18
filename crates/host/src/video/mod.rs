@@ -9,12 +9,22 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_stats;
 // The rule the macOS host refines a still screen by. The Windows host has its own (`win::refine`):
 // Quick Sync takes no quantizer while it runs.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod refine;
 #[cfg(windows)]
 mod win;
+#[cfg(all(test, windows))]
+pub(crate) use win::capture_timer_for_test;
+// Exercise the portable send path alongside the viewer on non-Windows test builds.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod stats;
+#[cfg(any(windows, test))]
+pub(crate) mod pacer;
 
 /// One encoded access unit (Annex B), ready to be packetised.
 pub struct EncodedFrame {
@@ -22,6 +32,8 @@ pub struct EncodedFrame {
     pub keyframe: bool,
     /// Wall-clock time the frame was captured, microseconds since the Unix epoch.
     pub capture_us: u64,
+    #[cfg(windows)]
+    pub(crate) enqueued: Option<std::time::Instant>,
 }
 
 /// The host's pointer image, for the viewer to draw locally.
@@ -55,6 +67,10 @@ pub struct DisplayRect {
 
 /// Shared between the capture thread and the session that consumes its output.
 pub struct VideoControl {
+    #[cfg(target_os = "macos")]
+    pub(crate) timing: std::sync::Mutex<mac_stats::SendWindow>,
+    #[cfg(windows)]
+    pub(crate) diagnostics: std::sync::OnceLock<stats::Stats>,
     stop: AtomicBool,
     paused: AtomicBool,
     keyframe: AtomicBool,
@@ -66,6 +82,10 @@ pub struct VideoControl {
 impl VideoControl {
     pub fn new(target_bitrate: Arc<AtomicU64>) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(windows)]
+            diagnostics: Default::default(),
+            #[cfg(target_os = "macos")]
+            timing: Default::default(),
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),

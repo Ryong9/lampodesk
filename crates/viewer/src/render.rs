@@ -10,6 +10,14 @@ use winit::window::Window;
 
 use crate::decode::Frame;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceIssue {
+    Occluded,
+    Timeout,
+    Reconfigure,
+    Validation,
+}
+
 const SHADER: &str = r#"
 struct Params {
     // Scale of the picture quad in clip space; letterboxes when the window's aspect differs.
@@ -262,6 +270,11 @@ impl Renderer {
         })
     }
 
+    #[cfg(windows)]
+    pub fn surface_size(&self) -> winit::dpi::PhysicalSize<u32> {
+        winit::dpi::PhysicalSize::new(self.config.width, self.config.height)
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 || (width == self.config.width && height == self.config.height) {
             return;
@@ -355,9 +368,14 @@ impl Renderer {
         write(&picture.uv, &frame.uv, frame.width, frame.width / 2, frame.height / 2);
     }
 
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
+        self.queue.on_submitted_work_done(callback);
+    }
+
     /// Draws the current picture (or black, before the first frame) and presents it.
+    #[cfg(not(windows))]
     pub fn render(&mut self, overlay: Option<Overlay>) {
-        self.render_latest(|| None::<Frame>, overlay);
+        let _ = self.render_latest(|| None::<Frame>, overlay);
     }
 
     /// Like [`Renderer::render`], but asks `latest` for a new frame at the last possible moment:
@@ -371,7 +389,7 @@ impl Renderer {
         &mut self,
         latest: impl FnOnce() -> Option<F>,
         overlay: Option<Overlay>,
-    ) -> Option<F> {
+    ) -> Result<Option<F>, SurfaceIssue> {
         let mut overlay = overlay;
         // The interface's textures (its font atlas, mostly) must reach the GPU even on a frame
         // that cannot be presented; egui only sends each change once.
@@ -382,17 +400,29 @@ impl Renderer {
                 }
             }
         }
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+        let acquired = self.surface.get_current_texture();
+        #[cfg(windows)]
+        let acquired = match acquired {
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                // A still desktop may never wake us again. Try once with the refreshed
+                // swap chain, retaining the last uploaded picture and pending egui deltas.
                 self.surface.configure(&self.device, &self.config);
-                None
+                self.surface.get_current_texture()
             }
-            // Not showing: minimised, behind other windows, on another desktop, or the display
-            // is off. Or momentarily unavailable.
-            _ => None,
+            other => other,
         };
-        let Some(surface_texture) = surface_texture else {
+        let surface_texture = match acquired {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                #[cfg(not(windows))]
+                self.surface.configure(&self.device, &self.config);
+                Err(SurfaceIssue::Reconfigure)
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => Err(SurfaceIssue::Occluded),
+            wgpu::CurrentSurfaceTexture::Timeout => Err(SurfaceIssue::Timeout),
+            wgpu::CurrentSurfaceTexture::Validation => Err(SurfaceIssue::Validation),
+        };
+        let surface_texture = surface_texture.inspect_err(|_| {
             // Nothing can be drawn, so nothing is uploaded either. What `write_texture` is given
             // is kept in staging memory until the next submit, and a frame that is not drawn
             // has none: uploading each picture here "to keep it current" kept every one of them
@@ -401,8 +431,7 @@ impl Renderer {
             // The interface's textures above were staged the same way; send those on.
             self.settle_textures(&mut overlay);
             self.queue.submit([]);
-            return None;
-        };
+        })?;
         let frame = latest();
         if let Some(frame) = &frame {
             self.upload(frame.borrow());
@@ -456,7 +485,7 @@ impl Renderer {
         self.queue.submit(before.into_iter().chain([encoder.finish()]));
         self.queue.present(surface_texture);
         self.settle_textures(&mut overlay);
-        frame
+        Ok(frame)
     }
 
     /// Lets go of the textures the interface no longer uses and marks its texture changes as

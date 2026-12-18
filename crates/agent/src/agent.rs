@@ -23,6 +23,8 @@ use crate::history::History;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod screen_recording;
+#[cfg(target_os = "macos")]
+pub(crate) mod lan_recovery;
 
 pub struct Agent {
     me: Weak<Agent>,
@@ -32,6 +34,8 @@ pub struct Agent {
     inner: Mutex<Inner>,
     /// Told when a controller has asked the agent to end.
     shutdown: tokio::sync::Notify,
+    #[cfg(target_os = "macos")]
+    check_lan: tokio::sync::Notify,
     /// This agent runs with administrator rights. See [`Agent::admit`] for what that changes.
     elevated: bool,
     /// Whether this is the agent of the Windows service, which runs as SYSTEM.
@@ -50,6 +54,8 @@ struct Inner {
     consents: Vec<ConsentInfo>,
     /// Counts starts and stops of the backend. An event from an earlier start is stale.
     generation: u64,
+    #[cfg(target_os = "macos")]
+    lan: lan_recovery::Recovery,
     history: History,
 }
 
@@ -81,6 +87,7 @@ fn invalid(message: impl Into<String>) -> ControlError {
 fn access_settings(patch: &SettingsPatch) -> Vec<&'static str> {
     [
         (patch.signal_url.is_some(), "the signaling server"),
+        (patch.signal_lan_ip.is_some(), "the signaling server LAN address"),
         (patch.allow_input.is_some(), "keyboard and mouse control"),
         (patch.allow_clipboard.is_some(), "clipboard sharing"),
         (patch.allow_file_transfer.is_some(), "file transfer"),
@@ -125,6 +132,8 @@ impl Agent {
             backend,
             events: broadcast::channel(64).0,
             shutdown: tokio::sync::Notify::new(),
+            #[cfg(target_os = "macos")]
+            check_lan: tokio::sync::Notify::new(),
             inner: Mutex::new(Inner {
                 config,
                 state: AgentState::Off,
@@ -133,6 +142,8 @@ impl Agent {
                 registered: false,
                 consents: Vec::new(),
                 generation: 0,
+                #[cfg(target_os = "macos")]
+                lan: Default::default(),
                 history,
             }),
             elevated,
@@ -212,6 +223,8 @@ impl Agent {
         let generation = {
             let mut inner = self.inner.lock().unwrap();
             inner.generation += 1;
+            #[cfg(target_os = "macos")]
+            inner.lan.reset();
             inner.sessions.clear();
             inner.registered = false;
             inner.consents.clear();
@@ -306,6 +319,10 @@ impl Agent {
         let mut inner = self.inner.lock().unwrap();
         if generation != inner.generation {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if inner.lan.observe(&event, std::time::Instant::now()) {
+            self.check_lan.notify_one();
         }
         match event {
             BackendEvent::IdAssigned(_) => unreachable!("taken above"),
@@ -447,6 +464,8 @@ impl Agent {
         let inner = self.inner.lock().unwrap();
         Settings {
             signal_url: inner.config.signal_url.clone(),
+            signal_lan_ip: (inner.config.enrolled() && inner.config.signal_url.starts_with("wss://"))
+                .then(|| inner.config.signal_lan_ip.map(|ip| ip.to_string()).unwrap_or_default()),
             allow_input: inner.config.host.allow_input,
             allow_clipboard: inner.config.host.allow_clipboard,
             allow_file_transfer: inner.config.host.allow_file_transfer,
@@ -493,6 +512,18 @@ impl Agent {
                 // A key from a connection code stays tied to the address it came with: at another
                 // address it is kept and not sent, and back at that address it is used again.
                 config.signal_url = url;
+            }
+            if let Some((url, value)) = patch.signal_lan_ip {
+                if !config.enrolled() || url != config.signal_url || !url.starts_with("wss://") {
+                    return Err(invalid("reload the enrolled server before editing its LAN address"));
+                }
+                config.signal_lan_ip = if value.is_empty() {
+                    None
+                } else {
+                    let ip = value.parse::<std::net::Ipv4Addr>().ok().filter(|ip| ip.is_private())
+                        .ok_or_else(|| invalid("enter a private IPv4 address or leave it empty"))?;
+                    Some(ip)
+                };
             }
             if let Some(allow) = patch.allow_input {
                 config.host.allow_input = allow;
@@ -689,10 +720,37 @@ impl Handler for Agent {
                 }
             }
             // The connection answers these itself.
-            Request::Hello { .. } | Request::Subscribe => {
+            Request::Hello { .. } | Request::Subscribe | Request::OpenViewer => {
                 Err(ControlError::new(ControlError::BAD_REQUEST, "not valid here"))
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn open_viewer(&self) -> Result<lampodesk_control::ViewerChannel, ControlError> {
+        use lampodesk_core::signal::{self, viewer};
+        if self.mode != Mode::Service {
+            return Err(invalid("viewer signaling requires the Windows service"));
+        }
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let slot = SLOTS.try_acquire().map_err(|_| invalid("too many outgoing viewers"))?;
+        let config = self.inner.lock().unwrap().config.clone();
+        if config.signal_access().is_none() {
+            return Err(invalid("enter a connection code for this signaling server"));
+        }
+        let setup = reply(viewer::ViewerRoute::from_config(&config))?;
+        let server = signal::connect(&config).await.map_err(|e| {
+            let message = e.downcast_ref::<signal::Refused>().map(|r| r.0.as_str())
+                .unwrap_or("could not connect to the signaling server through the Windows service");
+            ControlError::new(ControlError::INTERNAL, message)
+        })?;
+        let (to_agent, input) = mpsc::channel(32);
+        let (output, from_agent) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let _slot = slot;
+            viewer::relay(server, input, output).await;
+        });
+        Ok(lampodesk_control::ViewerChannel { setup, to_agent, from_agent })
     }
 
     fn events(&self) -> broadcast::Receiver<Event> {
@@ -736,6 +794,7 @@ fn service_admits(request: &Request, peer: Peer, console: Option<u32>) -> Result
                  on or off or disconnect a viewer",
             ))
         }
+        Request::OpenViewer if !at_console => Err(invalid("only the current console session can use this device's enrollment")),
         Request::SetPassword { .. } | Request::Enroll { .. } if !at_console && !peer.elevated => {
             Err(who_may_connect())
         }
@@ -859,6 +918,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn lan_recovery_waits_for_an_idle_host_and_rechecks_the_generation() {
+        use std::time::Instant;
+        let path = seeded("lan", true);
+        let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        let generation = agent.inner.lock().unwrap().generation;
+        let event = |event| agent.on_backend_event(generation, event);
+        let ready = || lan_recovery::eligible(&agent.inner.lock().unwrap(), Instant::now());
+        event(BackendEvent::Registered);
+        agent.inner.lock().unwrap().lan.age_registration();
+        event(BackendEvent::SessionStarted { session: "s".into(), address: "test".into(), device: None });
+        for _ in 0..4 {
+            event(BackendEvent::Reconnecting);
+        }
+        assert!(!ready());
+        event(BackendEvent::SessionEnded { session: "s".into(), reason: "done".into() });
+        assert!(ready());
+        event(BackendEvent::ConsentRequested {
+            session: "next".into(), address: "test".into(), timeout_secs: 30,
+            previously_connected: false, device: None,
+        });
+        assert!(!ready());
+        event(BackendEvent::ConsentClosed { session: "next".into(), outcome: ConsentEnd::Declined });
+        assert!(ready());
+        event(BackendEvent::AuthFailed { address: "test".into(), recent_failures: 1 });
+        assert!(!ready());
+        agent.handle(Request::SetSharing { on: false }).await.unwrap();
+        assert!(!ready());
+        agent.handle(Request::SetSharing { on: true }).await.unwrap();
+        for _ in 0..8 {
+            event(BackendEvent::Reconnecting);
+        }
+        assert!(!lan_recovery::eligible(&agent.inner.lock().unwrap(), Instant::now() + Duration::from_secs(600)));
+        cleanup(&path);
+    }
+
     #[tokio::test]
     async fn sharing_follows_the_switch_through_a_whole_session() {
         let path = seeded("switch", false);
@@ -962,6 +1058,12 @@ mod tests {
         let service = Peer { elevated: true, session: Some(0) };
         let unknown = Peer { elevated: false, session: None };
         let admits = |request: &Request, peer: Peer| service_admits(request, peer, Some(CONSOLE));
+
+        admits(&Request::OpenViewer, at_screen).unwrap();
+        for peer in [elsewhere, admin_elsewhere, service, unknown] {
+            assert!(admits(&Request::OpenViewer, peer).is_err());
+        }
+        assert!(service_admits(&Request::OpenViewer, unknown, None).is_err());
 
         let consent = Request::AnswerConsent { session: "s".into(), allow: true };
         admits(&consent, at_screen).unwrap();
@@ -1364,6 +1466,29 @@ mod tests {
             let text = agent.handle(request).await.unwrap().to_string();
             assert!(!text.contains(&generated) && !text.contains("password") && !text.contains("token"), "{text}");
         }
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn lan_settings_are_scoped_validated_and_saved() {
+        use lampodesk_core::enroll::{new_secret, ConnectionCode};
+        let path = seeded("lan-setting", false);
+        let agent = Agent::open(&path, Box::new(Fake::default())).unwrap();
+        let url = "wss://company.example";
+        agent.enroll(ConnectionCode { signal_url: url.into(), key: new_secret(), relay: None }.encode()).unwrap();
+        let set = |server: &str, ip: &str| agent.set_settings(SettingsPatch {
+            signal_lan_ip: Some((server.into(), ip.into())), ..Default::default()
+        });
+        set(url, "10.0.0.4").unwrap();
+        for bad in ["127.0.0.1", "203.0.113.5", "10.0.0.4:443", "localhost"] {
+            assert!(set(url, bad).is_err());
+        }
+        assert!(set("wss://other.example", "10.0.0.5").is_err());
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.signal_lan_ip.unwrap().to_string(), "10.0.0.4");
+        assert!(saved.enrolled());
+        set(url, "").unwrap();
+        assert!(Config::load(&path).unwrap().signal_lan_ip.is_none());
         cleanup(&path);
     }
 

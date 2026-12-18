@@ -145,6 +145,10 @@ struct RunArgs {
     /// without administrator rights.
     #[arg(long)]
     replace: bool,
+    /// Wait for the outgoing agent to release its control socket. Never stop a different agent.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, conflicts_with = "replace")]
+    resume_after: Option<u32>,
     /// Run as the service's agent: SYSTEM's, in the console session, with the service's
     /// configuration and control pipe. The service starts it so.
     #[cfg(windows)]
@@ -156,7 +160,29 @@ struct RunArgs {
     user_mode: bool,
 }
 
+/// Only this process should stay out of the Dock. The enclosing app's Info.plist
+/// also belongs to the controller, which needs a normal window and Dock icon.
+#[cfg(target_os = "macos")]
+fn run_in_background() -> Result<()> {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let main = objc2::MainThreadMarker::new().context("starting the agent on the main thread")?;
+    objc2::rc::autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(main);
+        let policy = NSApplicationActivationPolicy::Prohibited;
+        if app.activationPolicy() != policy && !app.setActivationPolicy(policy) {
+            anyhow::bail!("macOS refused to run the agent in the background");
+        }
+        Ok(())
+    })
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == agent::lan_recovery::PROBE) {
+        // No registration, credentials or permission requests in this short-lived check.
+        std::process::exit(i32::from(!agent::lan_recovery::probe()));
+    }
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == agent::screen_recording::PROBE) {
         // No prompts, profile, logging or control socket in the short-lived probe.
@@ -170,6 +196,11 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Run(RunArgs::default()));
+    // Set the policy on the main thread before host services can initialise AppKit.
+    #[cfg(target_os = "macos")]
+    if matches!(command, Command::Run(_)) {
+        run_in_background()?;
+    }
     #[cfg(windows)]
     if let Command::Service { action } = command {
         return service_command(action);
@@ -365,6 +396,10 @@ fn host_backend() -> Box<dyn backend::HostBackend> {
 }
 
 async fn run(config_path: PathBuf, endpoint: PathBuf, args: RunArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(pid) = args.resume_after {
+        agent::lan_recovery::wait_for_parent(pid).await?;
+    }
     let elevated = lampodesk_control::elevated();
     if elevated {
         log::info!("running with administrator rights: windows of elevated apps take viewers' input too");
@@ -407,9 +442,14 @@ async fn run(config_path: PathBuf, endpoint: PathBuf, args: RunArgs) -> Result<(
         log::warn!("this build cannot share this machine's screen; the agent only answers controllers");
     }
     let ended = agent.clone();
-    let handler: Arc<dyn Handler> = agent;
+    #[cfg(target_os = "macos")]
+    let recovery = agent.recover_lan(&endpoint);
+    #[cfg(not(target_os = "macos"))]
+    let recovery = std::future::pending::<()>();
+    let handler: Arc<dyn Handler> = agent.clone();
     tokio::select! {
         result = listener.serve(handler) => result,
+        _ = recovery => Ok(()),
         _ = ended.ended() => {
             log::info!("stopping at a controller's request");
             Ok(())

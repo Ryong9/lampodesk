@@ -24,6 +24,9 @@ use crate::config::IceServer;
 
 pub const VIDEO_CLOCK_RATE: u32 = 90_000;
 pub const VIDEO_PAYLOAD_TYPE: u8 = 102;
+/// The sender repairs the original SSRC/sequence, not an independent RTX stream.
+/// Match the receive log while retaining authentication and duplicate rejection.
+pub const SRTP_WINDOW: usize = 512;
 const DATA_CHANNEL_BUFFER: usize = 4 * 1024 * 1024;
 /// How often a candidate pair is checked while connecting, and how many times before it is
 /// given up: 15 seconds in all, inside the 20 seconds a host waits for a viewer to authenticate.
@@ -158,6 +161,42 @@ pub async fn build_peer(
     handler: Arc<dyn PeerConnectionEventHandler>,
     bitrates: Bitrates,
 ) -> Result<Peer> {
+    build_peer_with_pacer(ice_servers, relay_only, handler, bitrates, |_| None::<rtc::interceptor::PacerInterceptor>).await
+}
+
+/// A sender may supply its pacing policy while retaining the standard GCC/TWCC chain.
+pub async fn build_peer_with_pacer<P: rtc::interceptor::Interceptor + 'static>(
+    ice_servers: &[IceServer],
+    relay_only: bool,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+    make_pacer: impl FnOnce(f64) -> Option<P>,
+) -> Result<Peer> {
+    build_configured_peer(ice_servers, relay_only, handler, bitrates, make_pacer, std::convert::identity).await
+}
+
+/// Apply the viewer's feedback policy after the default slots have been registered.
+pub async fn build_peer_with_interceptors(
+    ice_servers: &[IceServer],
+    relay_only: bool,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+    configure: impl FnOnce(Registry) -> Registry,
+) -> Result<Peer> {
+    build_configured_peer(
+        ice_servers, relay_only, handler, bitrates,
+        |_| None::<rtc::interceptor::PacerInterceptor>, configure,
+    ).await
+}
+
+async fn build_configured_peer<P: rtc::interceptor::Interceptor + 'static>(
+    ice_servers: &[IceServer],
+    relay_only: bool,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    bitrates: Bitrates,
+    make_pacer: impl FnOnce(f64) -> Option<P>,
+    configure: impl FnOnce(Registry) -> Registry,
+) -> Result<Peer> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec(), RtpCodecKind::Video).context("registering H.264")?;
 
@@ -166,9 +205,18 @@ pub async fn build_peer(
         inner: Gcc::new(bitrates.start as f64, bitrates.min as f64, bitrates.max as f64),
         target: target_bitrate.clone(),
     };
-    let registry =
+    // GCC only announces changes. Give the sender its actual initial rate before
+    // the registry is built, even when feedback never changes the target.
+    let registry = if let Some(pacer) = make_pacer(estimator.target_bitrate()) {
+        use rtc::interceptor::{CongestionControlBuilder, Slot};
+        use rtc::peer_connection::configuration::interceptor_registry::configure_twcc;
+        let registry = Registry::new()
+            .with(Slot::CongestionControl, CongestionControlBuilder::new(estimator).build())
+            .with(Slot::Pacer, pacer);
+        configure_twcc(registry, &mut media_engine)
+    } else {
         configure_congestion_control(Registry::new(), estimator, CongestionFeedback::Twcc, &mut media_engine)
-            .context("configuring congestion control")?;
+    }.context("configuring congestion control")?;
     let registry =
         register_default_interceptors(registry, &mut media_engine).context("registering interceptors")?;
 
@@ -190,6 +238,7 @@ pub async fn build_peer(
     // good. Across two NATs the first packets of a new flow are routinely dropped for a second
     // or two, so that is not enough; keep checking for as long as a session waits to connect.
     let settings = SettingEngineBuilder::new()
+        .with_srtp_replay_protection_window(SRTP_WINDOW)
         .with_ice_connection_attempts(Some(ICE_CHECK_INTERVAL), Some(ICE_MAX_CHECKS))
         .with_ice_timeouts(Some(ICE_DISCONNECTED_AFTER), Some(ICE_FAILED_AFTER), None)
         .build();
@@ -198,7 +247,7 @@ pub async fn build_peer(
         .with_configuration(config)
         .with_setting_engine(settings)
         .with_media_engine(media_engine)
-        .with_interceptor_registry(registry)
+        .with_interceptor_registry(configure(registry))
         .with_handler(handler)
         .with_runtime(runtime())
         // A wildcard binds one socket per usable interface, which is what yields host candidates.

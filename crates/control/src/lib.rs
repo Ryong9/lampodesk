@@ -29,6 +29,9 @@ pub use client::Client;
 pub use local::{service_info, ServiceInfo};
 pub use local::{agent_process_id, connect, default_endpoint, elevated, listen, serve, service_endpoint, service_installed, session_id, Listener, SERVICE_NAME};
 pub use server::{serve_connection, Handler, Peer};
+pub use server::ViewerChannel;
+#[cfg(windows)]
+pub use local::open_viewer;
 pub use wire::*;
 
 /// Prefix of the agent's diagnostic when its backend failed before it could use signaling.

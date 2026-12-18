@@ -16,3 +16,4 @@ pub mod signal;
 pub mod transfer;
 
 pub use lampodesk_proto as proto;
+pub mod video_log;

@@ -455,6 +455,7 @@ fn pump_channel(
     dc: Arc<dyn DataChannel>,
     events: mpsc::UnboundedSender<Event>,
     room: Arc<tokio::sync::Semaphore>,
+    #[cfg(windows)] diagnostics: Arc<std::sync::OnceLock<video::stats::Stats>>,
 ) {
     tokio::spawn(async move {
         while let Some(event) = dc.poll().await {
@@ -462,6 +463,14 @@ fn pump_channel(
                 DataChannelEvent::OnOpen => events.send(Event::Opened(label)),
                 DataChannelEvent::OnMessage(message) => match Envelope::decode_bytes(&message.data) {
                     Ok(envelope) => {
+                        // Timestamp a viewer request where the channel delivers it. The session
+                        // may spend seconds in write_sample before handling the queued message.
+                        #[cfg(windows)]
+                        if matches!(envelope.body, Some(Body::RequestKeyframe(_))) {
+                            if let Some(stats) = diagnostics.get() {
+                                stats.requested();
+                            }
+                        }
                         // Waits here while the session is behind, and the channel is not read
                         // meanwhile, so the sender is slowed down instead of this side filling up.
                         let Ok(held) = room.clone().acquire_owned().await else { break };
@@ -494,6 +503,10 @@ enum AuthState {
 }
 
 struct Video {
+    #[cfg(target_os = "macos")]
+    _report: lampodesk_core::video_log::Reporter,
+    #[cfg(windows)]
+    _reporter: std::sync::mpsc::Sender<()>,
     control: Arc<VideoControl>,
     track: Arc<TrackLocalStaticSample>,
     ssrc: u32,
@@ -540,6 +553,14 @@ impl SendStats {
     }
 }
 
+fn host_bitrates(host: &lampodesk_core::config::HostConfig) -> Bitrates {
+    // Preserve the existing upper-bound priority for inverted limits.
+    let max = u64::from(host.max_bitrate_kbps).max(1) * 1000;
+    let min = (u64::from(host.min_bitrate_kbps) * 1000).min(max);
+    let start = (u64::from(host.start_bitrate_kbps) * 1000).clamp(min, max);
+    Bitrates { start, min, max }
+}
+
 pub(crate) async fn run(
     session: String,
     shared: Arc<Shared>,
@@ -549,18 +570,31 @@ pub(crate) async fn run(
     let config = &shared.config;
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
 
-    // A configuration with the smallest above the largest made the rate control panic, for
-    // every viewer that connected, while the host went on saying it was waiting.
-    let max = (config.host.max_bitrate_kbps as u64).max(1) * 1000;
-    let min = (config.host.min_bitrate_kbps as u64 * 1000).min(max);
-    let bitrates = Bitrates { start: (config.host.start_bitrate_kbps as u64 * 1000).clamp(min, max), min, max };
+    let bitrates = host_bitrates(&config.host);
+    let handler = Arc::new(Handler { events: events_tx.clone() });
+    #[cfg(windows)]
+    let diagnostics = Arc::new(std::sync::OnceLock::new());
+    #[cfg(windows)]
+    let mut initial = None;
+    #[cfg(windows)]
+    let Peer { pc, target_bitrate } = peer::build_peer_with_pacer(
+        &config.ice_servers, config.ice_relay_only, handler, bitrates,
+        |gcc| {
+            let pacer = video::pacer::WindowsPacer::new(diagnostics.clone(), gcc);
+            initial = Some((gcc, pacer.target_bps(), pacer.burst_bits()));
+            Some(pacer)
+        },
+    ).await?;
+    #[cfg(not(windows))]
     let Peer { pc, target_bitrate } =
-        peer::build_peer(&config.ice_servers, config.ice_relay_only, Arc::new(Handler { events: events_tx.clone() }), bitrates).await?;
+        peer::build_peer(&config.ice_servers, config.ice_relay_only, handler, bitrates).await?;
     // Anything below that fails before the session proper must not leave the connection open.
     let close_on_error = peer::CloseOnDrop::new(pc.clone());
 
     // Video track.
     let ssrc = rand::random::<u32>();
+    #[cfg(windows)]
+    let mut diagnostic_path = None;
     let codec = peer::video_codec();
     let track = Arc::new(
         TrackLocalStaticSample::new(
@@ -601,9 +635,12 @@ pub(crate) async fn run(
         .await
         .map_err(|e| anyhow!("creating the file channel: {e}"))?;
     let room = peer::message_room();
-    pump_channel(channel::CONTROL, control.clone(), events_tx.clone(), room.clone());
-    pump_channel(channel::POINTER, pointer.clone(), events_tx.clone(), room.clone());
-    pump_channel(channel::FILE, file.clone(), events_tx.clone(), room);
+    for (label, channel) in [(channel::CONTROL, &control), (channel::POINTER, &pointer), (channel::FILE, &file)] {
+        pump_channel(label, channel.clone(), events_tx.clone(), room.clone(),
+            #[cfg(windows)]
+            diagnostics.clone(),
+        );
+    }
 
     // Offer.
     let offer = pc.create_offer(None).await.map_err(|e| anyhow!("creating the offer: {e}"))?;
@@ -783,7 +820,10 @@ pub(crate) async fn run(
                                 };
                                 // The attempt was refunded; from here on it is not a failure.
                                 let address = charged.take().unwrap_or_else(|| UNKNOWN_SOURCE.to_string());
-                                match peer::path(&pc).await {
+                                let path = peer::path(&pc).await;
+                                #[cfg(windows)]
+                                { diagnostic_path = path.as_ref().map(|p| if p.relayed() { "relay" } else { "direct" }); }
+                                match path {
                                     Some(path) => log::info!("[{session}] viewer authenticated; the connection is {path}"),
                                     None => log::info!("[{session}] viewer authenticated"),
                                 }
@@ -950,6 +990,12 @@ pub(crate) async fn run(
                             fail_auth(&control, "the person at the host declined the connection").await;
                             return Ok("declined at this machine");
                         }
+                        #[cfg(windows)]
+                        if let Some((gcc, pacer, burst)) = initial.take() {
+                            diagnostics.get_or_init(Default::default).initial_rates(
+                                &config.host, bitrates.start, gcc, pacer, burst,
+                            );
+                        }
                         peer::send(&control, Body::AuthOk(proto::AuthOk {
                             host_name: host_proof.name.clone(),
                             os: host_proof.os.clone(),
@@ -1024,6 +1070,11 @@ pub(crate) async fn run(
                             log::info!("[{session}] {} pictures a second were asked for; the display gives {fps}", config.host.fps);
                         }
                         let (started_video, queue) = begin_video(
+                            &session,
+                            #[cfg(windows)]
+                            &diagnostics,
+                            #[cfg(windows)]
+                            diagnostic_path,
                             VideoSettings { fps, display: shared.display, constant_rate: false },
                             target_bitrate.clone(),
                             events_tx.clone(),
@@ -1069,6 +1120,12 @@ pub(crate) async fn run(
                             peer::send(&control, Body::CursorShape(shape)).await?;
                         }
                         VideoEvent::Frame(frame) => {
+                            #[cfg(windows)]
+                            let diag = video.control.diagnostics.get();
+                            #[cfg(windows)]
+                            if let (Some(stats), Some(queued)) = (diag, frame.enqueued) {
+                                stats.dequeued(queued);
+                            }
                             // RTP timestamps advance by real elapsed time, so they stay
                             // meaningful when the screen is static and no frames flow.
                             let now = Instant::now();
@@ -1080,7 +1137,18 @@ pub(crate) async fn run(
                             video.last_frame = Some(now);
                             let (capture_us, encoded_at_us, size) = (frame.capture_us, lampodesk_core::clock::now_us(), frame.data.len());
                             let sample = Sample { data: Bytes::from(frame.data), duration, ..Sample::new(now) };
-                            if let Err(e) = video.track.sample_writer(video.ssrc, video.payload_type).write_sample(&sample).await {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            let write_start = Instant::now();
+                            #[cfg(windows)]
+                            if let Some(stats) = diag { stats.writing(write_start,frame.keyframe.then_some(capture_us)); }
+                            let result = video.track.sample_writer(video.ssrc, video.payload_type).write_sample(&sample).await;
+                            #[cfg(windows)]
+                            if let Some(stats) = diag {
+                                stats.written(write_start, capture_us, frame.keyframe, result.is_ok());
+                            }
+                            #[cfg(target_os = "macos")]
+                            video.control.timing.lock().unwrap().written(capture_us, encoded_at_us, write_start.elapsed(), result.is_ok());
+                            if let Err(e) = result {
                                 log::debug!("[{session}] frame not sent: {e}");
                             }
                             video.stats.record(&session, capture_us, encoded_at_us, size, target_bitrate.load(Ordering::Relaxed));
@@ -1225,6 +1293,11 @@ async fn handle_message(
 /// which is short and bounded so that a slow network shows up as dropped frames, not as latency
 /// or memory. The end of the capture is reported on the session's event queue.
 fn begin_video(
+    session: &str,
+    #[cfg(windows)]
+    diagnostics: &std::sync::OnceLock<video::stats::Stats>,
+    #[cfg(windows)]
+    diagnostic_path: Option<&'static str>,
     settings: VideoSettings,
     target_bitrate: Arc<AtomicU64>,
     events: mpsc::UnboundedSender<Event>,
@@ -1235,6 +1308,19 @@ fn begin_video(
     // The encoder follows the congestion controller through this cell, scaled down for overhead.
     let encoder_bitrate = Arc::new(AtomicU64::new((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64));
     let control = VideoControl::new(encoder_bitrate.clone());
+    #[cfg(windows)]
+    let reporter = {
+        let stats = control.diagnostics.get_or_init(|| diagnostics.get_or_init(Default::default).clone());
+        stats.encoder_start(encoder_bitrate.load(Ordering::Relaxed));
+        stats.report(session, ssrc, target_bitrate.clone(), diagnostic_path)
+    };
+    #[cfg(target_os = "macos")]
+    let report = {
+        let observed = control.clone();
+        lampodesk_core::video_log::Reporter::start(session, "host", move || {
+            observed.timing.lock().unwrap().snapshot()
+        })
+    };
     let (frames_tx, frames_rx) = mpsc::channel::<VideoEvent>(FRAME_QUEUE);
 
     let thread_control = control.clone();
@@ -1248,7 +1334,11 @@ fn begin_video(
                 .store((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64, Ordering::Relaxed);
             let event = match event {
                 VideoEvent::Frame(mut frame) => {
+                    #[cfg(target_os = "macos")]
+                    sink_control.timing.lock().unwrap().encoded(frame.capture_us, lampodesk_core::clock::now_us());
                     frame.data = lampodesk_core::h264::insert_timing_sei(&frame.data, frame.capture_us);
+                    #[cfg(windows)]
+                    { frame.enqueued = Some(Instant::now()); }
                     VideoEvent::Frame(frame)
                 }
                 other => other,
@@ -1266,7 +1356,13 @@ fn begin_video(
         control.stop();
         let _ = unstarted.send(Event::VideoEnded(Some(format!("could not start the screen capture: {e}"))));
     }
-    (Video { control, track, ssrc, payload_type, last_frame: None, stats: SendStats::default() }, frames_rx)
+    (Video {
+        #[cfg(windows)]
+        _reporter: reporter,
+        #[cfg(target_os = "macos")]
+        _report: report,
+        control, track, ssrc, payload_type, last_frame: None, stats: SendStats::default()
+    }, frames_rx)
 }
 
 /// Hands one capture event to the session. Runs on the capture thread.
@@ -1278,7 +1374,15 @@ fn deliver(queue: &mpsc::Sender<VideoEvent>, control: &VideoControl, event: Vide
     let is_frame = matches!(event, VideoEvent::Frame(_));
     match queue.try_send(event) {
         Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) if is_frame => control.request_keyframe(),
+        Err(mpsc::error::TrySendError::Full(_)) if is_frame => {
+            #[cfg(windows)]
+            if let Some(stats) = control.diagnostics.get() {
+                stats.dropped();
+            }
+            #[cfg(target_os = "macos")]
+            { control.timing.lock().unwrap().queue_drops += 1; }
+            control.request_keyframe();
+        }
         Err(mpsc::error::TrySendError::Full(event)) => {
             let _ = queue.blocking_send(event);
         }
@@ -1484,7 +1588,10 @@ mod tests {
         let Peer { pc: viewer, .. } =
             peer::build_peer(&[], false, Arc::new(Handler { events: viewer_tx }), Bitrates::default()).await.unwrap();
         let control = host.create_data_channel(channel::CONTROL, None).await.unwrap();
-        pump_channel(channel::CONTROL, control, host_tx, peer::message_room());
+        pump_channel(channel::CONTROL, control, host_tx, peer::message_room(),
+            #[cfg(windows)]
+            Default::default(),
+        );
 
         let offer = host.create_offer(None).await.unwrap();
         host.set_local_description(offer).await.unwrap();
@@ -1522,8 +1629,191 @@ mod tests {
         let _ = viewer.close().await;
     }
 
+    #[test]
+    fn initial_gcc_and_pacer_share_the_clamped_host_rate() {
+        use rtc::interceptor::{BandwidthEstimator, Gcc};
+        for (min, start, max, expected, bytes) in [
+            (500, 6000, 30000, 6_000_000, 7500),
+            (500, 6000, 5000, 5_000_000, 6250),
+            (500, 10000, 30000, 10_000_000, 12500),
+            (500, 100, 30000, 500_000, 1500),
+            (2000, 1500, 1000, 1_000_000, 1500),
+            (500, 6000, 0, 1000, 1500),
+        ] {
+            let settings = lampodesk_core::config::HostConfig {
+                min_bitrate_kbps: min, start_bitrate_kbps: start, max_bitrate_kbps: max,
+                ..Default::default()
+            };
+            let rates = host_bitrates(&settings);
+            let gcc = Gcc::new(rates.start as f64, rates.min as f64, rates.max as f64);
+            let pacer = video::pacer::WindowsPacer::new(Default::default(), gcc.target_bitrate());
+            assert_eq!(rates.start, expected);
+            assert_eq!(gcc.target_bitrate(), expected as f64);
+            assert_eq!(pacer.target_bps(), gcc.target_bitrate());
+            assert_eq!(pacer.burst_bits(), (bytes * 8) as f64);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "opens UDP sockets on a real network interface"]
+    async fn windows_sender_probe_loopback() {
+        sender_probe(None).await;
+    }
+
+    /// Request one known packet during a large sample. The observer measures host-side
+    /// NACK receipt to the retransmit's successful UDP write, independent of viewer clocks.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "measures retransmission behind a keyframe using two local WebRTC peers"]
+    async fn windows_nack_timing_loopback() {
+        for mbps in [5, 6, 10, 30] {
+            sender_probe(Some(mbps)).await;
+        }
+    }
+
+    async fn sender_probe(fixed_mbps: Option<u64>) {
+        #[cfg(windows)]
+        let _timer = video::capture_timer_for_test();
+        let (host_tx, mut host_events) = mpsc::unbounded_channel::<Event>();
+        let (viewer_tx, mut viewer_events) = mpsc::unbounded_channel::<Event>();
+        let stats = video::stats::Stats::default();
+        let diagnostics = Arc::new(std::sync::OnceLock::from(stats.clone()));
+        let rates = fixed_mbps.map_or_else(Bitrates::default, |mbps| {
+            let bps = mbps * 1_000_000;
+            Bitrates { min: bps, start: bps, max: bps }
+        });
+        let config = lampodesk_core::config::HostConfig {
+            min_bitrate_kbps: (rates.min / 1000) as u32,
+            start_bitrate_kbps: (rates.start / 1000) as u32,
+            max_bitrate_kbps: (rates.max / 1000) as u32,
+            ..Default::default()
+        };
+        let Peer { pc: host, target_bitrate } = peer::build_peer_with_pacer(
+            &[], false, Arc::new(Handler { events: host_tx.clone() }), rates,
+            |gcc| {
+                let pacer = video::pacer::WindowsPacer::new(diagnostics, gcc);
+                stats.initial_rates(&config, rates.start, gcc, pacer.target_bps(), pacer.burst_bits());
+                Some(pacer)
+            },
+        ).await.unwrap();
+        // A receiver is created asynchronously when the first RTP packet arrives.
+        // Querying get_receivers immediately after write_sample races that operation.
+        use webrtc::media_stream::track_remote::TrackRemote;
+        struct ProbeViewer {
+            handler: Handler,
+            tracks: mpsc::Sender<Arc<dyn TrackRemote>>,
+        }
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for ProbeViewer {
+            async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+                self.handler.on_ice_candidate(event).await;
+            }
+            async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+                let _ = self.tracks.try_send(track);
+            }
+        }
+        let (tracks, mut incoming) = mpsc::channel(1);
+        let observer = ProbeViewer { handler: Handler { events: viewer_tx }, tracks };
+        let Peer { pc: viewer, .. } =
+            peer::build_peer(&[], false, Arc::new(observer), Bitrates::default()).await.unwrap();
+        let ssrc = 1234567 + fixed_mbps.unwrap_or_default() as u32;
+        let codec = peer::video_codec();
+        let track = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new("probe".into(),"screen".into(),"screen".into(),RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters { ssrc:Some(ssrc),..Default::default() },
+                    codec:codec.rtp_codec.clone(),..Default::default()
+                }]),
+        ).unwrap());
+        let sender = host.add_track(track.clone() as Arc<dyn TrackLocal>).await.unwrap();
+        let control = host.create_data_channel(channel::CONTROL, None).await.unwrap();
+        pump_channel(channel::CONTROL, control, host_tx, peer::message_room(),
+            #[cfg(windows)]
+            Default::default(),
+        );
+
+        let offer = host.create_offer(None).await.unwrap();
+        host.set_local_description(offer).await.unwrap();
+        let offer = host.local_description().await.unwrap();
+        viewer.set_remote_description(RTCSessionDescription::offer(offer.sdp).unwrap()).await.unwrap();
+        let answer = viewer.create_answer(None).await.unwrap();
+        viewer.set_local_description(answer).await.unwrap();
+        let answer = viewer.local_description().await.unwrap();
+        host.set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();
+
+        let opened = async {
+            loop {
+                tokio::select! {
+                    Some(event) = host_events.recv() => match event {
+                        Event::LocalCandidate(init) => {
+                            let _ = viewer.add_ice_candidate(init).await;
+                        }
+                        Event::Opened(_) => break,
+                        _ => {}
+                    },
+                    Some(event) = viewer_events.recv() => {
+                        if let Event::LocalCandidate(init) = event {
+                            let _ = host.add_ice_candidate(init).await;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), opened).await.expect("the control channel opened");
+
+        let _report=stats.report("local-probe",ssrc,target_bitrate,Some("direct"));
+        let pt=sender.get_parameters().await.unwrap().rtp_parameters.codecs[0].payload_type;
+        let mut data=vec![0,0,0,1,0x65];
+        data.resize(223_171,0x55);
+        stats.requested();
+        stats.submitting(123);
+        stats.encoded(123,true,data.len());
+        let now=Instant::now();
+        stats.writing(now,Some(123));
+        let sample=Sample {data:Bytes::from(data),duration:Duration::from_millis(16),..Sample::new(now)};
+        let result=track.sample_writer(ssrc,pt).write_sample(&sample).await;
+        stats.written(now,123,true,result.is_ok());
+        result.unwrap();
+        if let Some(rate) = fixed_mbps {
+            use rtc::rtcp::transport_feedbacks::transport_layer_nack::{nack_pairs_from_sequence_numbers, TransportLayerNack};
+            use webrtc::media_stream::track_remote::TrackRemoteEvent;
+            let remote = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
+                .await.expect("video receiver timed out").expect("video receiver");
+            let seq = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let TrackRemoteEvent::OnRtpPacket(packet) = remote.poll().await.expect("open track") {
+                        assert_eq!(packet.header.ssrc, ssrc);
+                        break packet.header.sequence_number;
+                    }
+                }
+            }).await.expect("first packet");
+            // One explicit NACK, without discarding data or modifying the network.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let nack = TransportLayerNack {
+                sender_ssrc: 42, media_ssrc: ssrc,
+                nacks: nack_pairs_from_sequence_numbers(&[seq]),
+            };
+            remote.write_rtcp(vec![Box::new(nack)]).await.unwrap();
+            let elapsed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(delay) = stats.nack_to_udp() { break delay; }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }).await.expect("retransmission must reach the UDP socket");
+            println!("nack_probe rate_mbps={rate} sample_bytes=223171 nack_to_udp_us={}", elapsed.as_micros());
+        }
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        stats.check_probe();
+        let _ = host.close().await;
+        let _ = viewer.close().await;
+    }
+
     fn frame(n: u8) -> VideoEvent {
-        VideoEvent::Frame(video::EncodedFrame { data: vec![n], keyframe: false, capture_us: 0 })
+        VideoEvent::Frame(video::EncodedFrame { data: vec![n], keyframe: false, capture_us: 0,
+            #[cfg(windows)]
+            enqueued: None,
+        })
     }
 
     fn video_control() -> Arc<VideoControl> {
@@ -1543,6 +1833,8 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, FRAME_QUEUE, "the queue holds what fits and nothing more");
+        #[cfg(target_os = "macos")]
+        assert_eq!(control.timing.lock().unwrap().queue_drops, (200 - FRAME_QUEUE) as u64);
         assert!(control.take_keyframe_request(), "a dropped frame must be followed by a keyframe");
         assert!(!control.stopped());
     }
