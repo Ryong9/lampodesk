@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{SyncSender as StdSender, TrySendError};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -75,12 +75,39 @@ enum Event {
     ChannelClosed(String),
 }
 
+#[derive(Default)]
+struct ReceiveCounts {
+    input: AtomicU64,
+    delivered: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl ReceiveCounts {
+    fn report(&self, text: &mut String) {
+        use std::fmt::Write;
+        let (replay, other) = lampodesk_core::logging::take_srtp_errors();
+        write!(text, "\nkind=rx srtp_window={} rtp_input={} srtp_old_or_duplicate={} srtp_other={} track_sent={} track_drop={}",
+            peer::SRTP_WINDOW, self.input.swap(0, Ordering::Relaxed), replay, other,
+            self.delivered.swap(0, Ordering::Relaxed), self.dropped.swap(0, Ordering::Relaxed)).unwrap();
+    }
+}
+
 struct Handler {
     events: mpsc::UnboundedSender<Event>,
+    rx: Arc<ReceiveCounts>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
+    fn on_rtp_input(&self) {
+        self.rx.input.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_rtp_delivery(&self, delivered: bool) {
+        let count = if delivered { &self.rx.delivered } else { &self.rx.dropped };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         match event.candidate.to_json() {
             Ok(init) => {
@@ -315,11 +342,12 @@ pub async fn run(
     let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
     let room = peer::message_room();
     let nack = crate::nack::Policy::from_env();
+    let rx = Arc::new(ReceiveCounts::default());
     let Peer { pc, .. } =
         peer::build_peer_with_interceptors(
             &params.config.ice_servers,
             params.config.ice_relay_only,
-            Arc::new(Handler { events: events_tx.clone() }),
+            Arc::new(Handler { events: events_tx.clone(), rx: rx.clone() }),
             Bitrates::default(),
             |registry| nack.install(registry),
         )
@@ -406,9 +434,11 @@ pub async fn run(
                     shared.set_host_os(&host.os);
                     let observed = shared.clone();
                     let requests = nack.clone();
+                    let receiver = rx.clone();
                     _video_report = Some(lampodesk_core::video_log::Reporter::start(&session, "viewer", move || {
                         let mut snapshot = observed.video_stats.lock().unwrap().snapshot();
                         requests.report(&mut snapshot);
+                        receiver.report(&mut snapshot);
                         snapshot
                     }));
                     for track in unproven_tracks.drain(..) {
@@ -996,6 +1026,25 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_and_track_handoff_are_separate_window_deltas() {
+        let (events, _) = mpsc::unbounded_channel();
+        let handler = Handler { events, rx: Arc::default() };
+        handler.on_rtp_input();
+        handler.on_rtp_input();
+        handler.on_rtp_input();
+        handler.on_rtp_delivery(true);
+        handler.on_rtp_delivery(false);
+        let mut text = String::new();
+        handler.rx.report(&mut text);
+        assert!(text.contains("kind=rx srtp_window=512 rtp_input=3"));
+        assert!(text.contains("track_sent=1 track_drop=1"));
+        text.clear();
+        handler.rx.report(&mut text);
+        assert!(text.contains("rtp_input=0"));
+        assert!(text.contains("track_sent=0 track_drop=0"));
+    }
 
     #[test]
     fn a_full_decoder_queue_records_drops_and_still_requests_recovery() {

@@ -246,3 +246,61 @@ fn rtc_feedback_chain_keeps_one_generator_and_the_same_pacer() {
     }
     assert_eq!(scan(&mut rx, t + SCAN), [(1, 2)]);
 }
+
+#[test]
+fn requested_packets_are_counted_at_the_decrypted_boundary() {
+    let policy = Policy::new(true);
+    let mut rx = viewer(&policy);
+    let t = Instant::now();
+    for seq in [1, 4] {
+        receive(&mut rx, rtp(t, 1, seq));
+    }
+    assert_eq!(scan(&mut rx, t + SCAN), [(1, 2), (1, 3)]);
+    receive(&mut rx, rtp(t + SCAN, 1, 2));
+    assert_eq!(scan(&mut rx, t + SCAN + RETRY), [(1, 3)]);
+    receive(&mut rx, rtp(t + SCAN + RETRY, 1, 3));
+    let mut text = String::new();
+    policy.report(&mut text);
+    assert!(text.contains("post_srtp=4 after_request=1 after_retry=1"));
+    text.clear();
+    policy.report(&mut text);
+    assert!(text.contains("post_srtp=0 after_request=0 after_retry=0"));
+}
+
+#[test]
+fn srtp_accepts_delayed_media_once_inside_the_receive_window() {
+    use lampodesk_core::peer::SRTP_WINDOW;
+    use rtc::shared::marshal::Marshal;
+    use rtc::srtp::{context::Context, option::srtp_replay_protection, protection_profile::ProtectionProfile};
+
+    let provider = rtc::crypto::default_provider().unwrap();
+    for profile in [ProtectionProfile::AeadAes128Gcm, ProtectionProfile::Aes128CmHmacSha1_80] {
+        for distance in [63u16, 64, 96, 98, 189, 511, 512] {
+            let context = || Context::new(
+                &vec![1; profile.key_len()],
+                &vec![2; profile.salt_len()],
+                profile,
+                Some(srtp_replay_protection(SRTP_WINDOW)),
+                None,
+                provider.crypto(),
+            ).unwrap();
+            let (mut sender, mut receiver) = (context(), context());
+            let mut delayed = None;
+            let now = Instant::now();
+            // Cross the 16-bit rollover with a single missing sequence.
+            for i in 0..=distance + 1 {
+                let Packet::Rtp(p) = rtp(now, 1, 65520u16.wrapping_add(i)).message.packet else { unreachable!() };
+                let protected = sender.encrypt_rtp(&p.marshal().unwrap()).unwrap();
+                if i == 1 {
+                    delayed = Some(protected);
+                } else {
+                    receiver.decrypt_rtp(&protected).unwrap();
+                }
+            }
+            let delayed = delayed.unwrap();
+            let accepted = receiver.decrypt_rtp(&delayed).is_ok();
+            assert_eq!(accepted, distance < 512, "distance {distance}");
+            assert!(matches!(receiver.decrypt_rtp(&delayed), Err(Error::SrtpSsrcDuplicated(..))));
+        }
+    }
+}

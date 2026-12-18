@@ -16,7 +16,7 @@ use rtc::rtp::packetizer::Depacketizer;
 /// How long a gap may stay open waiting for a retransmission.
 pub(crate) const REORDER_WAIT: Duration = Duration::from_millis(150);
 /// Packets held behind a gap before the gap is declared lost regardless of time.
-const MAX_HELD: usize = 512;
+const MAX_HELD: usize = lampodesk_core::peer::SRTP_WINDOW;
 /// The largest access unit that is put together. A keyframe of a 4K screen at the highest
 /// bitrate is well under a megabyte; nothing honest comes near this.
 const MAX_UNIT_BYTES: usize = 8 * 1024 * 1024;

@@ -24,6 +24,9 @@ use crate::config::IceServer;
 
 pub const VIDEO_CLOCK_RATE: u32 = 90_000;
 pub const VIDEO_PAYLOAD_TYPE: u8 = 102;
+/// The sender repairs the original SSRC/sequence, not an independent RTX stream.
+/// Match the receive log while retaining authentication and duplicate rejection.
+pub const SRTP_WINDOW: usize = 512;
 const DATA_CHANNEL_BUFFER: usize = 4 * 1024 * 1024;
 /// How often a candidate pair is checked while connecting, and how many times before it is
 /// given up: 15 seconds in all, inside the 20 seconds a host waits for a viewer to authenticate.
@@ -235,6 +238,7 @@ async fn build_configured_peer<P: rtc::interceptor::Interceptor + 'static>(
     // good. Across two NATs the first packets of a new flow are routinely dropped for a second
     // or two, so that is not enough; keep checking for as long as a session waits to connect.
     let settings = SettingEngineBuilder::new()
+        .with_srtp_replay_protection_window(SRTP_WINDOW)
         .with_ice_connection_attempts(Some(ICE_CHECK_INTERVAL), Some(ICE_MAX_CHECKS))
         .with_ice_timeouts(Some(ICE_DISCONNECTED_AFTER), Some(ICE_FAILED_AFTER), None)
         .build();

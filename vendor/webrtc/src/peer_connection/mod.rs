@@ -170,6 +170,12 @@ pub trait PeerConnectionEventHandler: Send + Sync + 'static {
     /// Called when a remote peer creates a data channel
     async fn on_data_channel(&self, _data_channel: Arc<dyn DataChannel>) {}
 
+    /// Synchronous metadata-only observations. Never block the transport driver.
+    /// Input is an unauthenticated RTP candidate, after any TURN decapsulation.
+    fn on_rtp_input(&self) {}
+    /// Whether a decrypted RTP packet was handed off to a remote track.
+    fn on_rtp_delivery(&self, _delivered: bool) {}
+
     /// Called when a remote track is received
     async fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
 }

@@ -129,7 +129,60 @@ fn init_in(program: &'static str, file: Option<&Path>, records: &Path) {
             }
         }
     }
-    let _ = builder.try_init();
+    if program == "lampodesk-viewer" {
+        let logger = builder.build();
+        let level = logger.filter().max(log::LevelFilter::Warn);
+        if log::set_boxed_logger(Box::new(ViewerLogger(logger))).is_ok() {
+            log::set_max_level(level);
+        }
+    } else {
+        let _ = builder.try_init();
+    }
+}
+
+// rtc 0.21.1 consumes SRTP errors before returning from handle_read. Its only
+// signal is a warning. Count those warnings before normal log filtering, without
+// enabling per-packet logs or retaining the SSRC, packet number or error text.
+// Each viewer process owns exactly one peer.
+struct ViewerLogger(env_logger::Logger);
+static REPLAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OTHER_SRTP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn handler_warning(meta: &log::Metadata<'_>) -> bool {
+    meta.level() == log::Level::Warn && meta.target() == "rtc::peer_connection::handler"
+}
+
+impl log::Log for ViewerLogger {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        handler_warning(meta) || self.0.enabled(meta)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if handler_warning(record.metadata()) {
+            let message = record.args().to_string();
+            if let Some(reason) = message.strip_prefix("SrtpHandler.handle_read got error: ") {
+                // The SRTP library uses the same error for stale and duplicate packets.
+                let counter = if reason.starts_with("srtp ssrc=") && reason.ends_with(": duplicated") {
+                    &REPLAY
+                } else {
+                    &OTHER_SRTP
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+        self.0.log(record);
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// Viewer-only deltas for rejected duplicate/old RTP and other SRTP handler errors.
+pub fn take_srtp_errors() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (REPLAY.swap(0, Relaxed), OTHER_SRTP.swap(0, Relaxed))
 }
 
 /// Keeps in the record that the program ended with an error, and hands the result on. For the
@@ -427,6 +480,26 @@ impl Write for CappedLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_counts_transport_warnings_without_logging_each_packet() {
+        use log::{Level, Log, Record};
+        let logger = ViewerLogger(env_logger::Builder::new().filter_level(log::LevelFilter::Off).build());
+        for reason in ["srtp ssrc=123 index=4: duplicated", "authentication failed"] {
+            logger.log(&Record::builder()
+                .level(Level::Warn)
+                .target("rtc::peer_connection::handler")
+                .args(format_args!("SrtpHandler.handle_read got error: {reason}"))
+                .build());
+        }
+        logger.log(&Record::builder()
+            .level(Level::Warn)
+            .target("rtc::peer_connection::handler")
+            .args(format_args!("IceHandler.handle_read got error: unrelated"))
+            .build());
+        assert_eq!(take_srtp_errors(), (1, 1));
+        assert_eq!(take_srtp_errors(), (0, 0));
+    }
 
     #[test]
     fn only_a_release_build_that_was_not_asked_for_more_keeps_quiet() {

@@ -1221,6 +1221,13 @@ where
         }
     }
 
+    fn observe_input(&self, data: &[u8]) {
+        // RTP version 2, excluding multiplexed RTCP. No packet data leaves the driver.
+        if data.len() >= 12 && data[0] >> 6 == 2 && !(192..=223).contains(&data[1]) {
+            self.inner.handler.on_rtp_input();
+        }
+    }
+
     async fn handle_read(&mut self, msg: TaggedBytesMut) -> Result<()> {
         if self.turn_relayer.is_turn_message(&msg) {
             self.turn_relayer.handle_read(msg)?;
@@ -1228,6 +1235,7 @@ where
             self.stun_gatherer.handle_read(msg)?;
         } else {
             let mut core = self.inner.core.lock().await;
+            self.observe_input(&msg.message);
             core.handle_read(msg)?;
         }
 
@@ -1592,13 +1600,16 @@ where
                     // packet to shed — belongs in the jitter buffer (#846), which knows
                     // playout deadlines; deciding it here would discard packets NACK had
                     // just recovered.
-                    if let Err(err) = evt_tx.0.try_send(TrackRemoteEvent::OnRtpPacket(packet)) {
+                    let result = evt_tx.0.try_send(TrackRemoteEvent::OnRtpPacket(packet));
+                    self.inner.handler.on_rtp_delivery(result.is_ok());
+                    if let Err(err) = result {
                         error!(
                             "Failed to send RtpPacket to track remote {}: {:?}",
                             track_id, err
                         );
                     }
                 } else {
+                    self.inner.handler.on_rtp_delivery(false);
                     error!("Failed to get track_remote: {} for RtpPacket", track_id);
                 }
             }
@@ -2145,6 +2156,7 @@ where
         if !turn_messages.is_empty() {
             let mut core = self.inner.core.lock().await;
             for message in turn_messages {
+                self.observe_input(&message.message);
                 core.handle_read(message)?;
             }
         }

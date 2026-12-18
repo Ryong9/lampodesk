@@ -24,6 +24,9 @@ struct Counts {
     first: AtomicU64,
     retries: AtomicU64,
     reports: AtomicU64,
+    received: AtomicU64,
+    after_request: AtomicU64,
+    after_retry: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -54,12 +57,15 @@ impl Policy {
         if let Some(c) = &self.counts {
             write!(
                 text,
-                "\nkind=nack mode=fast interval_ms={} retry_ms={} reports={} first={} retries={}",
+                "\nkind=nack mode=fast interval_ms={} retry_ms={} reports={} first={} retries={} post_srtp={} after_request={} after_retry={}",
                 SCAN.as_millis(),
                 RETRY.as_millis(),
                 c.reports.swap(0, Ordering::Relaxed),
                 c.first.swap(0, Ordering::Relaxed),
-                c.retries.swap(0, Ordering::Relaxed)
+                c.retries.swap(0, Ordering::Relaxed),
+                c.received.swap(0, Ordering::Relaxed),
+                c.after_request.swap(0, Ordering::Relaxed),
+                c.after_retry.swap(0, Ordering::Relaxed)
             )
             .unwrap();
         } else {
@@ -83,7 +89,10 @@ struct Generator {
 impl Generator {
     fn new(counts: Arc<Counts>) -> Self {
         Self {
-            inner: NackGeneratorBuilder::new().with_interval(SCAN).build(),
+            inner: NackGeneratorBuilder::new()
+                .with_size(lampodesk_core::peer::SRTP_WINDOW as u16)
+                .with_interval(SCAN)
+                .build(),
             pending: Gaps::new(),
             previous: Gaps::new(),
             outgoing: VecDeque::new(),
@@ -138,6 +147,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Generator {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        if let Packet::Rtp(packet) = &msg.message.packet {
+            self.counts.received.fetch_add(1, Ordering::Relaxed);
+            // A delayed original is indistinguishable from its repair. Count
+            // arrivals for requested gaps without changing the retry policy.
+            if let Some(first) = self.pending.get(&(packet.header.ssrc, packet.header.sequence_number)) {
+                let counter = if first.is_some() { &self.counts.after_request } else { &self.counts.after_retry };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.inner.handle_read(msg)
     }
 
