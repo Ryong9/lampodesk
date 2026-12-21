@@ -102,7 +102,7 @@ impl SignalMsg {
 pub struct Envelope {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 43, 44, 45, 46"
+        tags = "1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43, 44, 45, 46"
     )]
     pub body: Option<Body>,
 }
@@ -140,6 +140,8 @@ pub enum Body {
     Ping(Ping),
     #[prost(message, tag = "22")]
     Pong(Pong),
+    #[prost(message, tag = "23")]
+    DisplayRequest(DisplayRequest),
 
     // host → viewer state
     #[prost(message, tag = "30")]
@@ -148,6 +150,8 @@ pub enum Body {
     CursorShape(CursorShape),
     #[prost(message, tag = "32")]
     Clipboard(Clipboard),
+    #[prost(message, tag = "33")]
+    DisplayState(DisplayState),
 
     // file transfer, either direction
     #[prost(message, tag = "40")]
@@ -291,6 +295,38 @@ pub struct Key {
 
 #[derive(Clone, Copy, PartialEq, prost::Message)]
 pub struct RequestKeyframe {}
+
+/// Ordered control channel, after authentication. Zero queries capabilities and layout.
+/// Positive numbers select an entry in the latest list, starting with 1 (primary).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DisplayRequest {
+    #[prost(uint32, tag = "1")]
+    pub number: u32,
+}
+
+pub const MAX_DISPLAYS: usize = 32;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DisplaySize {
+    #[prost(uint32, tag = "1")]
+    pub width: u32,
+    #[prost(uint32, tag = "2")]
+    pub height: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DisplayState {
+    #[prost(message, repeated, tag = "1")]
+    pub displays: Vec<DisplaySize>,
+    #[prost(uint32, tag = "2")]
+    pub active: u32,
+    /// Echo the request. A different active number means the selection failed.
+    #[prost(uint32, tag = "3")]
+    pub requested: u32,
+    /// Capture timestamp carried in the first new picture's existing SEI. Zero for a list only.
+    #[prost(uint64, tag = "4")]
+    pub first_capture_us: u64,
+}
 
 /// Round-trip probe. `t_us` is the sender's clock and is echoed back unchanged.
 #[derive(Clone, Copy, PartialEq, prost::Message)]
@@ -532,6 +568,27 @@ mod tests {
             FileCancel(FileCancel),
         }
         assert_eq!(<OldEnvelope as prost::Message>::decode(&bytes[..]).unwrap().body, None);
+    }
+
+    #[test]
+    fn display_control_is_optional_for_older_peers() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldEnvelope {
+            #[prost(message, optional, tag = "30")]
+            config: Option<VideoConfig>,
+        }
+        for body in [
+            Body::DisplayRequest(DisplayRequest { number: 2 }),
+            Body::DisplayState(DisplayState {
+                displays: vec![DisplaySize { width: 1920, height: 1080 }; 2],
+                active: 2, requested: 2, first_capture_us: 123,
+            }),
+        ] {
+            let envelope = Envelope::new(body);
+            let bytes = envelope.encode_bytes();
+            assert_eq!(Envelope::decode_bytes(&bytes).unwrap(), envelope);
+            assert!(<OldEnvelope as prost::Message>::decode(&bytes[..]).unwrap().config.is_none());
+        }
     }
 
     #[test]
