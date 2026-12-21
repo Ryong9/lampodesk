@@ -3,6 +3,7 @@
 mod app;
 mod cursor;
 mod decode;
+mod displays;
 mod icon;
 mod input;
 mod input_source;

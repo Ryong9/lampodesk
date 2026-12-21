@@ -279,6 +279,8 @@ impl Handle {
 /// What the user asked for through the toolbar or the panel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    /// Zero refreshes the list, otherwise select a one-based monitor number.
+    Display(u32),
     ToggleFullscreen,
     Disconnect,
     ToggleViewOnly,
@@ -301,6 +303,7 @@ pub enum Action {
 /// What the window tells the overlay each frame.
 pub struct View<'a> {
     pub status: &'a str,
+    pub displays: &'a crate::displays::Displays,
     pub stats: &'a str,
     pub fullscreen: bool,
     pub view_only: bool,
@@ -675,12 +678,17 @@ impl OverlayUi {
 
     fn toolbar(&mut self, ui: &mut Ui, view: &View<'_>, actions: &mut Vec<Action>) {
         bar_style(ui.visuals_mut());
-        ui.horizontal_centered(|ui| {
-            ui.label(RichText::new(view.status).color(BAR_INK).strong());
-            if !view.stats.is_empty() {
-                ui.label(RichText::new(view.stats).color(BAR_MUTED).small());
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        egui::containers::Sides::new().height(TOOLBAR_HEIGHT - 12.0).shrink_left().show(
+            ui,
+            |ui| {
+                let title = RichText::new(view.status).color(BAR_INK).strong();
+                ui.add(egui::Label::new(title).truncate()).on_hover_text(view.status);
+                if !view.stats.is_empty() && ui.available_width() > 48.0 {
+                    let stats = RichText::new(view.stats).color(BAR_MUTED).small();
+                    ui.add(egui::Label::new(stats).truncate()).on_hover_text(view.stats);
+                }
+            },
+            |ui| {
                 let leave = Button::new(RichText::new(self.t("접속 끊기", "Disconnect")).color(DANGER_INK).strong())
                     .fill(DANGER)
                     .corner_radius(CornerRadius::same(8))
@@ -695,6 +703,7 @@ impl OverlayUi {
                     actions.push(Action::ToggleFullscreen);
                 }
                 if view.in_session {
+                    Self::display_button(ui, view.displays, self.korean, actions);
                     let mode = if view.view_only { self.t("보기 전용 켜짐", "View only: on") } else { self.t("보기 전용 꺼짐", "View only: off") };
                     if ui.add(bar_button(mode, view.view_only)).clicked() {
                         actions.push(Action::ToggleViewOnly);
@@ -711,7 +720,42 @@ impl OverlayUi {
                         self.panel_open = !self.panel_open;
                     }
                 }
+            },
+        );
+    }
+
+    fn display_button(ui: &mut Ui, picker: &crate::displays::Displays, korean: bool, actions: &mut Vec<Action>) {
+        let Some(state) = &picker.state else { return };
+        let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+        if picker.busy() {
+            ui.add_enabled(false, bar_button(t("전환 중…", "Switching…"), true));
+            return;
+        }
+        let name = t("모니터", "Display");
+        let label = format!("{name} {} {}", state.active, if picker.failed { "!" } else { "▼" });
+        egui::containers::menu::MenuButton::from_button(bar_button(&label, false)).ui(ui, |ui| {
+            ui.set_min_width(226.0);
+            if picker.failed {
+                ui.label(t("선택한 화면을 열지 못했습니다.", "Could not open that display."));
+            }
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for (index, size) in state.displays.iter().enumerate() {
+                    let number = index as u32 + 1;
+                    let primary = if number == 1 { t(" (주)", " (primary)") } else { "" };
+                    let row = format!("{name} {number}{primary} · {} × {}", size.width, size.height);
+                    if radio(ui, state.active == number, &row).clicked() {
+                        if state.active != number {
+                            actions.push(Action::Display(number));
+                        }
+                        ui.close();
+                    }
+                }
             });
+            ui.separator();
+            if ui.button(t("목록 새로고침", "Refresh displays")).clicked() {
+                actions.push(Action::Display(0));
+                ui.close();
+            }
         });
     }
 
@@ -728,7 +772,7 @@ impl OverlayUi {
             RichText::new(self.t("키보드", "Keyboard")).color(BAR_INK),
             RichText::new("▼").color(BAR_MUTED).size(9.0),
         );
-        let button = Button::new(label).selected(self.menu_open).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 34.0));
+        let button = Button::new(label).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 34.0));
         egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.set_min_width(250.0);
             if ui.button(self.t("단축키 설정…", "Shortcuts…")).clicked() {
@@ -1298,6 +1342,53 @@ mod tests {
             // One that is on keeps the colour that says so.
             assert_eq!(under[0].1 != rest[0].1, !on, "{:?} {:?}", under[0].1, rest[0].1);
             assert_eq!(pressed[0].1 != under[0].1, !on);
+        }
+    }
+
+    #[test]
+    fn display_menu_selects_the_second_monitor_in_both_languages() {
+        use lampodesk_proto::{DisplaySize, DisplayState};
+        for korean in [false, true] {
+            let ctx = egui::Context::default();
+            let mut picker = crate::displays::Displays::default();
+            picker.receive(DisplayState {
+                displays: vec![
+                    DisplaySize { width: 1920, height: 1080 },
+                    DisplaySize { width: 1280, height: 720 },
+                ],
+                active: 1, ..Default::default()
+            });
+            let mut actions = Vec::new();
+            let mut paint = |events| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
+                    events, ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    bar_style(ui.visuals_mut());
+                    OverlayUi::display_button(ui, &picker, korean, &mut actions);
+                });
+                output.textures_delta.clear();
+                output.shapes.into_iter().filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let mut click = |label: &str| {
+                for _ in 0..3 { paint(Vec::new()); }
+                let labels = paint(Vec::new());
+                let pos = labels.iter().find(|(text, _)| text.contains(label))
+                    .unwrap_or_else(|| panic!("missing {label} in {labels:?}")).1;
+                paint(vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    paint(vec![egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    }]);
+                }
+            };
+            click(if korean { "모니터 1" } else { "Display 1" });
+            click("1280 × 720");
+            assert_eq!(actions, [Action::Display(2)]);
         }
     }
 
