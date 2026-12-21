@@ -496,6 +496,10 @@ fn known_hz(frequency: u32) -> Option<u32> {
     (2..=1000).contains(&frequency).then_some(frequency)
 }
 
+pub(super) fn display_rects() -> Result<Vec<super::DisplayRect>> {
+    Ok(d3d::enumerate_displays()?.into_iter().map(|d| d.rect).collect())
+}
+
 pub fn display_rect(index: usize) -> Result<super::DisplayRect> {
     let displays = d3d::enumerate_displays()?;
     displays

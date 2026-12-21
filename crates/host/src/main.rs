@@ -292,6 +292,7 @@ fn dump(out: PathBuf, seconds: f64, settings: VideoSettings, bitrate_kbps: u32) 
             }
         }
         VideoEvent::Cursor(_) => cursors += 1,
+        VideoEvent::DisplayChanged { .. } => {}
     })?;
     if let Some(e) = write_error {
         return Err(e).context("writing the dump file");

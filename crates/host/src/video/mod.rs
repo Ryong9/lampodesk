@@ -4,9 +4,10 @@
 //! it: captured frame → colour conversion → hardware encoder, with no copy through system memory.
 //! The rest of the host only sees [`VideoEvent`]s coming out and a [`VideoControl`] going in.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+pub(crate) mod displays;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
@@ -48,6 +49,8 @@ pub struct CursorImage {
 }
 
 pub enum VideoEvent {
+    /// In the same FIFO as the pictures, immediately before the first one on a new display.
+    DisplayChanged { index: usize, capture_us: u64 },
     /// The stream geometry or encoder changed; the next frame is a keyframe.
     Config { width: u32, height: u32, fps: u32, encoder: String },
     Frame(EncodedFrame),
@@ -72,6 +75,10 @@ pub struct VideoControl {
     #[cfg(windows)]
     pub(crate) diagnostics: std::sync::OnceLock<stats::Stats>,
     stop: AtomicBool,
+    /// One-based. Interrupt only the current capture, leaving the session alive.
+    next_display: AtomicUsize,
+    /// Only armed while a new selection has a working display to fall back to.
+    opening_until_us: AtomicU64,
     paused: AtomicBool,
     keyframe: AtomicBool,
     /// Target bitrate in bits per second; written by the congestion controller.
@@ -87,6 +94,8 @@ impl VideoControl {
             #[cfg(target_os = "macos")]
             timing: Default::default(),
             stop: AtomicBool::new(false),
+            next_display: AtomicUsize::new(0),
+            opening_until_us: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
             target_bitrate,
@@ -99,7 +108,10 @@ impl VideoControl {
     }
 
     pub fn stopped(&self) -> bool {
+        let deadline = self.opening_until_us.load(Ordering::Relaxed);
         self.stop.load(Ordering::Relaxed)
+            || self.next_display.load(Ordering::Acquire) != 0
+            || (deadline != 0 && lampodesk_core::clock::now_us() >= deadline)
     }
 
     /// Stops looking at the screen and encoding without giving up the capture device or the
@@ -132,7 +144,7 @@ impl VideoControl {
         *self.display_rect.lock().unwrap()
     }
 
-    // Only a platform's capture loop sets it.
+    // Cleared while opening another display.
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn set_display_rect(&self, rect: DisplayRect) {
         *self.display_rect.lock().unwrap() = rect;
