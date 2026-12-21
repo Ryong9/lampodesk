@@ -107,11 +107,13 @@ fn displays() -> Result<Vec<Display>> {
         // SAFETY: `id` came from the system; a display that went away since yields no mode.
         let (bounds, pixels) = unsafe {
             let mode = CGDisplayCopyDisplayMode(id);
-            if mode.is_null() {
-                continue;
-            }
-            let pixels = (CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
-            CGDisplayModeRelease(mode);
+            let pixels = if mode.is_null() {
+                None
+            } else {
+                let pixels = (CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+                CGDisplayModeRelease(mode);
+                Some(pixels)
+            };
             (CGDisplayBounds(id), pixels)
         };
         let rect = DisplayRect {
@@ -120,12 +122,59 @@ fn displays() -> Result<Vec<Display>> {
             width: bounds.size.width.round() as i32,
             height: bounds.size.height.round() as i32,
         };
-        if rect.width <= 0 || rect.height <= 0 || pixels.0 == 0 || pixels.1 == 0 {
+        if rect.width <= 0 || rect.height <= 0 {
+            continue;
+        }
+        // A display that has no mode is one that is going away, or one that was connected
+        // after this program first captured a screen: see [`late_pixels`].
+        let Some(pixels) = pixels.or_else(|| late_pixels(id, rect)) else { continue };
+        if pixels.0 == 0 || pixels.1 == 0 {
             continue;
         }
         displays.push(Display { id, rect, pixel_width: pixels.0 as u32, pixel_height: pixels.1 as u32 });
     }
     Ok(displays)
+}
+
+/// The pixels of a display the window system tells no mode of.
+///
+/// Once a program has captured a screen, macOS tells it of a display connected later where it
+/// sits and that it is there, and nothing of its mode: not then and not after. (Measured on
+/// macOS 26 with a display added while a capture was running; a program started afterwards is
+/// told the mode at once.) A host that left such a display out would never offer a monitor
+/// plugged in while it runs. The capture service does know it, and is asked.
+///
+/// That is a question to another process, where the rest of this is not, and this is called
+/// every second while such a display is shared. The answer is kept for as long as the display
+/// stays where it is.
+fn late_pixels(id: u32, rect: DisplayRect) -> Option<(usize, usize)> {
+    static KNOWN: std::sync::Mutex<Vec<(u32, DisplayRect, (u32, u32))>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, pixels)) = known.iter().find(|(known_id, known_rect, _)| *known_id == id && *known_rect == rect) {
+        return Some((pixels.0 as usize, pixels.1 as usize));
+    }
+    known.retain(|(known_id, _, _)| *known_id != id);
+    match capture::pixel_size(id) {
+        Ok(pixels) => {
+            log::info!(
+                "display {id} was connected while this program ran: {}x{} points, {}x{} pixels by the capture service",
+                rect.width,
+                rect.height,
+                pixels.0,
+                pixels.1
+            );
+            // A handful at most: one for each display connected since the start.
+            if known.len() >= 32 {
+                known.remove(0);
+            }
+            known.push((id, rect, pixels));
+            Some((pixels.0 as usize, pixels.1 as usize))
+        }
+        Err(e) => {
+            log::debug!("display {id} has no mode and the capture service does not tell its size: {e:#}");
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +196,16 @@ impl DisplaySelection {
                 .ok_or_else(|| anyhow!("the shared display {id} is no longer attached")),
         }
     }
+}
+
+/// Every display at once: where each sits, in points, and how many pixels it has. One call to
+/// the system, so that the list is of one moment and its order is the one a selection by number
+/// is resolved against.
+pub(super) fn screens() -> Result<Vec<super::displays::Screen>> {
+    Ok(displays()?
+        .into_iter()
+        .map(|display| super::displays::Screen { rect: display.rect, pixels: (display.pixel_width, display.pixel_height) })
+        .collect())
 }
 
 pub fn display_rect(index: usize) -> Result<DisplayRect> {
@@ -408,7 +467,8 @@ impl<'a> Pipeline<'a> {
             }
             Wake::Quiet => {}
             Wake::Ended(ended) if ended.by_user => {
-                bail!("sharing the screen was stopped at this Mac: {}", ended.reason)
+                // Final: whoever stopped it meant the sharing, not this one display of it.
+                return Err(super::Final(format!("sharing the screen was stopped at this Mac: {}", ended.reason)).into());
             }
             Wake::Ended(ended) => restart = Some(format!("screen capture ended ({})", ended.reason)),
         }
@@ -678,7 +738,7 @@ fn build_stage(
             Ok(stage) => return Ok(stage),
             // Waiting does not grant a permission.
             Err(e) if !crate::permissions::screen_recording() => return Err(e).context("starting screen capture"),
-            Err(e) if started.elapsed() < Duration::from_secs(15) && !control.stopped() => {
+            Err(e) if started.elapsed() < patience(selection) && !control.stopped() => {
                 log::debug!("capture not available yet: {e:#}");
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(Duration::from_millis(500));
@@ -688,9 +748,45 @@ fn build_stage(
     }
 }
 
+/// How long a capture that does not start is tried again.
+///
+/// A display that woke up, or changed its mode, is back within moments, and so is every display
+/// of a machine that slept: those are waited for. A display that is gone while others are still
+/// there was unplugged or switched off. Waiting for it only keeps a viewer looking at a picture
+/// that stands still, when the session has another display to go back to.
+fn patience(selection: DisplaySelection) -> Duration {
+    let unplugged = match (selection, displays()) {
+        (DisplaySelection::Id(id), Ok(all)) => gone_alone(id, &all),
+        _ => false,
+    };
+    if unplugged {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+/// Whether display `id` is missing from a list that still has other displays in it.
+fn gone_alone(id: u32, all: &[Display]) -> bool {
+    !all.is_empty() && !all.iter().any(|display| display.id == id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_that_left_others_behind_is_not_waited_for_as_long() {
+        let display = |id| Display { id, rect: DisplayRect { left: 0, top: 0, width: 1512, height: 982 }, pixel_width: 3024, pixel_height: 1964 };
+        // Unplugged: the others are still there.
+        assert!(gone_alone(7, &[display(1)]));
+        assert!(gone_alone(7, &[display(1), display(2)]));
+        // There, or everything is gone for the moment, as when the machine sleeps.
+        assert!(!gone_alone(1, &[display(1), display(2)]));
+        assert!(!gone_alone(7, &[]));
+        // By number, a display is whichever is there: the wait is the long one.
+        assert_eq!(patience(DisplaySelection::Index(0)), Duration::from_secs(15));
+    }
 
     #[test]
     fn a_pass_is_not_waited_for_sooner_than_a_picture_may_be_given_again() {

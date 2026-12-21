@@ -6,18 +6,38 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn layout() -> Vec<DisplayRect> {
+/// A display as the session knows it: where it sits on the desktop, in the units input is
+/// injected in, and how many pixels it has, which is what the viewer is told. The two differ
+/// on macOS, where a Retina display's desktop is measured in points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Screen {
+    pub rect: DisplayRect,
+    pub pixels: (u32, u32),
+}
+
+impl From<DisplayRect> for Screen {
+    /// A desktop measured in pixels: the size of the place is the size of the display.
+    fn from(rect: DisplayRect) -> Self {
+        Self { rect, pixels: (rect.width.max(0) as u32, rect.height.max(0) as u32) }
+    }
+}
+
+/// The displays as they are now, the primary one first. Asked of the system once, so that
+/// the list is of one moment.
+fn layout() -> Vec<Screen> {
     #[cfg(windows)]
-    let mut screens = super::win::display_rects().unwrap_or_default();
-    #[cfg(not(windows))]
-    let mut screens: Vec<_> = (0..MAX_DISPLAYS).map_while(|i| super::display_rect(i).ok()).collect();
+    let mut screens: Vec<Screen> = super::win::display_rects().unwrap_or_default().into_iter().map(Screen::from).collect();
+    #[cfg(target_os = "macos")]
+    let mut screens = super::mac::screens().unwrap_or_default();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut screens: Vec<Screen> = Vec::new();
     screens.truncate(MAX_DISPLAYS);
     screens
 }
 
 pub(crate) struct Displays {
     active: usize,
-    offered: Vec<DisplayRect>,
+    offered: Vec<Screen>,
     pending: Option<u32>,
     checked: Option<Instant>,
 }
@@ -36,7 +56,7 @@ impl Displays {
             displays: self
                 .offered
                 .iter()
-                .map(|r| DisplaySize { width: r.width.max(0) as u32, height: r.height.max(0) as u32 })
+                .map(|screen| DisplaySize { width: screen.pixels.0, height: screen.pixels.1 })
                 .collect(),
             active: self.active as u32 + 1,
             requested,
@@ -61,7 +81,15 @@ impl Displays {
         self.select(number, layout(), control)
     }
 
-    fn select(&mut self, number: u32, screens: Vec<DisplayRect>, control: &VideoControl) -> Option<DisplayState> {
+    fn select(&mut self, number: u32, screens: Vec<Screen>, control: &VideoControl) -> Option<DisplayState> {
+        // A capture can follow its display when the system reorders them (macOS does, by the
+        // display's ID). The number then goes with the display that is being shown.
+        let shown = control.display_rect();
+        if shown != DisplayRect::default() {
+            if let Some(index) = screens.iter().position(|screen| screen.rect == shown) {
+                self.active = index;
+            }
+        }
         let unchanged = self.offered == screens;
         // An output may disappear during recovery. Keep the last consistent list
         // until the capture thread tells us which screen replaced it.
@@ -140,6 +168,11 @@ fn drive(
             let deadline = lampodesk_core::clock::now_us().saturating_add(15_000_000);
             control.opening_until_us.store(deadline, Ordering::Relaxed);
             next - 1
+        } else if result.as_ref().is_err_and(|e| e.downcast_ref::<super::Final>().is_some()) {
+            // Ended on purpose at this machine. Another display is not tried: that would
+            // undo what its user just did.
+            control.opening_until_us.store(0, Ordering::Relaxed);
+            return result;
         } else if let Some(previous) = fallback.take() {
             control.opening_until_us.store(0, Ordering::Relaxed);
             log::warn!("could not open display {}, resuming display {previous}", settings.display);

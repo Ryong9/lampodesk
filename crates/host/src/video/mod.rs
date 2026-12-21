@@ -48,6 +48,19 @@ pub struct CursorImage {
     pub rgba: Vec<u8>,
 }
 
+/// A capture that ended because the person at this machine ended it, as an error that says so.
+/// No other display is opened in its place.
+#[derive(Debug)]
+pub(crate) struct Final(pub String);
+
+impl std::fmt::Display for Final {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Final {}
+
 pub enum VideoEvent {
     /// In the same FIFO as the pictures, immediately before the first one on a new display.
     DisplayChanged { index: usize, capture_us: u64 },

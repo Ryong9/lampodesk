@@ -211,7 +211,7 @@ impl Capture {
     /// Starts capturing display `display_id` as pictures of `width` by `height` pixels, at most
     /// `fps` of them a second.
     pub fn start(display_id: u32, width: u32, height: u32, fps: u32, show_pointer: bool) -> Result<Self> {
-        let display = shareable_display(display_id)?;
+        let display = shareable_display(display_id, ANSWER_TIMEOUT)?;
         let shared = Arc::new(Shared::default());
         let receiver = Receiver::new(shared.clone());
         let queue = DispatchQueue::new("lampodesk.capture", None);
@@ -317,7 +317,35 @@ impl Drop for Capture {
 
 /// Asks the system what can be shared and picks the display out of the answer. This is the call
 /// that fails when screen recording has not been allowed.
-fn shareable_display(display_id: u32) -> Result<Retained<SCDisplay>> {
+/// How long the capture service is waited for when it is only asked about a display.
+const ASK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many pixels display `display_id` has, as the capture service tells it: its size in
+/// points times the pixels it has to a point.
+///
+/// For a display that was connected after this program first captured a screen. Of such a one
+/// the window system tells this process where it sits and not its mode, and the mode is where
+/// the pixels are otherwise read from. The capture service is asked each time and knows.
+pub fn pixel_size(display_id: u32) -> Result<(u32, u32)> {
+    let display = shareable_display(display_id, ASK_TIMEOUT)?;
+    // SAFETY: plain Objective-C calls on objects of the types they take, alive for the calls.
+    let (width, height, scale) = unsafe {
+        let filter =
+            SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::<SCWindow>::new());
+        // From macOS 14. Before that a point is taken for a pixel: the picture is then the
+        // size of the desktop, and coarser than the display on a Retina one.
+        let scale = if filter.respondsToSelector(objc2::sel!(pointPixelScale)) { filter.pointPixelScale() as f64 } else { 1.0 };
+        (display.width() as f64, display.height() as f64, scale)
+    };
+    let scale = if scale.is_finite() && (0.5..=8.0).contains(&scale) { scale } else { 1.0 };
+    let pixels = ((width * scale).round(), (height * scale).round());
+    if !(1.0..=65_536.0).contains(&pixels.0) || !(1.0..=65_536.0).contains(&pixels.1) {
+        bail!("display {display_id} is told as {width}x{height} points at {scale} pixels a point");
+    }
+    Ok((pixels.0 as u32, pixels.1 as u32))
+}
+
+fn shareable_display(display_id: u32, patience: Duration) -> Result<Retained<SCDisplay>> {
     let (answer, answered) = mpsc::sync_channel::<Handed>(1);
     let completion = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         // SAFETY: the system passes valid objects or null.
@@ -330,7 +358,7 @@ fn shareable_display(display_id: u32) -> Result<Retained<SCDisplay>> {
     // SAFETY: the block is alive for the call, and the system copies it.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&completion) };
     let content = answered
-        .recv_timeout(ANSWER_TIMEOUT)
+        .recv_timeout(patience)
         .map_err(|_| anyhow!("the system did not answer"))
         .and_then(|Handed(result)| result.map_err(|e| anyhow!(e)))
         .context("asking the system which screens can be shared")?;

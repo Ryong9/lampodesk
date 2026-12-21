@@ -1,10 +1,10 @@
 use super::*;
 use crate::video::EncodedFrame;
 
-fn monitors() -> Vec<DisplayRect> {
+fn monitors() -> Vec<Screen> {
     vec![
-        DisplayRect { left: 0, top: 0, width: 1920, height: 1080 },
-        DisplayRect { left: -1280, top: 30, width: 1280, height: 1024 },
+        DisplayRect { left: 0, top: 0, width: 1920, height: 1080 }.into(),
+        DisplayRect { left: -1280, top: 30, width: 1280, height: 1024 }.into(),
     ]
 }
 
@@ -28,7 +28,7 @@ fn selection_requires_a_current_list_and_an_attached_monitor() {
         assert_eq!(list.select(invalid, monitors(), &c).unwrap().active, 1);
     }
     let mut changed = monitors();
-    changed[1].width = 800;
+    changed[1] = DisplayRect { width: 800, ..changed[1].rect }.into();
     assert_eq!(list.select(2, changed.clone(), &c).unwrap().active, 1);
     assert!(!c.stopped());
     assert!(list.select(2, changed, &c).is_none());
@@ -50,7 +50,7 @@ fn a_switch_keeps_the_session_and_reports_only_the_new_keyframe() {
             assert_eq!(s.fps, 120);
             order.push(s.display);
             assert_eq!(control.display_rect(), DisplayRect::default());
-            control.set_display_rect(monitors()[s.display]);
+            control.set_display_rect(monitors()[s.display].rect);
             match order.len() {
                 1 => {
                     emit(frame(true, 1));
@@ -166,7 +166,7 @@ fn windows_switch_monitors_during_capture() {
             assert_eq!(reply.active, reply.requested);
         }
         VideoEvent::Frame(_) if !list.switching() => {
-            assert_eq!(control.display_rect(), screens[list.active]);
+            assert_eq!(control.display_rect(), screens[list.active].rect);
             seen.push(list.active);
             match seen.len() {
                 1 => assert!(list.request(2, &control).is_none()),
@@ -180,4 +180,82 @@ fn windows_switch_monitors_during_capture() {
     watchdog.join().unwrap();
     result.unwrap();
     assert_eq!(seen, [0, 1, 0]);
+}
+
+#[test]
+fn a_display_is_listed_by_its_pixels_and_placed_by_its_desktop_units() {
+    // A Retina display beside a plain one, as macOS describes them: the desktop in points,
+    // the pictures in pixels.
+    let retina = Screen { rect: DisplayRect { left: 0, top: 0, width: 1512, height: 982 }, pixels: (3024, 1964) };
+    let plain: Screen = DisplayRect { left: 1512, top: 0, width: 1920, height: 1080 }.into();
+    assert_eq!(plain.pixels, (1920, 1080));
+    let c = VideoControl::new(Default::default());
+    let mut list = Displays::new(0);
+    let state = list.select(0, vec![retina, plain], &c).unwrap();
+    assert_eq!((state.displays[0].width, state.displays[0].height), (3024, 1964));
+    assert_eq!((state.displays[1].width, state.displays[1].height), (1920, 1080));
+    assert_eq!(state.active, 1);
+}
+
+#[test]
+fn the_number_follows_a_display_the_capture_followed_when_the_order_changed() {
+    let c = VideoControl::new(Default::default());
+    let mut list = Displays::new(1);
+    // Showing the second display, which is where the capture says it is.
+    c.set_display_rect(monitors()[1].rect);
+    assert_eq!(list.select(0, monitors(), &c).unwrap().active, 2);
+    // The system makes it the first. The capture stays on it; so does the number.
+    let mut swapped = monitors();
+    swapped.reverse();
+    let state = list.select(0, swapped.clone(), &c).unwrap();
+    assert_eq!((state.active, state.displays[0].width), (1, 1280));
+    // What is now the second can be asked for, and what is shown cannot be asked for again.
+    assert_eq!(list.select(1, swapped.clone(), &c).unwrap().active, 1);
+    assert!(!c.stopped());
+    assert!(list.select(2, swapped, &c).is_none());
+    assert_eq!(c.next_display.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_capture_ended_at_this_machine_is_not_reopened_on_another_display() {
+    // On the second display, and the person at the machine stops the sharing.
+    let mut order = Vec::new();
+    let result = drive(
+        VideoSettings { fps: 60, display: 0, constant_rate: false },
+        VideoControl::new(Default::default()),
+        |_| {},
+        |s, c, emit| {
+            order.push(s.display);
+            match order.len() {
+                1 => c.next_display.store(2, Ordering::Release),
+                2 => {
+                    emit(frame(true, 9));
+                    return Err(crate::video::Final("stopped at this machine".into()).into());
+                }
+                _ => panic!("sharing was started again after it was stopped"),
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(order, [0, 1]);
+    assert!(result.unwrap_err().downcast_ref::<crate::video::Final>().is_some());
+
+    // The same while the new display was still being opened: the one before is not resumed.
+    let mut order = Vec::new();
+    let result = drive(
+        VideoSettings { fps: 60, display: 0, constant_rate: false },
+        VideoControl::new(Default::default()),
+        |_| {},
+        |s, c, _| {
+            order.push(s.display);
+            match order.len() {
+                1 => c.next_display.store(2, Ordering::Release),
+                2 => return Err(crate::video::Final("stopped at this machine".into()).into()),
+                _ => panic!("sharing was started again after it was stopped"),
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(order, [0, 1]);
+    assert!(result.is_err());
 }
