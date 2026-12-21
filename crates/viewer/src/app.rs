@@ -75,6 +75,9 @@ pub struct Options {
     pub test_pick: bool,
     /// Test hook: once the picture is up, move the remote pointer to this normalised position.
     pub test_pointer: Option<(f32, f32)>,
+    /// Test hook: once the picture is up, show these remote displays one after another, each
+    /// when the one before is on screen.
+    pub test_displays: Vec<u32>,
     /// Close the window after this many presented pictures.
     pub exit_after: Option<u64>,
     /// Test hook: minimise the window after this many presented pictures, and bring it back
@@ -88,6 +91,9 @@ pub struct Options {
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
 /// How long the `test_minimize_after` hook keeps the window minimised before bringing it back.
 const TEST_HIDDEN_FOR: Duration = Duration::from_secs(10);
+/// Test hook: how long a display asked for by `Options::test_displays` is left on screen before
+/// the next is asked for.
+const TEST_DISPLAY_PAUSE: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 struct Stats {
@@ -112,6 +118,10 @@ struct App {
     link: Link,
     notice: String,
     displays: crate::displays::Displays,
+    /// Test hook: how many of `Options::test_displays` were asked for, and when the next one
+    /// is. By the clock and not by pictures: a display nothing moves on sends hardly any.
+    test_displays_asked: usize,
+    test_display_due: Option<Instant>,
     /// Last pointer position over the picture, normalised to 0..1.
     pointer: Option<(f32, f32)>,
     /// Keys currently held, so they can be released if the window loses focus.
@@ -206,6 +216,8 @@ fn new_app(event_loop: &EventLoop<UiEvent>, options: Options, shared: Arc<Shared
         link: Link::Connecting,
         notice: String::new(),
         displays: Default::default(),
+        test_displays_asked: 0,
+        test_display_due: None,
         options,
         shared,
         window: None,
@@ -343,7 +355,9 @@ impl App {
 
     /// Sleeps until the next event, or until the earliest time something asked to be woken at.
     fn schedule_wake(&self, event_loop: &ActiveEventLoop) {
-        let deadlines = [self.overlay_wake_at, self.test_restore_at, self.front_check_at, self.displays.recover_at];
+        // A test's next display that is already due is looked at again a little later.
+        let test_display = self.test_display_due.map(|due| due.max(Instant::now() + Duration::from_millis(100)));
+        let deadlines = [self.overlay_wake_at, self.test_restore_at, self.front_check_at, self.displays.recover_at, test_display];
         event_loop.set_control_flow(match deadlines.into_iter().flatten().min() {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
@@ -566,6 +580,32 @@ impl App {
         self.schedule_wake(event_loop);
     }
 
+    /// Test hook: asks for the next of `Options::test_displays` when it is due. One that
+    /// cannot be asked for yet (the host's list has not arrived, or it is the display already
+    /// shown) is tried again a little later, a few times, and then passed over.
+    fn test_next_display(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let Some(due) = self.test_display_due.filter(|due| now >= *due) else { return };
+        let Some(&number) = self.options.test_displays.get(self.test_displays_asked) else {
+            self.test_display_due = None;
+            return;
+        };
+        if self.displays.can_select(number) {
+            log::info!("test: asking for display {number}");
+            self.test_displays_asked += 1;
+            self.test_display_due = None;
+            self.act(event_loop, Action::Display(number));
+        } else if now < due + TEST_DISPLAY_PAUSE * 4 {
+            // Looked at again shortly, without moving the time it gives up at.
+            self.schedule_wake(event_loop);
+        } else {
+            log::warn!("test: display {number} cannot be asked for; passing it over");
+            self.test_displays_asked += 1;
+            self.test_display_due = Some(now + TEST_DISPLAY_PAUSE);
+            self.schedule_wake(event_loop);
+        }
+    }
+
     /// Files go out whether or not the window is view-only: that switch is about the mouse
     /// and the keyboard.
     fn send_file(&self, path: PathBuf) {
@@ -625,10 +665,25 @@ impl App {
         }
         self.presented += 1;
         if self.displays.presented(decoded.frame.timestamp_us) {
+            let active = self.displays.state.as_ref().map_or(0, |state| state.active);
+            log::info!("display {active} is on screen ({}x{})", decoded.frame.width, decoded.frame.height);
             self.update_system_keys();
             self.schedule_wake(event_loop);
             if let Some(window) = &self.window { window.request_redraw(); }
+            if self.test_displays_asked > 0 {
+                // Test hook: the pointer is moved on the display just shown, and the next
+                // display follows a moment later.
+                if let Some((x, y)) = self.options.test_pointer {
+                    self.send(Outgoing::Pointer(proto::Body::MouseMove(proto::MouseMove { x, y })));
+                }
+                self.test_display_due = Some(Instant::now() + TEST_DISPLAY_PAUSE);
+                self.schedule_wake(event_loop);
+            }
         }
+        if self.presented == 30 && !self.options.test_displays.is_empty() {
+            self.test_display_due = Some(Instant::now());
+        }
+        self.test_next_display(event_loop);
         if self.presented == 1 {
             lampodesk_control::viewer_progress::ViewerProgress::Picture { view_only: self.options.view_only }.report();
         }
@@ -844,6 +899,10 @@ impl ApplicationHandler<UiEvent> for App {
             self.shared.note_gap(now);
             self.schedule_wake(event_loop);
         }
+        if self.test_display_due.is_some_and(|at| now >= at) {
+            self.test_next_display(event_loop);
+            self.schedule_wake(event_loop);
+        }
         if self.front_check_at.is_some_and(|at| now >= at) {
             self.front_check_at = None;
             self.check_front(event_loop);
@@ -882,6 +941,20 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::Cursor(shape) => self.set_cursor(event_loop, shape),
             UiEvent::Displays(state) => {
                 self.displays.receive(state);
+                if let Some(state) = &self.displays.state {
+                    let sizes: Vec<String> = state.displays.iter().map(|d| format!("{}x{}", d.width, d.height)).collect();
+                    log::info!(
+                        "the host has {} display(s) [{}] and shows display {}{}",
+                        sizes.len(),
+                        sizes.join(", "),
+                        state.active,
+                        if self.displays.failed { "; the one asked for could not be opened" } else { "" }
+                    );
+                }
+                // Test hook: a display that could not be opened is not waited for.
+                if self.displays.failed && self.test_displays_asked > 0 && self.test_display_due.is_none() {
+                    self.test_display_due = Some(Instant::now() + TEST_DISPLAY_PAUSE);
+                }
                 self.update_system_keys();
                 self.schedule_wake(event_loop);
                 if let Some(window) = &self.window { window.request_redraw(); }

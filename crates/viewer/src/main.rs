@@ -72,6 +72,10 @@ enum Command {
         /// Test hook: move the remote pointer to X,Y (each 0..1) once the picture is up.
         #[arg(long, hide = true, value_parser = parse_point)]
         test_pointer: Option<(f32, f32)>,
+        /// Test hook: once the picture is up, show these remote displays one after another,
+        /// e.g. `2,1,2`, each when the one before is on screen.
+        #[arg(long, hide = true, value_delimiter = ',')]
+        test_displays: Vec<u32>,
         /// Watch only: do not send mouse or keyboard input.
         #[arg(long)]
         view_only: bool,
@@ -125,7 +129,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Connect { id, view_only, trust_pc, test_pointer, test_send_file, test_pick } => {
+        Command::Connect { id, view_only, trust_pc, test_pointer, test_displays, test_send_file, test_pick } => {
             let use_service = cli.config.is_none() && lampodesk_control::service_installed();
             let config_path = cli.config.unwrap_or_else(lampodesk_core::config::Config::default_path);
             lampodesk_core::logging::ended(connect(
@@ -135,6 +139,7 @@ fn main() -> Result<()> {
                 view_only,
                 trust_pc,
                 test_pointer,
+                test_displays,
                 test_send_file,
                 test_pick,
                 cli.software_decoder,
@@ -196,6 +201,7 @@ fn connect(
     view_only: bool,
     trust_pc: bool,
     test_pointer: Option<(f32, f32)>,
+    test_displays: Vec<u32>,
     test_send_file: Option<PathBuf>,
     test_pick: bool,
     force_software: bool,
@@ -245,6 +251,7 @@ fn connect(
         input: Some(input_tx),
         view_only,
         test_pointer,
+        test_displays,
         test_send_file,
         test_pick,
         snapshot,
@@ -380,6 +387,7 @@ fn play(
         input: None,
         view_only: true,
         test_pointer: None,
+        test_displays: Vec::new(),
         test_send_file: None,
         test_pick: false,
         snapshot,
