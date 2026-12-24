@@ -1356,7 +1356,6 @@ fn radio(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
     response
 }
 
-/// An arrow going round, for "ask again". Drawn here and not taken from a font.
 /// The room a [`separator`] takes, with the spacing on either side of it.
 const SEPARATOR_WIDTH: f32 = 9.0 + 2.0 * 8.0;
 /// The room the displays take as a menu button.
@@ -1391,6 +1390,7 @@ fn display_icon(painter: &Painter, centre: Pos2, colour: Color32, star: Option<C
     }
 }
 
+/// An arrow going round, for "ask again". Drawn here and not taken from a font.
 fn turning_arrow(painter: &Painter, centre: Pos2, radius: f32, stroke: Stroke) {
     use std::f32::consts::TAU;
     // Clockwise on the screen, from the upper right round to the top, leaving a gap for the head.
