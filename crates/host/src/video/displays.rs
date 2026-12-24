@@ -56,7 +56,12 @@ impl Displays {
             displays: self
                 .offered
                 .iter()
-                .map(|screen| DisplaySize { width: screen.pixels.0, height: screen.pixels.1 })
+                .map(|screen| DisplaySize {
+                    width: screen.pixels.0,
+                    height: screen.pixels.1,
+                    x: screen.rect.left,
+                    y: screen.rect.top,
+                })
                 .collect(),
             active: self.active as u32 + 1,
             requested,

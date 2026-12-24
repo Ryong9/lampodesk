@@ -3,6 +3,19 @@
 use lampodesk_proto::{DisplayState, MAX_DISPLAYS};
 use std::time::{Duration, Instant};
 
+/// A display as the toolbar shows it. The host lists its displays with the primary one first;
+/// the toolbar shows them as they stand on the host's desk, from the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tab {
+    /// What the tab says: 1 for the display furthest left.
+    pub label: u32,
+    /// The display's place in the host's list, which is what a selection asks for.
+    pub number: u32,
+    pub primary: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Displays {
     pub state: Option<DisplayState>,
@@ -24,6 +37,32 @@ impl Displays {
                 .state
                 .as_ref()
                 .is_some_and(|state| number != state.active && number as usize <= state.displays.len())
+    }
+
+    /// The displays from left to right, and from the top down where one stands above another.
+    /// A host that does not say where they stand has them all in one place, and they keep
+    /// the host's order.
+    pub fn tabs(&self) -> Vec<Tab> {
+        let Some(state) = &self.state else { return Vec::new() };
+        let mut order: Vec<usize> = (0..state.displays.len()).collect();
+        order.sort_by_key(|&index| (state.displays[index].x, state.displays[index].y));
+        order
+            .into_iter()
+            .enumerate()
+            .map(|(place, index)| Tab {
+                label: place as u32 + 1,
+                number: index as u32 + 1,
+                primary: index == 0,
+                width: state.displays[index].width,
+                height: state.displays[index].height,
+            })
+            .collect()
+    }
+
+    /// The display to show as chosen, by the host's number: the one being switched to while
+    /// a switch is under way, since that is where the person just pointed.
+    pub fn chosen(&self) -> u32 {
+        self.pending.unwrap_or_else(|| self.state.as_ref().map_or(0, |state| state.active))
     }
 
     pub fn selecting(&mut self, number: u32) {
@@ -74,7 +113,7 @@ mod tests {
 
     fn state(requested: u32, active: u32, first_capture_us: u64) -> DisplayState {
         DisplayState {
-            displays: vec![DisplaySize { width: 1920, height: 1080 }; 2],
+            displays: vec![DisplaySize { width: 1920, height: 1080, x: 0, y: 0 }; 2],
             active,
             requested,
             first_capture_us,
@@ -110,5 +149,45 @@ mod tests {
         picker.selecting(1);
         picker.receive(state(1, 2, 0));
         assert!(picker.failed && !picker.busy() && picker.can_select(1));
+    }
+
+    fn placed(at: &[(i32, i32)]) -> Displays {
+        let mut picker = Displays::default();
+        picker.receive(DisplayState {
+            displays: at.iter().map(|&(x, y)| DisplaySize { width: 1920, height: 1080, x, y }).collect(),
+            active: 1,
+            ..Default::default()
+        });
+        picker
+    }
+
+    #[test]
+    fn tabs_run_from_the_left_whatever_order_the_host_lists_its_displays_in() {
+        // The primary display in the middle of three: the host lists it first.
+        let tabs = placed(&[(0, 0), (1920, 0), (-1920, 0)]).tabs();
+        assert_eq!(tabs.iter().map(|t| (t.label, t.number, t.primary)).collect::<Vec<_>>(),
+            [(1, 3, false), (2, 1, true), (3, 2, false)]);
+        // One above another at the same edge: the upper one first.
+        let tabs = placed(&[(0, 0), (0, -1080)]).tabs();
+        assert_eq!(tabs.iter().map(|t| (t.label, t.number)).collect::<Vec<_>>(), [(1, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn a_host_that_does_not_say_where_its_displays_stand_keeps_its_own_order() {
+        let tabs = placed(&[(0, 0), (0, 0), (0, 0)]).tabs();
+        assert_eq!(tabs.iter().map(|t| (t.label, t.number, t.primary)).collect::<Vec<_>>(),
+            [(1, 1, true), (2, 2, false), (3, 3, false)]);
+        assert!(Displays::default().tabs().is_empty());
+    }
+
+    #[test]
+    fn the_display_pointed_at_is_the_chosen_one_while_it_is_being_opened() {
+        let mut picker = placed(&[(0, 0), (1920, 0)]);
+        assert_eq!(picker.chosen(), 1);
+        picker.selecting(2);
+        assert_eq!(picker.chosen(), 2);
+        picker.receive(state(2, 1, 0));
+        assert!(picker.failed);
+        assert_eq!(picker.chosen(), 1);
     }
 }

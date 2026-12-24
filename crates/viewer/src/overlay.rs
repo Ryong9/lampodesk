@@ -26,6 +26,12 @@ use crate::words::reason_in;
 
 /// Height of the toolbar and width of the file panel, in logical points.
 pub const TOOLBAR_HEIGHT: f32 = 48.0;
+/// As many displays as get a tab each in the toolbar; a machine with more has a menu.
+const MAX_DISPLAY_TABS: usize = 6;
+const DISPLAY_ICON: f32 = 18.0;
+const DISPLAY_TAB_INSET: f32 = 3.0;
+const DISPLAY_MARK_GAP: f32 = 3.0;
+const DISPLAY_REFRESH: f32 = 28.0;
 const PANEL_WIDTH: f32 = 340.0;
 /// The tab that opens the toolbar in full screen. It lies over the remote screen, so it is
 /// drawn small: a little wider while the pointer is on it, and taller only while it is held,
@@ -724,28 +730,133 @@ impl OverlayUi {
         );
     }
 
+    /// The remote machine's displays, one tab each, in the order they stand in on its desk:
+    /// one click goes to another display. The primary one says so. More displays than fit
+    /// beside the other buttons go into a menu, in the same order.
     fn display_button(ui: &mut Ui, picker: &crate::displays::Displays, korean: bool, actions: &mut Vec<Action>) {
-        let Some(state) = &picker.state else { return };
+        let tabs = picker.tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        if tabs.len() > MAX_DISPLAY_TABS {
+            Self::display_menu(ui, picker, &tabs, korean, actions);
+            return;
+        }
+        let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+        let (busy, chosen) = (picker.busy(), picker.chosen());
+        let dim = |colour: Color32| if busy { colour.gamma_multiply(0.55) } else { colour };
+        let painter = ui.painter().clone();
+        let number = |tab: &crate::displays::Tab, colour| painter.layout_no_wrap(tab.label.to_string(), FontId::proportional(14.0), colour);
+        let mark = |colour| painter.layout_no_wrap(t("주", "main").to_owned(), FontId::proportional(10.5), colour);
+        let widths: Vec<f32> = tabs
+            .iter()
+            .map(|tab| {
+                let text = number(tab, BAR_INK).size().x + if tab.primary { DISPLAY_MARK_GAP + mark(BAR_INK).size().x } else { 0.0 };
+                (text + 18.0).max(32.0)
+            })
+            .collect();
+        let warning = if picker.failed { 18.0 } else { 0.0 };
+        let plate_width = widths.iter().sum::<f32>() + DISPLAY_TAB_INSET * 2.0;
+        let size = Vec2::new(DISPLAY_ICON + 6.0 + plate_width + warning + 4.0 + DISPLAY_REFRESH, 34.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let name = t("모니터", "Display");
+
+        // What the tabs are: a small screen on its stand.
+        let icon = Rect::from_center_size(Pos2::new(rect.left() + DISPLAY_ICON / 2.0, rect.center().y - 1.5), Vec2::new(16.0, 11.0));
+        let outline = Stroke::new(1.5, BAR_MUTED);
+        painter.rect_stroke(icon, CornerRadius::same(2), outline, StrokeKind::Inside);
+        painter.line_segment([Pos2::new(icon.center().x - 4.0, icon.bottom() + 3.5), Pos2::new(icon.center().x + 4.0, icon.bottom() + 3.5)], outline);
+
+        let plate = Rect::from_min_size(Pos2::new(rect.left() + DISPLAY_ICON + 6.0, rect.top()), Vec2::new(plate_width, rect.height()));
+        painter.rect(plate, CornerRadius::same(8), BAR, Stroke::new(1.0, BAR_LINE), StrokeKind::Inside);
+        let mut left = plate.left() + DISPLAY_TAB_INSET;
+        for (tab, width) in tabs.iter().zip(&widths) {
+            let place = Rect::from_min_size(Pos2::new(left, plate.top() + DISPLAY_TAB_INSET), Vec2::new(*width, plate.height() - DISPLAY_TAB_INSET * 2.0));
+            left += width;
+            let on = tab.number == chosen;
+            let primary = if tab.primary { t(" · 주 모니터", " · main display") } else { "" };
+            let tip = format!("{name} {}{primary} · {} × {}", tab.label, tab.width, tab.height);
+            let response = ui.interact(place, ui.scope_id().with(("display tab", tab.number)), egui::Sense::click());
+            let enabled = !busy;
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, &tip));
+            if on {
+                painter.rect(place, CornerRadius::same(6), dim(BAR_ON), Stroke::new(1.0, dim(BAR_ON_LINE)), StrokeKind::Inside);
+            } else if !busy && response.is_pointer_button_down_on() {
+                painter.rect_filled(place, CornerRadius::same(6), BAR_PRESSED);
+            } else if !busy && response.hovered() {
+                painter.rect_filled(place, CornerRadius::same(6), BAR_HOVER);
+            }
+            if response.has_focus() {
+                painter.rect_stroke(place, CornerRadius::same(6), Stroke::new(1.5, BAR_ON_LINE), StrokeKind::Outside);
+            }
+            let ink = dim(if on { BAR_INK } else { BAR_MUTED });
+            let digits = number(tab, ink);
+            let text_width = digits.size().x + if tab.primary { DISPLAY_MARK_GAP + mark(ink).size().x } else { 0.0 };
+            let start = place.center().x - text_width / 2.0;
+            let (digits_width, baseline) = (digits.size().x, place.center().y + digits.size().y / 2.0);
+            painter.galley(Pos2::new(start, place.center().y - digits.size().y / 2.0), digits, ink);
+            if tab.primary {
+                // The word sits on the number's line, as a smaller word beside a larger one does.
+                let word = mark(ink);
+                painter.galley(Pos2::new(start + digits_width + DISPLAY_MARK_GAP, baseline - word.size().y - 1.5), word, ink);
+            }
+            if response.on_hover_text(tip).clicked() && !busy && !on {
+                actions.push(Action::Display(tab.number));
+            }
+        }
+
+        let mut right = plate.right();
+        if picker.failed {
+            let place = Rect::from_min_size(Pos2::new(right, rect.top()), Vec2::new(warning, rect.height()));
+            right += warning;
+            let sign = painter.layout_no_wrap("!".to_owned(), FontId::proportional(15.0), DANGER);
+            painter.galley(place.center() - sign.size() / 2.0, sign, DANGER);
+            ui.interact(place, ui.scope_id().with("display failed"), egui::Sense::hover())
+                .on_hover_text(t("선택한 화면을 열지 못했습니다.", "Could not open that display."));
+        }
+
+        // Displays connected or moved since the list was made are found by asking again.
+        let place = Rect::from_min_size(Pos2::new(right + 4.0, rect.top() + 3.0), Vec2::new(DISPLAY_REFRESH, rect.height() - 6.0));
+        let response = ui.interact(place, ui.scope_id().with("display refresh"), egui::Sense::click());
+        let tip = t("모니터 목록 새로고침", "Refresh the displays");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !busy, tip));
+        if !busy && response.is_pointer_button_down_on() {
+            painter.rect_filled(place, CornerRadius::same(6), BAR_PRESSED);
+        } else if !busy && response.hovered() {
+            painter.rect_filled(place, CornerRadius::same(6), BAR_HOVER);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(place, CornerRadius::same(6), Stroke::new(1.5, BAR_ON_LINE), StrokeKind::Outside);
+        }
+        turning_arrow(&painter, place.center(), 6.0, Stroke::new(1.5, dim(if response.hovered() { BAR_INK } else { BAR_MUTED })));
+        if response.on_hover_text(tip).clicked() && !busy {
+            actions.push(Action::Display(0));
+        }
+    }
+
+    /// The displays as a menu, for a machine with more of them than there is room for tabs.
+    fn display_menu(ui: &mut Ui, picker: &crate::displays::Displays, tabs: &[crate::displays::Tab], korean: bool, actions: &mut Vec<Action>) {
         let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
         if picker.busy() {
             ui.add_enabled(false, bar_button(t("전환 중…", "Switching…"), true));
             return;
         }
         let name = t("모니터", "Display");
-        let label = format!("{name} {} {}", state.active, if picker.failed { "!" } else { "▼" });
+        let chosen = picker.chosen();
+        let shown = tabs.iter().find(|tab| tab.number == chosen).map_or(0, |tab| tab.label);
+        let label = format!("{name} {shown} {}", if picker.failed { "!" } else { "▼" });
         egui::containers::menu::MenuButton::from_button(bar_button(&label, false)).ui(ui, |ui| {
             ui.set_min_width(226.0);
             if picker.failed {
                 ui.label(t("선택한 화면을 열지 못했습니다.", "Could not open that display."));
             }
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                for (index, size) in state.displays.iter().enumerate() {
-                    let number = index as u32 + 1;
-                    let primary = if number == 1 { t(" (주)", " (primary)") } else { "" };
-                    let row = format!("{name} {number}{primary} · {} × {}", size.width, size.height);
-                    if radio(ui, state.active == number, &row).clicked() {
-                        if state.active != number {
-                            actions.push(Action::Display(number));
+                for tab in tabs {
+                    let primary = if tab.primary { t(" (주)", " (main)") } else { "" };
+                    let row = format!("{name} {}{primary} · {} × {}", tab.label, tab.width, tab.height);
+                    if radio(ui, tab.number == chosen, &row).clicked() {
+                        if tab.number != chosen {
+                            actions.push(Action::Display(tab.number));
                         }
                         ui.close();
                     }
@@ -1212,6 +1323,20 @@ fn radio(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
     response
 }
 
+/// An arrow going round, for "ask again". Drawn here and not taken from a font.
+fn turning_arrow(painter: &Painter, centre: Pos2, radius: f32, stroke: Stroke) {
+    use std::f32::consts::TAU;
+    // Clockwise on the screen, from the upper right round to the top, leaving a gap for the head.
+    let (from, to) = (-TAU * 0.10, TAU * 0.70);
+    let at = |angle: f32| centre + Vec2::new(angle.cos(), angle.sin()) * radius;
+    painter.line((0..=20).map(|step| at(from + (to - from) * step as f32 / 20.0)).collect(), stroke);
+    let tip = at(to);
+    let along = Vec2::new(-to.sin(), to.cos());
+    let outward = Vec2::new(to.cos(), to.sin());
+    let back = tip - along * (radius * 0.7);
+    painter.line(vec![back + outward * (radius * 0.55), tip, back - outward * (radius * 0.55)], stroke);
+}
+
 fn chevron(painter: &Painter, at: Pos2, half: f32, towards: Vec2, stroke: Stroke) {
     let across = Vec2::new(-towards.y, towards.x) * half;
     let back = at - towards * (half / 2.0);
@@ -1345,51 +1470,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn display_menu_selects_the_second_monitor_in_both_languages() {
-        use lampodesk_proto::{DisplaySize, DisplayState};
-        for korean in [false, true] {
-            let ctx = egui::Context::default();
-            let mut picker = crate::displays::Displays::default();
-            picker.receive(DisplayState {
-                displays: vec![
-                    DisplaySize { width: 1920, height: 1080 },
-                    DisplaySize { width: 1280, height: 720 },
-                ],
-                active: 1, ..Default::default()
+    /// The texts drawn and the actions taken when the display tabs are painted, with a click
+    /// on the text that is exactly `click` when one is asked for.
+    fn display_tabs(picker: &crate::displays::Displays, korean: bool, click: Option<&str>) -> (Vec<String>, Vec<Action>) {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut paint = |events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
+                events, ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                bar_style(ui.visuals_mut());
+                OverlayUi::display_button(ui, picker, korean, &mut actions);
             });
-            let mut actions = Vec::new();
-            let mut paint = |events| {
-                let raw = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
-                    events, ..Default::default()
-                };
-                let mut output = ctx.run_ui(raw, |ui| {
-                    bar_style(ui.visuals_mut());
-                    OverlayUi::display_button(ui, &picker, korean, &mut actions);
-                });
-                output.textures_delta.clear();
-                output.shapes.into_iter().filter_map(|s| match s.shape {
-                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
-                    _ => None,
-                }).collect::<Vec<_>>()
-            };
-            let mut click = |label: &str| {
-                for _ in 0..3 { paint(Vec::new()); }
-                let labels = paint(Vec::new());
-                let pos = labels.iter().find(|(text, _)| text.contains(label))
-                    .unwrap_or_else(|| panic!("missing {label} in {labels:?}")).1;
-                paint(vec![egui::Event::PointerMoved(pos)]);
-                for pressed in [true, false] {
-                    paint(vec![egui::Event::PointerButton {
-                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                    }]);
-                }
-            };
-            click(if korean { "모니터 1" } else { "Display 1" });
-            click("1280 × 720");
-            assert_eq!(actions, [Action::Display(2)]);
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for _ in 0..3 { paint(Vec::new()); }
+        let labels = paint(Vec::new());
+        if let Some(label) = click {
+            let pos = labels.iter().find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing {label} in {labels:?}")).1;
+            paint(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                paint(vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
         }
+        (labels.into_iter().map(|(text, _)| text).collect(), actions)
+    }
+
+    fn displays_at(at: &[(i32, i32)], active: u32) -> crate::displays::Displays {
+        use lampodesk_proto::{DisplaySize, DisplayState};
+        let mut picker = crate::displays::Displays::default();
+        picker.receive(DisplayState {
+            displays: at.iter().map(|&(x, y)| DisplaySize { width: 1920, height: 1080, x, y }).collect(),
+            active, ..Default::default()
+        });
+        picker
+    }
+
+    #[test]
+    fn display_tabs_stand_as_the_displays_do_and_one_click_goes_to_another() {
+        for korean in [false, true] {
+            // The primary display in the middle, one to its right and one to its left: the
+            // host lists the primary first, the tabs run from the left.
+            let picker = displays_at(&[(0, 0), (1920, 0), (-1920, 0)], 1);
+            let (texts, actions) = display_tabs(&picker, korean, None);
+            assert_eq!(texts, ["1", "2", if korean { "주" } else { "main" }, "3"], "korean: {korean}");
+            assert!(actions.is_empty());
+            // The tab furthest left is the host's third display, the one furthest right its second.
+            assert_eq!(display_tabs(&picker, korean, Some("1")).1, [Action::Display(3)]);
+            assert_eq!(display_tabs(&picker, korean, Some("3")).1, [Action::Display(2)]);
+            // The one being shown is not asked for again.
+            assert!(display_tabs(&picker, korean, Some("2")).1.is_empty());
+        }
+    }
+
+    #[test]
+    fn display_tabs_take_no_click_while_a_display_is_being_opened() {
+        let mut picker = displays_at(&[(0, 0), (1920, 0)], 1);
+        picker.selecting(2);
+        assert!(display_tabs(&picker, true, Some("1")).1.is_empty());
+        // A display that could not be opened says so beside the tabs.
+        let mut state = picker.state.clone().unwrap();
+        state.requested = 2;
+        picker.receive(state);
+        assert!(picker.failed);
+        assert!(display_tabs(&picker, true, None).0.contains(&"!".to_string()));
+        assert_eq!(display_tabs(&picker, true, Some("2")).1, [Action::Display(2)]);
+    }
+
+    #[test]
+    fn more_displays_than_there_is_room_for_are_in_a_menu_in_the_same_order() {
+        let at: Vec<(i32, i32)> = (0..MAX_DISPLAY_TABS as i32 + 1).map(|n| (-1920 * n, 0)).collect();
+        let picker = displays_at(&at, 1);
+        let (texts, _) = display_tabs(&picker, true, None);
+        // The primary display is the one furthest right: the last of seven.
+        assert_eq!(texts, ["모니터 7 ▼"]);
     }
 
     #[test]

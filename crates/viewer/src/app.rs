@@ -942,7 +942,7 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::Displays(state) => {
                 self.displays.receive(state);
                 if let Some(state) = &self.displays.state {
-                    let sizes: Vec<String> = state.displays.iter().map(|d| format!("{}x{}", d.width, d.height)).collect();
+                    let sizes: Vec<String> = state.displays.iter().map(|d| format!("{}x{} at {},{}", d.width, d.height, d.x, d.y)).collect();
                     log::info!(
                         "the host has {} display(s) [{}] and shows display {}{}",
                         sizes.len(),

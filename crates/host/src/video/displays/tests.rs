@@ -195,6 +195,12 @@ fn a_display_is_listed_by_its_pixels_and_placed_by_its_desktop_units() {
     assert_eq!((state.displays[0].width, state.displays[0].height), (3024, 1964));
     assert_eq!((state.displays[1].width, state.displays[1].height), (1920, 1080));
     assert_eq!(state.active, 1);
+    // Where each stands, for the viewer to show them in that order: in the desktop's units.
+    assert_eq!((state.displays[0].x, state.displays[0].y), (0, 0));
+    assert_eq!((state.displays[1].x, state.displays[1].y), (1512, 0));
+    let left: Screen = DisplayRect { left: -2560, top: -200, width: 2560, height: 1440 }.into();
+    let state = Displays::new(0).select(0, vec![plain, left], &c).unwrap();
+    assert_eq!((state.displays[1].x, state.displays[1].y), (-2560, -200));
 }
 
 #[test]

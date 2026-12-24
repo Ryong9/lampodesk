@@ -298,6 +298,7 @@ pub struct RequestKeyframe {}
 
 /// Ordered control channel, after authentication. Zero queries capabilities and layout.
 /// Positive numbers select an entry in the latest list, starting with 1 (primary).
+/// The number is the entry's place in the list, whatever order the viewer shows them in.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct DisplayRequest {
     #[prost(uint32, tag = "1")]
@@ -312,6 +313,14 @@ pub struct DisplaySize {
     pub width: u32,
     #[prost(uint32, tag = "2")]
     pub height: u32,
+    /// Where the display's top left corner sits on the host's desktop, in the desktop's own
+    /// units, the primary display's corner being the origin. Left of it and above it are
+    /// negative. Only to show the displays in the order they stand in; a host that says
+    /// nothing leaves every display at the origin.
+    #[prost(sint32, tag = "3")]
+    pub x: i32,
+    #[prost(sint32, tag = "4")]
+    pub y: i32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -580,7 +589,10 @@ mod tests {
         for body in [
             Body::DisplayRequest(DisplayRequest { number: 2 }),
             Body::DisplayState(DisplayState {
-                displays: vec![DisplaySize { width: 1920, height: 1080 }; 2],
+                displays: vec![
+                    DisplaySize { width: 1920, height: 1080, x: -1920, y: 0 },
+                    DisplaySize { width: 1920, height: 1080, x: 0, y: -1080 },
+                ],
                 active: 2, requested: 2, first_capture_us: 123,
             }),
         ] {
