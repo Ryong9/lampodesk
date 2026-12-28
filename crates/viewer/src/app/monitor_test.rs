@@ -16,6 +16,7 @@ fn windows_monitor_transition() {
         test_send_file: None,
         test_pick: false,
         test_pointer: None,
+        test_displays: Vec::new(),
         exit_after: None,
         test_minimize_after: None,
         prefs_path: None,
