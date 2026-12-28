@@ -653,6 +653,7 @@ pub(crate) async fn run(
     let mut remote_candidates = 0usize;
     let mut auth = AuthState::AwaitHello;
     let mut video: Option<Video> = None;
+    let mut displays = video::displays::Displays::new(shared.display);
     // Encoded frames and stream events of the running capture, straight from its bounded queue.
     let mut frames: Option<mpsc::Receiver<VideoEvent>> = None;
     let mut clipboard: Option<ClipboardSync> = None;
@@ -969,8 +970,17 @@ pub(crate) async fn run(
                                     let _ = to_task.send(body);
                                 }
                             }
+                            (AuthState::Authenticated, Body::DisplayRequest(request)) if label == channel::CONTROL => {
+                                let Some(video) = &video else { continue };
+                                if let Some(state) = displays.request(request.number, &video.control) {
+                                    peer::send(&control, Body::DisplayState(state)).await?;
+                                } else if let Some(owner) = &takeover {
+                                    owner.with_input(|i| i.release_all());
+                                }
+                            }
                             (AuthState::Authenticated, body) => {
-                                handle_message(label, body, &control, video.as_ref(), takeover.as_ref()).await?;
+                                let owner = takeover.as_ref().filter(|_| !displays.switching());
+                                handle_message(label, body, &control, video.as_ref(), owner).await?;
                             }
                             // Anything else before authentication is ignored, not answered.
                             _ => {}
@@ -1064,18 +1074,14 @@ pub(crate) async fn run(
                             .first()
                             .map(|c| c.payload_type)
                             .ok_or_else(|| anyhow!("H.264 was not negotiated"))?;
-                        // No more pictures than the display shows: the rest could not be captured.
-                        let fps = lampodesk_core::config::capture_fps(config.host.fps, video::refresh_hz(shared.display));
-                        if fps != config.host.fps {
-                            log::info!("[{session}] {} pictures a second were asked for; the display gives {fps}", config.host.fps);
-                        }
+                        // The capture thread limits the requested rate to each display's refresh rate.
                         let (started_video, queue) = begin_video(
                             &session,
                             #[cfg(windows)]
                             &diagnostics,
                             #[cfg(windows)]
                             diagnostic_path,
-                            VideoSettings { fps, display: shared.display, constant_rate: false },
+                            VideoSettings { fps: config.host.fps, display: shared.display, constant_rate: false },
                             target_bitrate.clone(),
                             events_tx.clone(),
                             track.clone(),
@@ -1102,6 +1108,10 @@ pub(crate) async fn run(
                 event = next_video(&mut frames) => {
                     let Some(video) = video.as_mut() else { continue };
                     match event {
+                        VideoEvent::DisplayChanged { index, capture_us } => {
+                            let state = displays.opened(index, capture_us);
+                            peer::send(&control, Body::DisplayState(state)).await?;
+                        }
                         VideoEvent::Config { width, height, fps, encoder } => {
                             log::info!("[{session}] streaming {width}x{height} @ {fps} fps with {encoder}");
                             peer::send(&control, Body::VideoConfig(proto::VideoConfig { width, height, fps, encoder })).await?;
@@ -1329,7 +1339,7 @@ fn begin_video(
         let sink_control = thread_control.clone();
         // However the capture ends, the session hears of it. If it ended by panicking and
         // nothing said so, the session would stay: no picture, and a viewer still able to type.
-        let run = std::panic::AssertUnwindSafe(|| video::run(settings, thread_control, move |event| {
+        let run = std::panic::AssertUnwindSafe(|| video::displays::run(settings, thread_control, move |event| {
             encoder_bitrate
                 .store((target_bitrate.load(Ordering::Relaxed) as f64 * ENCODER_SHARE) as u64, Ordering::Relaxed);
             let event = match event {
@@ -1853,6 +1863,7 @@ mod tests {
                     VideoEvent::Frame(_) => "frame",
                     VideoEvent::Cursor(_) => "cursor",
                     VideoEvent::Config { .. } => "config",
+                    VideoEvent::DisplayChanged { .. } => "display",
                 });
             }
             kinds

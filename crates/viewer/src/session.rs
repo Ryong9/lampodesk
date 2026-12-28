@@ -473,6 +473,10 @@ pub async fn run(
                         sync.set_remote(text);
                     }
                     auth = AuthState::Authenticated;
+                    // A legacy host skips the unknown field. Only a reply enables the picker.
+                    if let Some(control) = &channels.control {
+                        peer::send(control, Body::DisplayRequest(proto::DisplayRequest { number: 0 })).await?;
+                    }
                 }
                 Some(result) = review_task.join_next(), if !review_task.is_empty() => {
                     reviewed = Some(result??);
@@ -740,6 +744,9 @@ pub async fn run(
                             Body::Clipboard(clip) if matches!(auth, AuthState::AwaitLocalReview(_)) => held_clipboard = Some(clip.text),
                             // Nothing below is trusted until the host has proven itself.
                             _ if !matches!(auth, AuthState::Authenticated) => {}
+                            Body::DisplayState(state) => {
+                                let _ = ui.send_event(UiEvent::Displays(state));
+                            }
                             Body::VideoConfig(config) => {
                                 log::info!(
                                     "stream: {}x{} @ {} fps, {}",
