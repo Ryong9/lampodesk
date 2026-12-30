@@ -23,6 +23,9 @@ pub struct Display {
     pub output: IDXGIOutput1,
     pub rect: DisplayRect,
     pub adapter_name: String,
+    /// Which adapter it is, as the system numbers them while it runs: two displays with the same
+    /// one are driven by the same adapter, and one device reaches both.
+    pub adapter_id: (u32, i32),
     /// The system's name for the monitor (`\\.\DISPLAY1`), NUL-terminated: what GDI knows it by.
     pub device_name: [u16; 32],
 }
@@ -47,8 +50,12 @@ pub fn enumerate_displays() -> Result<Vec<Display>> {
             Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(e) => return Err(e).context("EnumAdapters1"),
         };
-        let adapter_name =
-            unsafe { adapter.GetDesc1() }.map(|d| wide_to_string(&d.Description)).unwrap_or_default();
+        let described = unsafe { adapter.GetDesc1() }.ok();
+        let adapter_name = described.as_ref().map(|d| wide_to_string(&d.Description)).unwrap_or_default();
+        // One that does not say which it is stands apart from every other, by its place in the list.
+        let adapter_id = described
+            .map(|d| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart))
+            .unwrap_or((u32::MAX - adapter_index, i32::MIN));
         for output_index in 0.. {
             let output = match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(o) => o,
@@ -64,6 +71,7 @@ pub fn enumerate_displays() -> Result<Vec<Display>> {
                 output: output.cast().context("IDXGIOutput1")?,
                 rect: rect_of(&desc),
                 adapter_name: adapter_name.clone(),
+                adapter_id,
                 device_name: desc.DeviceName,
             });
         }

@@ -303,6 +303,11 @@ pub struct RequestKeyframe {}
 pub struct DisplayRequest {
     #[prost(uint32, tag = "1")]
     pub number: u32,
+    /// Asks for every display in one picture, laid out as they stand on the host's desktop.
+    /// The number is then zero. Only sent to a host that said it offers this: one that does
+    /// not know the field reads the request as a query and changes nothing.
+    #[prost(bool, tag = "2")]
+    pub all: bool,
 }
 
 pub const MAX_DISPLAYS: usize = 32;
@@ -335,6 +340,16 @@ pub struct DisplayState {
     /// Capture timestamp carried in the first new picture's existing SEI. Zero for a list only.
     #[prost(uint64, tag = "4")]
     pub first_capture_us: u64,
+    /// The picture shows every display at once. `active` then still names one display: the
+    /// one that was shown before, and that the host goes back to if it has to.
+    #[prost(bool, tag = "5")]
+    pub all: bool,
+    /// The host can show every display in one picture, and has more than one to show.
+    #[prost(bool, tag = "6")]
+    pub all_offered: bool,
+    /// Echo of a request for every display. `all` being false then means it failed.
+    #[prost(bool, tag = "7")]
+    pub all_requested: bool,
 }
 
 /// Round-trip probe. `t_us` is the sender's clock and is echoed back unchanged.
@@ -587,13 +602,20 @@ mod tests {
             config: Option<VideoConfig>,
         }
         for body in [
-            Body::DisplayRequest(DisplayRequest { number: 2 }),
+            Body::DisplayRequest(DisplayRequest { number: 2, all: false }),
+            Body::DisplayRequest(DisplayRequest { number: 0, all: true }),
             Body::DisplayState(DisplayState {
                 displays: vec![
                     DisplaySize { width: 1920, height: 1080, x: -1920, y: 0 },
                     DisplaySize { width: 1920, height: 1080, x: 0, y: -1080 },
                 ],
                 active: 2, requested: 2, first_capture_us: 123,
+                all: false, all_offered: true, all_requested: false,
+            }),
+            Body::DisplayState(DisplayState {
+                displays: vec![DisplaySize { width: 1920, height: 1080, x: 0, y: 0 }; 2],
+                active: 1, requested: 0, first_capture_us: 456,
+                all: true, all_offered: true, all_requested: true,
             }),
         ] {
             let envelope = Envelope::new(body);

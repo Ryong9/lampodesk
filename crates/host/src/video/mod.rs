@@ -63,7 +63,8 @@ impl std::error::Error for Final {}
 
 pub enum VideoEvent {
     /// In the same FIFO as the pictures, immediately before the first one on a new display.
-    DisplayChanged { index: usize, capture_us: u64 },
+    /// With `all`, the picture is of every display, and `index` is the one shown before.
+    DisplayChanged { index: usize, all: bool, capture_us: u64 },
     /// The stream geometry or encoder changed; the next frame is a keyframe.
     Config { width: u32, height: u32, fps: u32, encoder: String },
     Frame(EncodedFrame),
@@ -88,7 +89,8 @@ pub struct VideoControl {
     #[cfg(windows)]
     pub(crate) diagnostics: std::sync::OnceLock<stats::Stats>,
     stop: AtomicBool,
-    /// One-based. Interrupt only the current capture, leaving the session alive.
+    /// One-based, or [`ALL_DISPLAYS`]. Interrupt only the current capture, leaving the
+    /// session alive.
     next_display: AtomicUsize,
     /// Only armed while a new selection has a working display to fall back to.
     opening_until_us: AtomicU64,
@@ -164,11 +166,30 @@ impl VideoControl {
     }
 }
 
+/// What `next_display` holds when every display is asked for in one picture.
+pub(crate) const ALL_DISPLAYS: usize = usize::MAX;
+
+/// Whether the capture of this platform can put every display into one picture. On Windows that
+/// depends on the machine: its displays have to be driven by one graphics adapter.
+pub(crate) fn shows_all() -> bool {
+    #[cfg(windows)]
+    {
+        win::shows_all()
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoSettings {
     pub fps: u32,
     /// Index into the list of attached displays; 0 is the primary display.
     pub display: usize,
+    /// Every display in one picture, laid out as they stand on the desktop. `display` is then
+    /// the one to go back to.
+    pub all: bool,
     /// Encode at a constant frame rate even when nothing on screen changes. Only for measuring
     /// the pipeline; a real session sends nothing while the screen is static.
     pub constant_rate: bool,

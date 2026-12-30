@@ -31,6 +31,8 @@ const MAX_DISPLAY_TABS: usize = 6;
 /// The little screen in each display's tab, and the room between it and the tab's number.
 const DISPLAY_ICON: Vec2 = Vec2::new(15.0, 10.0);
 const DISPLAY_ICON_GAP: f32 = 5.0;
+/// The two little screens side by side in the tab for every display at once.
+const ALL_DISPLAYS_ICON: Vec2 = Vec2::new(21.0, 9.0);
 const DISPLAY_TAB_INSET: f32 = 3.0;
 const DISPLAY_REFRESH: f32 = 28.0;
 /// What is left of the toolbar for the machine's name before the displays go into a menu.
@@ -696,10 +698,11 @@ impl OverlayUi {
             |ui| {
                 // What is being looked at stands on the left: the machine, then which of its
                 // displays. The name gives way before the displays do.
-                let displays = if view.in_session { Self::display_tabs_width(ui, view.displays) } else { None };
+                let displays = if view.in_session { Self::display_tabs_width(ui, view.displays, korean) } else { None };
                 let beside = displays.map_or(0.0, |width| width + SEPARATOR_WIDTH);
                 let as_menu = displays.is_some_and(|_| ui.available_width() - beside < TITLE_ROOM);
-                let room = if as_menu { (ui.available_width() - DISPLAY_MENU_ROOM).max(0.0) } else { (ui.available_width() - beside).max(0.0) };
+                let folded = DISPLAY_MENU_ROOM + Self::display_all_tab_room(ui, view.displays, korean);
+                let room = if as_menu { (ui.available_width() - folded).max(0.0) } else { (ui.available_width() - beside).max(0.0) };
                 ui.allocate_ui_with_layout(Vec2::new(room, ui.available_height()), egui::Layout::top_down(Align::Min), |ui| {
                     ui.set_max_width(room);
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -753,63 +756,94 @@ impl OverlayUi {
         actions.append(&mut displays_asked);
     }
 
-    /// How wide each display's tab is: its little screen, its number, and room around them.
-    fn display_tab_widths(ui: &Ui, tabs: &[crate::displays::Tab]) -> Vec<f32> {
-        tabs.iter()
-            .map(|tab| {
-                let digits = ui.painter().layout_no_wrap(tab.label.to_string(), FontId::proportional(14.0), BAR_INK).size().x;
-                DISPLAY_ICON.x + DISPLAY_ICON_GAP + digits + 16.0
+    /// The tabs the toolbar shows: first one for every display in one picture, where the host
+    /// has that, and then one for each display. The first stays where it is however many
+    /// displays there are.
+    fn display_entries(picker: &crate::displays::Displays, korean: bool) -> Vec<DisplayEntry> {
+        let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+        let name = t("모니터", "Display");
+        let mut entries = Vec::new();
+        if picker.all_offered() {
+            entries.push(DisplayEntry {
+                number: crate::displays::ALL,
+                text: t("전체", "All").to_string(),
+                tip: t("모든 모니터를 한 화면에", "Every display in one picture").to_string(),
+                primary: false,
+            });
+        }
+        entries.extend(picker.tabs().iter().map(|tab| {
+            let primary = if tab.primary { t(" · 주 모니터", " · main display") } else { "" };
+            DisplayEntry {
+                number: tab.number,
+                text: tab.label.to_string(),
+                tip: format!("{name} {}{primary} · {} × {}", tab.label, tab.width, tab.height),
+                primary: tab.primary,
+            }
+        }));
+        entries
+    }
+
+    /// How wide each tab is: its little screen or screens, its number or word, and room
+    /// around them.
+    fn display_tab_widths(ui: &Ui, entries: &[DisplayEntry]) -> Vec<f32> {
+        entries
+            .iter()
+            .map(|entry| {
+                let text = ui.painter().layout_no_wrap(entry.text.clone(), FontId::proportional(14.0), BAR_INK).size().x;
+                entry.icon_width() + DISPLAY_ICON_GAP + text + 16.0
             })
             .collect()
     }
 
     /// The room the display tabs take in the toolbar. None for a machine that has not said
     /// what displays it has, and for one with so many that they are in a menu.
-    fn display_tabs_width(ui: &Ui, picker: &crate::displays::Displays) -> Option<f32> {
+    fn display_tabs_width(ui: &Ui, picker: &crate::displays::Displays, korean: bool) -> Option<f32> {
         let tabs = picker.tabs();
         if tabs.is_empty() || tabs.len() > MAX_DISPLAY_TABS {
             return None;
         }
         let warning = if picker.failed { 18.0 } else { 0.0 };
-        Some(Self::display_tab_widths(ui, &tabs).iter().sum::<f32>() + DISPLAY_TAB_INSET * 2.0 + warning + 4.0 + DISPLAY_REFRESH)
+        let entries = Self::display_entries(picker, korean);
+        Some(Self::display_tab_widths(ui, &entries).iter().sum::<f32>() + DISPLAY_TAB_INSET * 2.0 + warning + 4.0 + DISPLAY_REFRESH)
     }
 
-    /// The remote machine's displays, one tab each, in the order they stand in on its desk:
-    /// one click goes to another display. The primary one says so. More displays than fit
-    /// beside the other buttons go into a menu, in the same order.
-    fn display_button(ui: &mut Ui, picker: &crate::displays::Displays, korean: bool, as_menu: bool, actions: &mut Vec<Action>) {
-        let tabs = picker.tabs();
-        if tabs.is_empty() {
-            return;
+    /// The tab for every display in one picture, alone: what is left of the tabs when the
+    /// displays themselves are in a menu. Empty where the host has no such picture.
+    fn display_all_entry(picker: &crate::displays::Displays, korean: bool) -> Vec<DisplayEntry> {
+        Self::display_entries(picker, korean).into_iter().filter(|entry| entry.number == crate::displays::ALL).collect()
+    }
+
+    /// The room that tab takes beside the menu, with the spacing after it.
+    fn display_all_tab_room(ui: &Ui, picker: &crate::displays::Displays, korean: bool) -> f32 {
+        let all = Self::display_all_entry(picker, korean);
+        if all.is_empty() {
+            return 0.0;
         }
-        if as_menu || tabs.len() > MAX_DISPLAY_TABS {
-            Self::display_menu(ui, picker, &tabs, korean, actions);
-            return;
-        }
-        let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+        Self::display_tab_widths(ui, &all).iter().sum::<f32>() + DISPLAY_TAB_INSET * 2.0 + ui.spacing().item_spacing.x
+    }
+
+    /// Draws `entries` as tabs on one plate, with `beside` of room kept free after it for
+    /// what belongs to the tabs. Gives all of that room, and the plate within it.
+    fn display_tab_plate(ui: &mut Ui, picker: &crate::displays::Displays, entries: &[DisplayEntry], beside: f32, actions: &mut Vec<Action>) -> (Rect, Rect) {
         let (busy, chosen) = (picker.busy(), picker.chosen());
         let dim = |colour: Color32| if busy { colour.gamma_multiply(0.55) } else { colour };
         let painter = ui.painter().clone();
-        let number = |tab: &crate::displays::Tab, colour| painter.layout_no_wrap(tab.label.to_string(), FontId::proportional(14.0), colour);
-        let widths = Self::display_tab_widths(ui, &tabs);
-        let warning = if picker.failed { 18.0 } else { 0.0 };
+        let words = |entry: &DisplayEntry, colour| painter.layout_no_wrap(entry.text.clone(), FontId::proportional(14.0), colour);
+        let widths = Self::display_tab_widths(ui, entries);
         let plate_width = widths.iter().sum::<f32>() + DISPLAY_TAB_INSET * 2.0;
-        let size = Vec2::new(plate_width + warning + 4.0 + DISPLAY_REFRESH, 34.0);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let name = t("모니터", "Display");
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(plate_width + beside, 34.0), egui::Sense::hover());
 
         let plate = Rect::from_min_size(rect.min, Vec2::new(plate_width, rect.height()));
         painter.rect(plate, CornerRadius::same(8), BAR, Stroke::new(1.0, BAR_LINE), StrokeKind::Inside);
         let mut left = plate.left() + DISPLAY_TAB_INSET;
-        for (tab, width) in tabs.iter().zip(&widths) {
+        for (entry, width) in entries.iter().zip(&widths) {
             let place = Rect::from_min_size(Pos2::new(left, plate.top() + DISPLAY_TAB_INSET), Vec2::new(*width, plate.height() - DISPLAY_TAB_INSET * 2.0));
             left += width;
-            let on = tab.number == chosen;
-            let primary = if tab.primary { t(" · 주 모니터", " · main display") } else { "" };
-            let tip = format!("{name} {}{primary} · {} × {}", tab.label, tab.width, tab.height);
-            let response = ui.interact(place, ui.scope_id().with(("display tab", tab.number)), egui::Sense::click());
+            let on = entry.number == chosen;
+            let tip = entry.tip.as_str();
+            let response = ui.interact(place, ui.scope_id().with(("display tab", entry.number)), egui::Sense::click());
             let enabled = !busy;
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, &tip));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, tip));
             // What lies under the tab's drawing, for the star to be cut out of the screen it sits on.
             let under = if on {
                 painter.rect(place, CornerRadius::same(6), dim(BAR_ON), Stroke::new(1.0, dim(BAR_ON_LINE)), StrokeKind::Inside);
@@ -827,16 +861,50 @@ impl OverlayUi {
                 painter.rect_stroke(place, CornerRadius::same(6), Stroke::new(1.5, BAR_ON_LINE), StrokeKind::Outside);
             }
             // A small screen on its stand, then which one it is. The primary display's screen
-            // carries a star: a mark that needs no word, and no language.
+            // carries a star: a mark that needs no word, and no language. Every display at
+            // once is two screens side by side.
             let ink = dim(if on { BAR_INK } else { BAR_MUTED });
-            let digits = number(tab, ink);
-            let start = place.center().x - (DISPLAY_ICON.x + DISPLAY_ICON_GAP + digits.size().x) / 2.0;
-            display_icon(&painter, Pos2::new(start + DISPLAY_ICON.x / 2.0, place.center().y), ink, tab.primary.then_some(under));
-            painter.galley(Pos2::new(start + DISPLAY_ICON.x + DISPLAY_ICON_GAP, place.center().y - digits.size().y / 2.0), digits, ink);
+            let text = words(entry, ink);
+            let icon = entry.icon_width();
+            let start = place.center().x - (icon + DISPLAY_ICON_GAP + text.size().x) / 2.0;
+            let centre = Pos2::new(start + icon / 2.0, place.center().y);
+            if entry.number == crate::displays::ALL {
+                all_displays_icon(&painter, centre, ink);
+            } else {
+                display_icon(&painter, centre, ink, entry.primary.then_some(under));
+            }
+            painter.galley(Pos2::new(start + icon + DISPLAY_ICON_GAP, place.center().y - text.size().y / 2.0), text, ink);
             if response.on_hover_text(tip).clicked() && !busy && !on {
-                actions.push(Action::Display(tab.number));
+                actions.push(Action::Display(entry.number));
             }
         }
+        (rect, plate)
+    }
+
+    /// The remote machine's displays, one tab each, in the order they stand in on its desk:
+    /// one click goes to another display. The primary one says so. More displays than fit
+    /// beside the other buttons go into a menu, in the same order; every display in one
+    /// picture keeps its tab, left of that menu.
+    fn display_button(ui: &mut Ui, picker: &crate::displays::Displays, korean: bool, as_menu: bool, actions: &mut Vec<Action>) {
+        let tabs = picker.tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        if as_menu || tabs.len() > MAX_DISPLAY_TABS {
+            let all = Self::display_all_entry(picker, korean);
+            if !all.is_empty() {
+                Self::display_tab_plate(ui, picker, &all, 0.0, actions);
+            }
+            Self::display_menu(ui, picker, &tabs, korean, actions);
+            return;
+        }
+        let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+        let busy = picker.busy();
+        let dim = |colour: Color32| if busy { colour.gamma_multiply(0.55) } else { colour };
+        let entries = Self::display_entries(picker, korean);
+        let warning = if picker.failed { 18.0 } else { 0.0 };
+        let (rect, plate) = Self::display_tab_plate(ui, picker, &entries, warning + 4.0 + DISPLAY_REFRESH, actions);
+        let painter = ui.painter().clone();
 
         let mut right = plate.right();
         if picker.failed {
@@ -868,6 +936,7 @@ impl OverlayUi {
     }
 
     /// The displays as a menu, for a machine with more of them than there is room for tabs.
+    /// Every display in one picture is not in it: that has its tab beside the menu.
     fn display_menu(ui: &mut Ui, picker: &crate::displays::Displays, tabs: &[crate::displays::Tab], korean: bool, actions: &mut Vec<Action>) {
         let t = |ko: &'static str, en: &'static str| if korean { ko } else { en };
         if picker.busy() {
@@ -876,8 +945,13 @@ impl OverlayUi {
         }
         let name = t("모니터", "Display");
         let chosen = picker.chosen();
-        let shown = tabs.iter().find(|tab| tab.number == chosen).map_or(0, |tab| tab.label);
-        let label = format!("{name} {shown} {}", if picker.failed { "!" } else { "▼" });
+        // Every display at once has its tab beside this menu: the menu names no display then.
+        let shown = match tabs.iter().find(|tab| tab.number == chosen) {
+            Some(tab) => format!(" {}", tab.label),
+            None if chosen == crate::displays::ALL => String::new(),
+            None => " 0".to_string(),
+        };
+        let label = format!("{name}{shown} {}", if picker.failed { "!" } else { "▼" });
         egui::containers::menu::MenuButton::from_button(bar_button(&label, false)).ui(ui, |ui| {
             ui.set_min_width(226.0);
             if picker.failed {
@@ -1367,6 +1441,36 @@ fn separator(ui: &mut Ui) {
     ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, BAR_LINE));
 }
 
+/// One tab of the displays: a display, or every display in one picture.
+struct DisplayEntry {
+    /// What a click asks for: the display's place in the host's list, or
+    /// [`crate::displays::ALL`].
+    number: u32,
+    /// What the tab says beside its little screen.
+    text: String,
+    tip: String,
+    primary: bool,
+}
+
+impl DisplayEntry {
+    fn icon_width(&self) -> f32 {
+        if self.number == crate::displays::ALL { ALL_DISPLAYS_ICON.x } else { DISPLAY_ICON.x }
+    }
+}
+
+/// Two small screens side by side on one stand, centred on `centre`: every display at once.
+fn all_displays_icon(painter: &Painter, centre: Pos2, colour: Color32) {
+    let outline = Stroke::new(1.4, colour);
+    let both = Rect::from_center_size(centre - Vec2::new(0.0, 1.5), ALL_DISPLAYS_ICON);
+    let side = (ALL_DISPLAYS_ICON.x - 1.0) / 2.0;
+    for left in [both.left(), both.right() - side] {
+        let screen = Rect::from_min_size(Pos2::new(left, both.top()), Vec2::new(side, both.height()));
+        painter.rect_stroke(screen, CornerRadius::same(2), outline, StrokeKind::Inside);
+    }
+    let foot = both.bottom() + 3.0;
+    painter.line_segment([Pos2::new(both.center().x - 5.5, foot), Pos2::new(both.center().x + 5.5, foot)], outline);
+}
+
 /// A small screen on its stand, centred on `centre`. With `star`, the colour of what lies
 /// under it, a star is set on the screen's lower right corner: the primary display.
 fn display_icon(painter: &Painter, centre: Pos2, colour: Color32, star: Option<Color32>) {
@@ -1638,10 +1742,44 @@ mod tests {
     #[test]
     fn more_displays_than_there_is_room_for_are_in_a_menu_in_the_same_order() {
         let at: Vec<(i32, i32)> = (0..MAX_DISPLAY_TABS as i32 + 1).map(|n| (-1920 * n, 0)).collect();
-        let picker = displays_at(&at, 1);
+        let mut picker = displays_at(&at, 1);
         let (texts, _) = display_tabs(&picker, true, None);
         // The primary display is the one furthest right: the last of seven.
         assert_eq!(texts, ["모니터 7 ▼"]);
+        // Every display at once keeps its tab, left of the menu, and one click asks for it.
+        let mut state = picker.state.clone().unwrap();
+        state.all_offered = true;
+        picker.receive(state.clone());
+        assert_eq!(display_tabs(&picker, true, None).0, ["전체", "모니터 7 ▼"]);
+        assert_eq!(display_tabs(&picker, true, Some("전체")).1, [Action::Display(crate::displays::ALL)]);
+        // While it is shown the menu names no display.
+        state.all = true;
+        picker.receive(state);
+        assert_eq!(display_tabs(&picker, true, None).0, ["전체", "모니터 ▼"]);
+        assert_eq!(display_tabs(&picker, false, None).0, ["All", "Display ▼"]);
+        assert!(display_tabs(&picker, true, Some("전체")).1.is_empty());
+    }
+
+    #[test]
+    fn every_display_has_the_first_tab_where_the_host_offers_it() {
+        for korean in [true, false] {
+            let word = if korean { "전체" } else { "All" };
+            let mut picker = displays_at(&[(0, 0), (1920, 0)], 1);
+            // A host that does not offer it has no such tab.
+            assert!(!display_tabs(&picker, korean, None).0.contains(&word.to_string()));
+            let mut state = picker.state.clone().unwrap();
+            state.all_offered = true;
+            picker.receive(state.clone());
+            let (placed, _, _) = display_tabs_drawn(&picker, korean, None);
+            let x = |label: &str| placed.iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("missing {label} in {placed:?}")).1.x;
+            assert!(x(word) < x("1") && x("1") < x("2"), "{placed:?}");
+            assert_eq!(display_tabs(&picker, korean, Some(word)).1, [Action::Display(crate::displays::ALL)]);
+            // Shown: not asked for again, and the display shown before can be gone back to.
+            state.all = true;
+            picker.receive(state);
+            assert!(display_tabs(&picker, korean, Some(word)).1.is_empty());
+            assert_eq!(display_tabs(&picker, korean, Some("1")).1, [Action::Display(1)]);
+        }
     }
 
     #[test]

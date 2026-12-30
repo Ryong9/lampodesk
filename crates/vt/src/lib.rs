@@ -10,9 +10,11 @@
 
 #![cfg(target_os = "macos")]
 
+mod canvas;
 mod encode;
 mod ffi;
 
+pub use canvas::Canvases;
 pub use encode::{avcc_to_annex_b, sample_number, Encoded, Encoder, PixelBuffer};
 
 use std::ffi::c_void;

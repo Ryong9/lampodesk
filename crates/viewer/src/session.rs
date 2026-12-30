@@ -475,7 +475,7 @@ pub async fn run(
                     auth = AuthState::Authenticated;
                     // A legacy host skips the unknown field. Only a reply enables the picker.
                     if let Some(control) = &channels.control {
-                        peer::send(control, Body::DisplayRequest(proto::DisplayRequest { number: 0 })).await?;
+                        peer::send(control, Body::DisplayRequest(proto::DisplayRequest { number: 0, all: false })).await?;
                     }
                 }
                 Some(result) = review_task.join_next(), if !review_task.is_empty() => {

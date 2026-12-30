@@ -16,6 +16,10 @@ pub(crate) struct Tab {
     pub height: u32,
 }
 
+/// What a selection is called by when it is of every display in one picture. No host has
+/// this many displays: a list is at most [`MAX_DISPLAYS`] long.
+pub(crate) const ALL: u32 = u32::MAX;
+
 #[derive(Default)]
 pub(crate) struct Displays {
     pub state: Option<DisplayState>,
@@ -31,12 +35,19 @@ impl Displays {
         self.pending.is_some() || self.first_capture_us != 0
     }
 
+    /// Whether `number` can be asked for: a display's number, [`ALL`], or zero for the list.
     pub fn can_select(&self, number: u32) -> bool {
         !self.busy()
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|state| number != state.active && number as usize <= state.displays.len())
+            && self.state.as_ref().is_some_and(|state| match number {
+                ALL => state.all_offered && !state.all,
+                // The display shown before every display was is not what is shown now.
+                number => (state.all || number != state.active) && number as usize <= state.displays.len(),
+            })
+    }
+
+    /// Whether the host has every display in one picture to offer, or is showing that.
+    pub fn all_offered(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.all_offered || state.all)
     }
 
     /// The displays from left to right, and from the top down where one stands above another.
@@ -59,10 +70,10 @@ impl Displays {
             .collect()
     }
 
-    /// The display to show as chosen, by the host's number: the one being switched to while
-    /// a switch is under way, since that is where the person just pointed.
+    /// The display to show as chosen, by the host's number, or [`ALL`]: the one being
+    /// switched to while a switch is under way, since that is where the person just pointed.
     pub fn chosen(&self) -> u32 {
-        self.pending.unwrap_or_else(|| self.state.as_ref().map_or(0, |state| state.active))
+        self.pending.unwrap_or_else(|| self.state.as_ref().map_or(0, |state| if state.all { ALL } else { state.active }))
     }
 
     pub fn selecting(&mut self, number: u32) {
@@ -80,12 +91,13 @@ impl Displays {
         {
             return;
         }
-        if state.requested != 0 {
-            if self.pending != Some(state.requested) {
+        let requested = if state.all_requested { ALL } else { state.requested };
+        if requested != 0 {
+            if self.pending != Some(requested) {
                 return;
             }
             self.pending = None;
-            self.failed = state.active != state.requested;
+            self.failed = if requested == ALL { !state.all } else { state.all || state.active != requested };
         }
         if state.first_capture_us > self.presented_us {
             self.first_capture_us = state.first_capture_us;
@@ -117,6 +129,7 @@ mod tests {
             active,
             requested,
             first_capture_us,
+            ..Default::default()
         }
     }
 
@@ -189,5 +202,50 @@ mod tests {
         picker.receive(state(2, 1, 0));
         assert!(picker.failed);
         assert_eq!(picker.chosen(), 1);
+    }
+
+    #[test]
+    fn every_display_is_chosen_like_a_display_where_the_host_offers_it() {
+        let offered = |all, all_requested, first_capture_us| DisplayState {
+            all,
+            all_offered: true,
+            all_requested,
+            ..state(0, 1, first_capture_us)
+        };
+        // A host that does not say it offers it is not asked.
+        let mut picker = placed(&[(0, 0), (1920, 0)]);
+        assert!(!picker.all_offered() && !picker.can_select(ALL));
+
+        picker.receive(offered(false, false, 0));
+        assert!(picker.all_offered() && picker.can_select(ALL));
+        picker.selecting(ALL);
+        assert_eq!(picker.chosen(), ALL);
+        // An answer to something else does not end the wait.
+        picker.receive(state(2, 2, 50));
+        assert!(picker.busy() && picker.chosen() == ALL);
+        picker.receive(offered(true, true, 100));
+        assert!(!picker.failed && picker.busy());
+        assert!(picker.presented(100));
+        assert_eq!(picker.chosen(), ALL);
+        // Shown: not asked for again, and the display shown before can be gone back to.
+        assert!(!picker.can_select(ALL));
+        assert!(picker.can_select(1) && picker.can_select(2));
+        picker.selecting(1);
+        picker.receive(DisplayState { all_offered: true, ..state(1, 1, 200) });
+        assert!(!picker.failed);
+        assert!(picker.presented(200));
+        assert_eq!(picker.chosen(), 1);
+
+        // A host that could not open it says so, and what was shown stays chosen.
+        picker.selecting(ALL);
+        picker.receive(offered(false, true, 0));
+        assert!(picker.failed && !picker.busy());
+        assert_eq!(picker.chosen(), 1);
+        // A display asked for while every display stays up was not opened either.
+        let mut picker = placed(&[(0, 0), (1920, 0)]);
+        picker.receive(offered(true, false, 0));
+        picker.selecting(2);
+        picker.receive(DisplayState { requested: 2, ..offered(true, false, 0) });
+        assert!(picker.failed && picker.chosen() == ALL);
     }
 }

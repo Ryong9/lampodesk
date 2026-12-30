@@ -972,7 +972,7 @@ pub(crate) async fn run(
                             }
                             (AuthState::Authenticated, Body::DisplayRequest(request)) if label == channel::CONTROL => {
                                 let Some(video) = &video else { continue };
-                                if let Some(state) = displays.request(request.number, &video.control) {
+                                if let Some(state) = displays.request(request.number, request.all, &video.control) {
                                     peer::send(&control, Body::DisplayState(state)).await?;
                                 } else if let Some(owner) = &takeover {
                                     owner.with_input(|i| i.release_all());
@@ -1081,7 +1081,7 @@ pub(crate) async fn run(
                             &diagnostics,
                             #[cfg(windows)]
                             diagnostic_path,
-                            VideoSettings { fps: config.host.fps, display: shared.display, constant_rate: false },
+                            VideoSettings { fps: config.host.fps, display: shared.display, all: false, constant_rate: false },
                             target_bitrate.clone(),
                             events_tx.clone(),
                             track.clone(),
@@ -1108,8 +1108,8 @@ pub(crate) async fn run(
                 event = next_video(&mut frames) => {
                     let Some(video) = video.as_mut() else { continue };
                     match event {
-                        VideoEvent::DisplayChanged { index, capture_us } => {
-                            let state = displays.opened(index, capture_us);
+                        VideoEvent::DisplayChanged { index, all, capture_us } => {
+                            let state = displays.opened(index, all, capture_us);
                             peer::send(&control, Body::DisplayState(state)).await?;
                         }
                         VideoEvent::Config { width, height, fps, encoder } => {

@@ -64,6 +64,9 @@ enum Command {
         bitrate_kbps: u32,
         #[arg(long, default_value_t = 0)]
         display: usize,
+        /// Every display in one picture, where this platform's capture can do that.
+        #[arg(long)]
+        all_displays: bool,
         /// Encode every frame interval even if the screen did not change.
         #[arg(long)]
         constant_rate: bool,
@@ -107,8 +110,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::TestInput { x, y, display } => test_input(x, y, display),
-        Command::Dump { out, seconds, fps, bitrate_kbps, display, constant_rate } => {
-            dump(out, seconds, VideoSettings { fps, display, constant_rate }, bitrate_kbps)
+        Command::Dump { out, seconds, fps, bitrate_kbps, display, all_displays, constant_rate } => {
+            dump(out, seconds, VideoSettings { fps, display, all: all_displays, constant_rate }, bitrate_kbps)
         }
     }
 }

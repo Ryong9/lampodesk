@@ -2,8 +2,9 @@
 //!
 //! ScreenCaptureKit hands over pictures of the screen that are already on the GPU in the layout
 //! the encoder takes, and VideoToolbox encodes them there: no picture passes through system
-//! memory on the way.
+//! memory on the way. The picture of every display at once is the exception: see [`all`].
 
+mod all;
 mod capture;
 mod cursor;
 
@@ -17,6 +18,7 @@ use lampodesk_core::config::USUAL_FPS;
 use lampodesk_vt::Encoder;
 use objc2::rc::autoreleasepool;
 
+use self::all::All;
 use self::capture::{Capture, Frame, Wake};
 use self::cursor::Pointer;
 use super::refine::Refine;
@@ -25,6 +27,9 @@ use super::{DisplayRect, EncodedFrame, VideoControl, VideoEvent, VideoSettings};
 /// The hardware H.264 encoder takes pictures up to about this size. A larger display (5K, 6K) is
 /// captured scaled down to it.
 const MAX_LONG_SIDE: u32 = 3840;
+/// And up to about this many pixels, which matters for a picture of several displays: as many
+/// as the largest single display the encoder is given.
+const MAX_PIXELS: u64 = 3840 * 2160;
 /// How long the loop sleeps when nothing arrives. A request for a keyframe or to stop is noticed
 /// within this time; a new picture wakes the loop at once.
 const IDLE_WAIT: Duration = Duration::from_millis(16);
@@ -181,6 +186,8 @@ fn late_pixels(id: u32, rect: DisplayRect) -> Option<(usize, usize)> {
 enum DisplaySelection {
     Index(usize),
     Id(u32),
+    /// Every display, in one picture.
+    All,
 }
 
 impl DisplaySelection {
@@ -194,6 +201,7 @@ impl DisplaySelection {
                 .ok_or_else(|| anyhow!("display {index} does not exist ({} attached)", displays.len())),
             Self::Id(id) => displays.iter().copied().find(|display| display.id == id)
                 .ok_or_else(|| anyhow!("the shared display {id} is no longer attached")),
+            Self::All => Err(anyhow!("every display is not one display")),
         }
     }
 }
@@ -279,14 +287,58 @@ fn pixels_per_point(picture_width: u32, point_width: i32) -> f64 {
     }
 }
 
+/// Where the pictures come from: one display, or every display put together.
+enum Source {
+    One(Capture),
+    All(All),
+}
+
+impl Source {
+    fn wait(&mut self, timeout: Duration) -> Wake {
+        match self {
+            Self::One(capture) => capture.wait(timeout),
+            Self::All(all) => all.wait(timeout),
+        }
+    }
+}
+
+/// What is in the picture, as it was when the capture started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shown {
+    One(Display),
+    /// Every display there was, in the system's order.
+    All(Vec<Display>),
+}
+
+impl Shown {
+    /// Whether the system describes it differently now: another size or place, or with every
+    /// display another display more or less.
+    fn changed(&self) -> bool {
+        match self {
+            Self::One(display) => DisplaySelection::Id(display.id).current().ok().as_ref() != Some(display),
+            Self::All(members) => displays().ok().as_ref() != Some(members),
+        }
+    }
+
+    /// What a capture that replaces this one is opened on.
+    fn selection(&self) -> DisplaySelection {
+        match self {
+            Self::One(display) => DisplaySelection::Id(display.id),
+            Self::All(_) => DisplaySelection::All,
+        }
+    }
+}
+
 /// Everything that depends on the display and its mode. Rebuilt when either changes or the
 /// capture is lost.
 struct Stage {
     // The capture is declared, and so dropped, first: once it has stopped, no picture is on its
     // way to an encoder that is being closed.
-    capture: Capture,
+    capture: Source,
     encoder: Encoder,
-    display: Display,
+    shown: Shown,
+    /// The part of the desktop the picture is of, in points.
+    rect: DisplayRect,
     width: u32,
     height: u32,
     /// Pictures a second the capture and the encoder were opened for: what was asked, or the
@@ -316,13 +368,55 @@ impl Stage {
             display.pixel_height,
             encoder.name()
         );
-        Ok(Self { capture, encoder, display, width, height, fps, encoded: false })
+        Ok(Self {
+            capture: Source::One(capture),
+            encoder,
+            rect: display.rect,
+            shown: Shown::One(display),
+            width,
+            height,
+            fps,
+            encoded: false,
+        })
+    }
+
+    /// The same for every display in one picture, laid out as they stand on the desktop.
+    fn all(displays: Vec<Display>, fps: u32, control: &VideoControl, bitrate: u32, pointer_in_picture: bool) -> Result<Self> {
+        let screens: Vec<super::displays::Screen> = displays
+            .iter()
+            .map(|display| super::displays::Screen { rect: display.rect, pixels: (display.pixel_width, display.pixel_height) })
+            .collect();
+        let layout = super::displays::mosaic(&screens, MAX_LONG_SIDE, MAX_PIXELS)
+            .context("the displays cannot be laid out in one picture")?;
+        let (encoder, fps) = open_encoder(layout.width, layout.height, fps, bitrate)?;
+        let ids: Vec<u32> = displays.iter().map(|display| display.id).collect();
+        let capture = All::start(&ids, &layout.tiles, layout.width, layout.height, fps, pointer_in_picture)?;
+        control.set_display_rect(layout.rect);
+        log::info!(
+            "capturing {} displays ({}x{} points of desktop as {}x{}) at {fps} pictures a second, encoding with {}",
+            displays.len(),
+            layout.rect.width,
+            layout.rect.height,
+            layout.width,
+            layout.height,
+            encoder.name()
+        );
+        Ok(Self {
+            capture: Source::All(capture),
+            encoder,
+            shown: Shown::All(displays),
+            rect: layout.rect,
+            width: layout.width,
+            height: layout.height,
+            fps,
+            encoded: false,
+        })
     }
 
     /// How many pixels of the picture one point of the display takes: the scale the pointer's
     /// image is drawn at, so it is measured as the picture is.
     fn pixels_per_point(&self) -> f64 {
-        pixels_per_point(self.width, self.display.rect.width)
+        pixels_per_point(self.width, self.rect.width)
     }
 
     /// The least time between two pictures.
@@ -407,7 +501,7 @@ impl<'a> Pipeline<'a> {
             log::info!("the pointer's shape cannot be read here; it is drawn into the picture");
         }
         let stage = build_stage(
-            DisplaySelection::Index(settings.display),
+            if settings.all { DisplaySelection::All } else { DisplaySelection::Index(settings.display) },
             settings,
             settings.fps,
             control,
@@ -477,7 +571,7 @@ impl<'a> Pipeline<'a> {
             self.last_geometry_check = Instant::now();
             // A display that is gone for the moment (lid closed, cable pulled) is for the restart
             // to wait out or give up on.
-            if DisplaySelection::Id(stage.display.id).current().ok() != Some(stage.display) {
+            if stage.shown.changed() {
                 restart = Some("the display changed".into());
             }
         }
@@ -646,7 +740,7 @@ impl<'a> Pipeline<'a> {
         }
         log::info!("{why}; starting screen capture again");
         let old = self.stage.as_ref().context("the capture is gone")?;
-        let selection = DisplaySelection::Id(old.display.id);
+        let selection = old.shown.selection();
         let bitrate = match old.encoder.bitrate() {
             0 => wanted_bitrate(self.control),
             bitrate => bitrate,
@@ -728,12 +822,22 @@ fn build_stage(
     let started = Instant::now();
     let mut delay = Duration::from_millis(50);
     loop {
-        let stage = selection.current().and_then(|display| {
-            // Even a failed first open has picked a physical display. A retry must
-            // never start sharing a different screen that moved into its slot.
-            selection = DisplaySelection::Id(display.id);
-            Stage::new(display, settings, fps, control, bitrate, pointer_in_picture)
-        });
+        let stage = match selection {
+            // Whichever displays there are at this moment: one that went away since is not
+            // waited for, and one that came is in the picture.
+            DisplaySelection::All => displays().and_then(|all| {
+                if all.is_empty() {
+                    bail!("no display is attached");
+                }
+                Stage::all(all, fps, control, bitrate, pointer_in_picture)
+            }),
+            _ => selection.current().and_then(|display| {
+                // Even a failed first open has picked a physical display. A retry must
+                // never start sharing a different screen that moved into its slot.
+                selection = DisplaySelection::Id(display.id);
+                Stage::new(display, settings, fps, control, bitrate, pointer_in_picture)
+            }),
+        };
         match stage {
             Ok(stage) => return Ok(stage),
             // Waiting does not grant a permission.
@@ -873,7 +977,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live display, Screen Recording permission and the hardware encoder"]
     fn capture_resumes_with_a_keyframe_and_the_new_bitrate() {
-        let settings = VideoSettings { fps: 30, display: 0, constant_rate: true };
+        let settings = VideoSettings { fps: 30, display: 0, all: false, constant_rate: true };
         let control = VideoControl::new(Arc::new(std::sync::atomic::AtomicU64::new(6_000_000)));
         autoreleasepool(|_| {
             let mut pipeline = Pipeline::start(&settings, &control, &mut |_| {}).unwrap();

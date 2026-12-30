@@ -91,6 +91,11 @@ impl Capturer {
         self.has_image
     }
 
+    /// The pointer's image while the pointer is on this display and shown.
+    pub fn pointer(&self) -> Option<&CursorImage> {
+        self.cursor_shape.as_ref().filter(|_| self.cursor_visible)
+    }
+
     /// Waits up to `timeout_ms` for the desktop or the pointer to change.
     pub fn acquire(&mut self, device: &Device, timeout_ms: u32) -> Result<Acquired, AcquireError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
