@@ -169,9 +169,17 @@ impl VideoControl {
 /// What `next_display` holds when every display is asked for in one picture.
 pub(crate) const ALL_DISPLAYS: usize = usize::MAX;
 
-/// Whether the capture of this platform can put every display into one picture.
+/// Whether the capture of this platform can put every display into one picture. On Windows that
+/// depends on the machine: its displays have to be driven by one graphics adapter.
 pub(crate) fn shows_all() -> bool {
-    cfg!(target_os = "macos")
+    #[cfg(windows)]
+    {
+        win::shows_all()
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(target_os = "macos")
+    }
 }
 
 #[derive(Debug, Clone)]

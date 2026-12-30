@@ -1,5 +1,6 @@
 //! The Windows capture/encode loop.
 
+mod all;
 mod capture;
 mod convert;
 mod d3d;
@@ -16,11 +17,20 @@ use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
-use self::capture::{AcquireError, Capturer};
+use self::all::All;
+use self::capture::{AcquireError, Acquired, Capturer};
 use self::convert::Converter;
 use self::encoder::Encoder;
 use self::refine::{Refine, STILL_AFTER};
 use super::{EncodedFrame, VideoControl, VideoEvent, VideoSettings};
+
+/// The hardware H.264 encoders take pictures up to this long a side (Quick Sync, NVENC and AMF
+/// all stop at 4096), and decoders take as much. One display is never longer; the picture of
+/// every display is scaled down to it.
+const ALL_MAX_LONG_SIDE: u32 = 4096;
+/// And up to this many pixels: the most an H.264 picture has at level 5.1 and 5.2 (36864
+/// macroblocks), which is what the encoders and the viewers' decoders are made for.
+const ALL_MAX_PIXELS: u64 = 4096 * 2304;
 
 /// The desktop is polled, never waited on: `AcquireNextFrame` holds the device lock for the whole
 /// of its timeout, and the encoder's worker threads need that same lock to do their job. Blocking
@@ -79,7 +89,7 @@ impl Drop for TimerResolution {
 /// is lost.
 struct Stage {
     device: d3d::Device,
-    capturer: Capturer,
+    source: Source,
     converter: Converter,
     encoder: Encoder,
     width: u32,
@@ -112,7 +122,46 @@ impl Stage {
             display.adapter_name,
             encoder.name()
         );
-        Ok(Self { device, capturer, converter, encoder, width, height, fps, encoded: false })
+        Ok(Self { device, source: Source::One(capturer), converter, encoder, width, height, fps, encoded: false })
+    }
+
+    /// The same for every display in one picture, laid out as they stand on the desktop:
+    /// whichever displays there are at this moment.
+    fn all(fps: u32, control: &VideoControl, bitrate: u32) -> Result<Self> {
+        let mut displays = d3d::enumerate_displays()?;
+        let rects: Vec<super::DisplayRect> = displays.iter().map(|display| display.rect).collect();
+        // As many as the session lists.
+        displays.truncate(lampodesk_proto::MAX_DISPLAYS);
+        let screens: Vec<super::displays::Screen> = displays.iter().map(|display| display.rect.into()).collect();
+        let layout = super::displays::mosaic(&screens, ALL_MAX_LONG_SIDE, ALL_MAX_PIXELS)
+            .context("the displays cannot be laid out in one picture")?;
+        let device = d3d::create_device(&displays[0].adapter)?;
+        // The duplications first: a secure desktop refuses them, and that is told apart by it.
+        let all = All::new(&device, &displays, rects, &layout, fps)?;
+        let (encoder, fps) = open_encoder(&device, layout.width, layout.height, fps, bitrate)?;
+        let converter =
+            Converter::new(&device, &all.picture, layout.width, layout.height, layout.width, layout.height, fps)?;
+        control.set_display_rect(layout.rect);
+        log::info!(
+            "capturing {} displays ({}x{} of desktop as {}x{} on {}) at {fps} pictures a second, encoding with {}",
+            displays.len(),
+            layout.rect.width,
+            layout.rect.height,
+            layout.width,
+            layout.height,
+            displays[0].adapter_name,
+            encoder.name()
+        );
+        Ok(Self {
+            device,
+            source: Source::All(all),
+            converter,
+            encoder,
+            width: layout.width,
+            height: layout.height,
+            fps,
+            encoded: false,
+        })
     }
 
     /// The least time between two pictures.
@@ -135,6 +184,37 @@ impl Stage {
             e.context(RateRefused { width: self.width, height: self.height, fps: self.fps })
         } else {
             e
+        }
+    }
+}
+
+/// Where the image the converter reads comes from: one display, or every display put together.
+enum Source {
+    One(Capturer),
+    All(All),
+}
+
+impl Source {
+    fn acquire(&mut self, device: &d3d::Device, timeout_ms: u32) -> Result<Acquired, AcquireError> {
+        match self {
+            Self::One(capturer) => capturer.acquire(device, timeout_ms),
+            Self::All(all) => all.acquire(device, timeout_ms),
+        }
+    }
+
+    /// True once there is an image to encode.
+    fn has_image(&self) -> bool {
+        match self {
+            Self::One(capturer) => capturer.has_image(),
+            Self::All(all) => all.has_image(),
+        }
+    }
+
+    /// Brings the image the converter reads up to date with what was acquired.
+    fn compose(&mut self) -> Result<()> {
+        match self {
+            Self::One(_) => Ok(()),
+            Self::All(all) => all.compose(),
         }
     }
 }
@@ -288,7 +368,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             draining = None;
         }
 
-        match stage.capturer.acquire(&stage.device, ACQUIRE_TIMEOUT_MS) {
+        match stage.source.acquire(&stage.device, ACQUIRE_TIMEOUT_MS) {
             Ok(acquired) => {
                 if acquired.image_changed {
                     if let Some(stats) = control.diagnostics.get() {
@@ -299,7 +379,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                     sink(VideoEvent::Cursor(cursor));
                 }
                 let synthetic = settings.constant_rate
-                    && stage.capturer.has_image()
+                    && stage.source.has_image()
                     && !dirty
                     && last_feed.elapsed() >= frame_interval.mul_f64(0.9);
                 if acquired.image_changed || synthetic {
@@ -310,7 +390,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
                 }
             }
             Err(AcquireError::AccessLost) => {
-                log::info!("desktop duplication lost (mode change or secure desktop); rebuilding");
+                log::info!("desktop duplication lost (mode change, secure desktop or another layout); rebuilding");
                 let bitrate = stage.encoder.bitrate();
                 let stage_fps = stage.fps;
                 drop(stage);
@@ -327,7 +407,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
             Err(AcquireError::Other(e)) => return Err(e),
         }
 
-        if !stage.capturer.has_image() || !stage.encoder.wants_input().map_err(|e| stage.encoder_error(e))? {
+        if !stage.source.has_image() || !stage.encoder.wants_input().map_err(|e| stage.encoder_error(e))? {
             std::thread::sleep(IDLE_SLEEP);
             continue;
         }
@@ -360,6 +440,7 @@ fn capture(settings: &VideoSettings, fps: u32, control: &VideoControl, sink: &mu
         if force_keyframe {
             refine.keyframe(Instant::now());
         }
+        stage.source.compose()?;
         let texture = stage.converter.convert()?;
         if let Some(stats) = control.diagnostics.get() {
             stats.submitting(capture_us);
@@ -437,7 +518,8 @@ fn build_stage(settings: &VideoSettings, fps: u32, control: &VideoControl, bitra
             std::thread::sleep(SECURE_DESKTOP_POLL);
             continue;
         }
-        match Stage::new(settings, fps, control, bitrate) {
+        let stage = if settings.all { Stage::all(fps, control, bitrate) } else { Stage::new(settings, fps, control, bitrate) };
+        match stage {
             Ok(stage) => {
                 if let Some(since) = secure_since {
                     log::info!("the screen came back from a secure desktop after {} s", since.elapsed().as_secs());
@@ -494,6 +576,21 @@ pub fn refresh_hz(index: usize) -> Option<u32> {
 /// A refresh rate the system reported, or `None` for one that means "whatever the hardware does".
 fn known_hz(frequency: u32) -> Option<u32> {
     (2..=1000).contains(&frequency).then_some(frequency)
+}
+
+/// Whether every display can be put into one picture here: they are all driven by one adapter.
+/// Asked with every list of displays that is sent, so the answer is kept for a moment.
+pub(super) fn shows_all() -> bool {
+    static KNOWN: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap();
+    match *known {
+        Some((at, answer)) if at.elapsed() < Duration::from_secs(1) => answer,
+        _ => {
+            let answer = d3d::enumerate_displays().is_ok_and(|displays| all::on_one_adapter(&displays));
+            *known = Some((Instant::now(), answer));
+            answer
+        }
+    }
 }
 
 pub(super) fn display_rects() -> Result<Vec<super::DisplayRect>> {
@@ -558,6 +655,28 @@ mod tests {
         })
         .unwrap();
         driver.join().unwrap();
+    }
+
+    /// Which picture sizes this machine's encoder opens for, around the limits the picture of
+    /// every display is held to. Prints a table; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement on this machine's encoder, not a check"]
+    fn the_picture_sizes_the_encoder_opens_for() {
+        let displays = d3d::enumerate_displays().unwrap();
+        let device = d3d::create_device(&displays[0].adapter).unwrap();
+        for (width, height) in [(3840, 800), (4096, 852), (4096, 2304), (4098, 854), (5120, 1066), (7680, 1600), (8192, 1706)] {
+            match Encoder::new(&device, width, height, 60, 8_000_000) {
+                Ok(encoder) => println!("{width}x{height}: opened by {}", encoder.name()),
+                Err(e) => println!("{width}x{height}: refused ({e:#})"),
+            }
+        }
+        // The picture of every display asks for the displays again once a second, on the
+        // capture thread.
+        let started = Instant::now();
+        for _ in 0..20 {
+            display_rects().unwrap();
+        }
+        println!("asking for the displays: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0 / 20.0);
     }
 
     #[test]

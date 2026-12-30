@@ -146,10 +146,16 @@ fn closing_a_session_wins_over_a_simultaneous_switch() {
     assert_eq!(opened, 1);
 }
 
+/// The tests that capture the real displays run one at a time: two captures of one display in
+/// one process get in each other's way.
+#[cfg(windows)]
+static REAL_DISPLAYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 #[test]
 #[ignore = "captures two real Windows displays without saving pictures or sending input"]
 fn windows_switch_monitors_during_capture() {
+    let _alone = REAL_DISPLAYS.lock().unwrap_or_else(|held| held.into_inner());
     let screens = layout();
     assert!(screens.len() >= 2, "requires two active Windows displays");
     let control = VideoControl::new(Arc::new(std::sync::atomic::AtomicU64::new(5_400_000)));
@@ -185,6 +191,60 @@ fn windows_switch_monitors_during_capture() {
     watchdog.join().unwrap();
     result.unwrap();
     assert_eq!(seen, [0, 1, 0]);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "captures every real Windows display in one picture without saving pictures or sending input"]
+fn windows_shows_every_display_during_capture() {
+    let _alone = REAL_DISPLAYS.lock().unwrap_or_else(|held| held.into_inner());
+    let screens = layout();
+    assert!(screens.len() >= 2 && crate::video::shows_all(), "requires two active Windows displays on one adapter");
+    // The part of the desktop the picture is of does not depend on how far it is scaled down.
+    let desk = mosaic(&screens, u32::MAX, u64::MAX).unwrap().rect;
+    let control = VideoControl::new(Arc::new(std::sync::atomic::AtomicU64::new(5_400_000)));
+    let mut list = Displays::new(0);
+    let offered = list.request(0, false, &control).unwrap();
+    assert!(offered.all_offered && !offered.all);
+    let (done, finished) = std::sync::mpsc::channel();
+    let limit = control.clone();
+    let watchdog = std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(45)).is_err() {
+            limit.stop();
+        }
+    });
+    let mut size = (0, 0);
+    let mut seen = Vec::new();
+    let result = run(VideoSettings { fps: 60, display: 0, all: false, constant_rate: false }, control.clone(), |e| match e {
+        VideoEvent::Config { width, height, .. } => size = (width, height),
+        VideoEvent::DisplayChanged { index, all, capture_us } => {
+            assert!(capture_us > 0);
+            let reply = list.opened(index, all, capture_us);
+            // The number stays with the display shown before.
+            assert_eq!((reply.active, reply.all, reply.all_requested), (1, all, all));
+        }
+        VideoEvent::Frame(_) if !list.switching() => {
+            // Input lands where the picture shows it: on the whole desk, or on the one display.
+            assert_eq!(control.display_rect(), if list.all { desk } else { screens[0].rect });
+            seen.push((list.all, size));
+            match seen.len() {
+                1 => assert!(list.request(0, true, &control).is_none()),
+                2 => assert!(list.request(1, false, &control).is_none()),
+                _ => control.stop(),
+            }
+        }
+        _ => {}
+    });
+    let _ = done.send(());
+    watchdog.join().unwrap();
+    result.unwrap();
+    let one = (screens[0].pixels.0 & !1, screens[0].pixels.1 & !1);
+    assert_eq!(seen.iter().map(|(all, _)| *all).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!((seen[0].1, seen[2].1), (one, one));
+    // As wide for its height as the desk is, to within the even pixels it is rounded to.
+    let (width, height) = seen[1].1;
+    assert!(width.max(height) <= 4096, "{width}x{height}");
+    assert!((width as i64 * desk.height as i64 - height as i64 * desk.width as i64).abs() <= 2 * desk.width.max(desk.height) as i64);
 }
 
 #[test]

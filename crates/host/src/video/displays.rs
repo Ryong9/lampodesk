@@ -62,7 +62,7 @@ pub(crate) struct Mosaic {
 /// `max_long_side` or of more than `max_pixels`: then all of it is scaled down in
 /// proportion. Every edge is on an even pixel, which is what a 4:2:0 picture is put together
 /// from, and two displays that touch on the desktop touch in the picture.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn mosaic(screens: &[Screen], max_long_side: u32, max_pixels: u64) -> Option<Mosaic> {
     if screens.is_empty() || screens.iter().any(|screen| screen.rect.width <= 0 || screen.rect.height <= 0) {
         return None;
