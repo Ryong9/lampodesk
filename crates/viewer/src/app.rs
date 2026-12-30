@@ -170,6 +170,11 @@ struct App {
 /// How often to look whether the window still has the keyboard, while something is held.
 const FRONT_CHECK_EVERY: Duration = Duration::from_millis(250);
 
+/// What a selection is called in the log: a display by the host's number, or all of them.
+fn display_name(number: u32) -> String {
+    if number == crate::displays::ALL { "every display".into() } else { format!("display {number}") }
+}
+
 pub fn event_loop() -> anyhow::Result<EventLoop<UiEvent>> {
     let mut builder = EventLoop::<UiEvent>::with_user_event();
     // The menu winit would add on macOS binds Cmd+Q to ending the process on the spot and Cmd+H
@@ -411,7 +416,9 @@ impl App {
                 }
                 self.displays.selecting(number);
                 self.update_system_keys();
-                self.send_session(Outgoing::Control(proto::Body::DisplayRequest(proto::DisplayRequest { number, all: false })));
+                let all = number == crate::displays::ALL;
+                let request = proto::DisplayRequest { number: if all { 0 } else { number }, all };
+                self.send_session(Outgoing::Control(proto::Body::DisplayRequest(request)));
             }
             Action::Disconnect => {
                 self.release_all();
@@ -591,7 +598,7 @@ impl App {
             return;
         };
         if self.displays.can_select(number) {
-            log::info!("test: asking for display {number}");
+            log::info!("test: asking for {}", display_name(number));
             self.test_displays_asked += 1;
             self.test_display_due = None;
             self.act(event_loop, Action::Display(number));
@@ -665,8 +672,7 @@ impl App {
         }
         self.presented += 1;
         if self.displays.presented(decoded.frame.timestamp_us) {
-            let active = self.displays.state.as_ref().map_or(0, |state| state.active);
-            log::info!("display {active} is on screen ({}x{})", decoded.frame.width, decoded.frame.height);
+            log::info!("{} is on screen ({}x{})", display_name(self.displays.chosen()), decoded.frame.width, decoded.frame.height);
             self.update_system_keys();
             self.schedule_wake(event_loop);
             if let Some(window) = &self.window { window.request_redraw(); }
@@ -944,11 +950,12 @@ impl ApplicationHandler<UiEvent> for App {
                 if let Some(state) = &self.displays.state {
                     let sizes: Vec<String> = state.displays.iter().map(|d| format!("{}x{} at {},{}", d.width, d.height, d.x, d.y)).collect();
                     log::info!(
-                        "the host has {} display(s) [{}] and shows display {}{}",
+                        "the host has {} display(s) [{}] and shows {}{}{}",
                         sizes.len(),
                         sizes.join(", "),
-                        state.active,
-                        if self.displays.failed { "; the one asked for could not be opened" } else { "" }
+                        display_name(if state.all { crate::displays::ALL } else { state.active }),
+                        if state.all_offered { "; it offers every display in one picture" } else { "" },
+                        if self.displays.failed { "; what was asked for could not be opened" } else { "" }
                     );
                 }
                 // Test hook: a display that could not be opened is not waited for.

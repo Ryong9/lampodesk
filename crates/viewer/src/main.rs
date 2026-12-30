@@ -73,8 +73,9 @@ enum Command {
         #[arg(long, hide = true, value_parser = parse_point)]
         test_pointer: Option<(f32, f32)>,
         /// Test hook: once the picture is up, show these remote displays one after another,
-        /// e.g. `2,1,2`, each when the one before is on screen.
-        #[arg(long, hide = true, value_delimiter = ',')]
+        /// e.g. `2,all,1`, each when the one before is on screen. `all` is every display in
+        /// one picture.
+        #[arg(long, hide = true, value_delimiter = ',', value_parser = parse_display)]
         test_displays: Vec<u32>,
         /// Watch only: do not send mouse or keyboard input.
         #[arg(long)]
@@ -97,6 +98,14 @@ fn parse_point(value: &str) -> Result<(f32, f32), String> {
     let (x, y) = value.split_once(',').ok_or("expected X,Y")?;
     let parse = |v: &str| v.trim().parse::<f32>().map_err(|e| e.to_string());
     Ok((parse(x)?, parse(y)?))
+}
+
+/// A remote display by its number, or `all` for every display in one picture.
+fn parse_display(value: &str) -> Result<u32, String> {
+    match value.trim() {
+        "all" => Ok(displays::ALL),
+        number => number.parse::<u32>().map_err(|e| e.to_string()),
+    }
 }
 
 fn parse_snapshot(value: &str) -> Result<(PathBuf, u64), String> {
