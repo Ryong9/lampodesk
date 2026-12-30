@@ -539,7 +539,7 @@ mod tests {
             })
         };
         let (mut second, mut bytes, mut frames) = (0u128, 0usize, 0usize);
-        let settings = VideoSettings { fps: 60, display: 0, constant_rate: false };
+        let settings = VideoSettings { fps: 60, display: 0, all: false, constant_rate: false };
         run(settings, control, |event| {
             if let VideoEvent::Frame(frame) = event {
                 let at = started.elapsed().as_millis();

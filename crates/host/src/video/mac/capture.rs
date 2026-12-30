@@ -74,10 +74,37 @@ struct State {
     closed: bool,
 }
 
+/// Wakes one thread that waits on several captures at once: each rings it when it has a
+/// picture or has ended, and the thread then looks at all of them.
+#[derive(Default)]
+pub struct Bell {
+    rung: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        *self.rung.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until it is rung or `timeout` has passed. One rung since the last wait ends this
+    /// one at once.
+    pub fn wait(&self, timeout: Duration) {
+        let mut rung = self.rung.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*rung {
+            rung = self.changed.wait_timeout(rung, timeout).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        *rung = false;
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// Rung as well, where somebody waits on more than this capture.
+    bell: Option<Arc<Bell>>,
 }
 
 impl Shared {
@@ -148,7 +175,8 @@ define_class!(
             let mut state = shared.lock();
             // A picture nobody came for is replaced, and goes back to the system once the lock
             // is let go of: releasing it is the system's work, not something to hold a lock over.
-            let unused = if state.closed {
+            let closed = state.closed;
+            let unused = if closed {
                 Some(frame)
             } else {
                 shared.changed.notify_all();
@@ -156,6 +184,9 @@ define_class!(
             };
             drop(state);
             drop(unused);
+            if let (false, Some(bell)) = (closed, &shared.bell) {
+                bell.ring();
+            }
         }
     }
 
@@ -168,9 +199,14 @@ define_class!(
             };
             let shared = &self.ivars().shared;
             let mut state = shared.lock();
-            if !state.closed {
+            let closed = state.closed;
+            if !closed {
                 state.ended = Some(ended);
                 shared.changed.notify_all();
+            }
+            drop(state);
+            if let (false, Some(bell)) = (closed, &shared.bell) {
+                bell.ring();
             }
         }
     }
@@ -211,8 +247,21 @@ impl Capture {
     /// Starts capturing display `display_id` as pictures of `width` by `height` pixels, at most
     /// `fps` of them a second.
     pub fn start(display_id: u32, width: u32, height: u32, fps: u32, show_pointer: bool) -> Result<Self> {
+        Self::start_with(display_id, width, height, fps, show_pointer, None)
+    }
+
+    /// The same, ringing `bell` whenever a picture arrives or the capture ends: for a thread
+    /// that waits on several captures.
+    pub fn start_with(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        show_pointer: bool,
+        bell: Option<Arc<Bell>>,
+    ) -> Result<Self> {
         let display = shareable_display(display_id, ANSWER_TIMEOUT)?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { bell, ..Default::default() });
         let receiver = Receiver::new(shared.clone());
         let queue = DispatchQueue::new("lampodesk.capture", None);
 
@@ -278,6 +327,11 @@ impl Capture {
     /// Waits for the next picture, for the capture to end, or for `timeout` to pass.
     pub fn wait(&self, timeout: Duration) -> Wake {
         self.shared.wait(timeout)
+    }
+
+    /// What has happened since it was last asked, without waiting.
+    pub fn poll(&self) -> Wake {
+        self.shared.wait(Duration::ZERO)
     }
 }
 

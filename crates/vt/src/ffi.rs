@@ -19,6 +19,7 @@ pub type CMBlockBufferRef = *mut c_void;
 pub type CMSampleBufferRef = *mut c_void;
 pub type CMFormatDescriptionRef = *mut c_void;
 pub type CVImageBufferRef = *mut c_void;
+pub type CVPixelBufferPoolRef = *mut c_void;
 pub type VTDecompressionSessionRef = *mut c_void;
 pub type VTCompressionSessionRef = *mut c_void;
 
@@ -211,9 +212,23 @@ extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
     pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
-    // Only the tests make pictures of their own.
-    #[cfg(test)]
+    pub static kCVPixelBufferWidthKey: CFStringRef;
+    pub static kCVPixelBufferHeightKey: CFStringRef;
     pub static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+
+    pub fn CVPixelBufferPoolCreate(
+        allocator: CFAllocatorRef,
+        pool_attributes: CFDictionaryRef,
+        pixel_buffer_attributes: CFDictionaryRef,
+        pool_out: *mut CVPixelBufferPoolRef,
+    ) -> i32;
+    pub fn CVPixelBufferPoolCreatePixelBuffer(
+        allocator: CFAllocatorRef,
+        pool: CVPixelBufferPoolRef,
+        pixel_buffer_out: *mut CVImageBufferRef,
+    ) -> i32;
+    /// Copies what a buffer says of its colours to another.
+    pub fn CVBufferPropagateAttachments(source: CVImageBufferRef, destination: CVImageBufferRef);
 
     #[cfg(test)]
     pub fn CVPixelBufferCreate(

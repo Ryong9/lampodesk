@@ -411,7 +411,7 @@ impl App {
                 }
                 self.displays.selecting(number);
                 self.update_system_keys();
-                self.send_session(Outgoing::Control(proto::Body::DisplayRequest(proto::DisplayRequest { number })));
+                self.send_session(Outgoing::Control(proto::Body::DisplayRequest(proto::DisplayRequest { number, all: false })));
             }
             Action::Disconnect => {
                 self.release_all();

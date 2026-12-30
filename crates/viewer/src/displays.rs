@@ -117,6 +117,7 @@ mod tests {
             active,
             requested,
             first_capture_us,
+            ..Default::default()
         }
     }
 

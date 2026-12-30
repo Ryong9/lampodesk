@@ -28,7 +28,7 @@ const RATE_HEADROOM: f64 = 1.5;
 const RATE_LIMIT_FLOOR_BYTES: i64 = 512 * 1024;
 
 /// A pixel buffer (`CVPixelBuffer`) kept alive for as long as this value is.
-pub struct PixelBuffer(NonNull<c_void>);
+pub struct PixelBuffer(pub(crate) NonNull<c_void>);
 
 // A pixel buffer is reference counted with atomic counts, and nothing here writes to its pixels.
 unsafe impl Send for PixelBuffer {}
@@ -424,7 +424,7 @@ impl Drop for Encoder {
     }
 }
 
-unsafe fn dictionary(keys: &[CFStringRef], values: &[CFTypeRef]) -> Result<Owned> {
+pub(crate) unsafe fn dictionary(keys: &[CFStringRef], values: &[CFTypeRef]) -> Result<Owned> {
     debug_assert_eq!(keys.len(), values.len());
     let dictionary = Owned(
         CFDictionaryCreate(
@@ -443,7 +443,7 @@ unsafe fn dictionary(keys: &[CFStringRef], values: &[CFTypeRef]) -> Result<Owned
     Ok(dictionary)
 }
 
-unsafe fn number_i64(value: i64) -> Option<Owned> {
+pub(crate) unsafe fn number_i64(value: i64) -> Option<Owned> {
     let number = CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT64_TYPE, (&value as *const i64).cast());
     (!number.is_null()).then(|| Owned(number.cast_mut()))
 }
